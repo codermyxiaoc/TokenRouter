@@ -59,7 +59,7 @@ func (s *AccountTestService) testCNProviderAdaptiveAnthropicConnection(c *gin.Co
 	if err != nil {
 		return s.sendErrorAndEnd(c, fmt.Sprintf("Invalid adaptive Anthropic base URL: %s", err.Error()))
 	}
-	apiURL := strings.TrimRight(baseURL, "/") + "/v1/messages"
+	apiURL := anthropicMessagesBaseURL(baseURL) + "/v1/messages"
 
 	payload, err := createTestPayloadWithPrompt(testModelID, prompt)
 	if err != nil {
@@ -209,6 +209,10 @@ func (s *AccountTestService) doCNProviderAdaptiveRequest(req *http.Request, acco
 
 // cnAnthropicBaseURLMisconfigHint 给仍指向 OpenAI 兼容端点的 Anthropic 账号返回可操作提示。
 func cnAnthropicBaseURLMisconfigHint(baseURL string) string {
+	// 官方 Ollama 的 /v1 同时提供 Messages，不能按普通 OpenAI 端点拒绝。
+	if isOllamaCloudOutboundBaseURL(baseURL) {
+		return ""
+	}
 	parsed, err := url.Parse(strings.TrimSpace(baseURL))
 	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
 		return ""

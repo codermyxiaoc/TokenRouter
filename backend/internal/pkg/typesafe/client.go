@@ -22,6 +22,8 @@ type Request struct {
 	Model     string              `json:"model"`
 	State     string              `json:"state"`
 	Questions map[string]Question `json:"questions"`
+	// 固定问题可预先序列化，响应仍按 Questions 中的每个分类校验。
+	QuestionsJSON json.RawMessage `json:"-"`
 }
 
 type Result struct {
@@ -41,7 +43,15 @@ func Evaluate(ctx context.Context, client *http.Client, baseURL, key string, inp
 	if err != nil {
 		return nil, 0, errors.New("typesafe invalid endpoint")
 	}
-	body, err := json.Marshal(input)
+	var questions any = input.Questions
+	if len(input.QuestionsJSON) > 0 {
+		questions = input.QuestionsJSON
+	}
+	body, err := json.Marshal(struct {
+		Model     string `json:"model"`
+		State     string `json:"state"`
+		Questions any    `json:"questions"`
+	}{input.Model, input.State, questions})
 	if err != nil {
 		return nil, 0, errors.New("typesafe invalid request")
 	}
@@ -61,7 +71,14 @@ func Evaluate(ctx context.Context, client *http.Client, baseURL, key string, inp
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		// 上游错误正文可能回显用户输入或凭据，不写入普通日志。
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return nil, resp.StatusCode, fmt.Errorf("typesafe API status %d", resp.StatusCode)
+	}
+	// 必须验证完整响应，不能把超限或带额外 JSON 的首个对象当作成功。
+	const maxEvalRespBytes = 1 << 20
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxEvalRespBytes+1))
+	if err != nil || len(raw) > maxEvalRespBytes {
+		return nil, resp.StatusCode, errors.New("typesafe invalid response")
 	}
 	var out struct {
 		Model   string          `json:"model"`
@@ -71,7 +88,7 @@ func Evaluate(ctx context.Context, client *http.Client, baseURL, key string, inp
 			Noul *float64 `json:"noul"`
 		} `json:"answers"`
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&out); err != nil || strings.TrimSpace(out.Model) == "" {
+	if err := json.Unmarshal(raw, &out); err != nil || strings.TrimSpace(out.Model) == "" {
 		return nil, resp.StatusCode, errors.New("typesafe invalid response")
 	}
 	// 用量是审核接口的附加信息，兼容数值字符串，不放宽评分本身的校验。

@@ -2,6 +2,7 @@ package service
 
 import (
 	"encoding/json"
+	"strings"
 
 	"github.com/TokenFlux/TokenRouter/internal/pkg/logger"
 	"github.com/tidwall/gjson"
@@ -18,9 +19,40 @@ const OllamaCloudMaxTokensCapExtraKey = "ollama_max_tokens_cap"
 // （约 65535），max_tokens 超过该值会被上游直接 400 拒绝；该上限与模型无关，不做模型过滤。
 const ollamaCloudDefaultMaxTokensCap = 65535
 
-// 本文件的 clampOllamaCloudMaxTokens 被
-// applyOllamaCloudRawChatCompletionsRequest（openai_gateway_ollama_cloud_cc_reasoning.go）
-// 调用，账号检测（isOllamaCloudRawChatCompletionsAccount）由调用方完成，此处不再重复判断。
+// 出站地址和构造请求时一样允许尾斜杠，不放宽管理会话及用量查询的地址校验。
+func isOllamaCloudOutboundBaseURL(baseURL string) bool {
+	return isOllamaCloudBaseURL(strings.TrimRight(strings.TrimSpace(baseURL), "/"))
+}
+
+// Responses 使用独立的输出预算字段，同时出现旧字段时优先保留客户端指定的较小原生上限。
+func clampOllamaCloudResponsesMaxTokens(account *Account, body []byte) []byte {
+	cap := ollamaCloudMaxTokensCap(account)
+	if cap <= 0 {
+		return body
+	}
+	output, legacy := gjson.GetBytes(body, "max_output_tokens"), gjson.GetBytes(body, "max_tokens")
+	over := func(value gjson.Result) bool { return value.Type == gjson.Number && value.Int() > cap }
+	if !over(output) && !over(legacy) || !gjson.ValidBytes(body) {
+		return body
+	}
+	out := body
+	var err error
+	if !output.Exists() || over(output) {
+		out, err = sjson.SetBytes(body, "max_output_tokens", cap)
+		if err != nil {
+			return body
+		}
+	} else if output.Type != gjson.Number {
+		return body
+	}
+	if legacy.Exists() {
+		out, err = sjson.DeleteBytes(out, "max_tokens")
+		if err != nil {
+			return body
+		}
+	}
+	return out
+}
 
 // ollamaCloudMaxTokensCap 返回账号配置的 max_tokens 上限。账号为 nil 或 extra 中
 // 无该键时返回默认值；键值为数值类型（float64/int64/int/json.Number）时返回其整数
@@ -74,7 +106,7 @@ func clampOllamaCloudMaxTokens(account *Account, body []byte) []byte {
 		clamped = true
 	}
 	if clamped && account != nil {
-		logger.L().Debug("openai chat_completions raw: clamped max_tokens for ollama cloud account",
+		logger.L().Debug("Ollama Cloud 输出预算已限制",
 			zap.Int64("account_id", account.ID),
 			zap.Int64("cap", cap),
 		)

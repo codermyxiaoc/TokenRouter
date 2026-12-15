@@ -26,6 +26,9 @@ func TestEvaluateContract(t *testing.T) {
 		{"wrong_type", `{"model":"jev-1.13.0","answers":{"sexual":{"type":"score","noul":0},"illicit":{"type":"noul","noul":0}}}`, false},
 		{"missing_model", `{"answers":{"sexual":{"type":"noul","noul":0},"illicit":{"type":"noul","noul":0}}}`, false},
 		{"invalid_json", `{bad`, false},
+		// 即使首个对象可解析，也必须拒绝超长响应或额外的第二个对象。
+		{"trailing_json", `{"model":"jev","answers":{"sexual":{"type":"noul","noul":0},"illicit":{"type":"noul","noul":0}}}{}`, false},
+		{"oversize", `{"model":"jev","answers":{"sexual":{"type":"noul","noul":0},"illicit":{"type":"noul","noul":0}}}` + strings.Repeat(" ", 1<<20), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

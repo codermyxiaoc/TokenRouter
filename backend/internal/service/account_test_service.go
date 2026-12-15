@@ -571,7 +571,7 @@ func (s *AccountTestService) testCNProviderAccountConnection(
 		if hint := cnAnthropicBaseURLMisconfigHint(baseURL); hint != "" && !account.IsOpenCodeGo() && !account.IsCommandCode() {
 			return s.sendErrorAndEnd(c, hint)
 		}
-		apiURL = strings.TrimRight(baseURL, "/") + "/v1/messages"
+		apiURL = anthropicMessagesBaseURL(baseURL) + "/v1/messages"
 		if account.IsOpenCodeGo() || account.IsCommandCode() {
 			apiURL = buildOpenAIEndpointURL(baseURL, "/v1/messages")
 		}

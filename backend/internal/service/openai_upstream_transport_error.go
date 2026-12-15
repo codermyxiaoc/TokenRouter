@@ -33,7 +33,6 @@ type openAITransportErrorClass struct {
 // openAIPersistentTransportErrorMarkers 匹配明确的持久代理或网络故障原因。
 var openAIPersistentTransportErrorMarkers = []string{
 	"connection refused",
-
 	"no route to host",
 	"network is unreachable",
 	"no such host",
@@ -113,14 +112,14 @@ func (s *OpenAIGatewayService) handleOpenAIUpstreamTransportError(ctx context.Co
 		return err
 	}
 
-	if class := classifyOpenAITransportError(err); class.Persistent && account != nil {
-		if !account.IsPoolMode() {
-			duration := openAITransportErrorTempUnschedDuration
-			if account.IsOpenAI() && !class.ProxyAuth {
-				duration = openAITransportReachabilityCooldown
-			}
-			s.tempUnscheduleOpenAITransportError(ctx, account, safeErr, duration)
+	// 池内节点不可达只换号。OpenAI 代理拒绝凭据是本地配置故障，换节点也无法恢复。
+	class := classifyOpenAITransportError(err)
+	if class.Persistent && account != nil && (!account.IsPoolMode() || (account.IsOpenAI() && class.ProxyAuth)) {
+		duration := openAITransportErrorTempUnschedDuration
+		if account.IsOpenAI() && !class.ProxyAuth {
+			duration = openAITransportReachabilityCooldown
 		}
+		s.tempUnscheduleOpenAITransportError(ctx, account, safeErr, duration)
 	}
 	return &UpstreamFailoverError{
 		StatusCode:   http.StatusBadGateway,

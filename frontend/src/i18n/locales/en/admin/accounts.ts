@@ -378,6 +378,9 @@ export default {
       antigravityProjectIdPlaceholder: 'your-gcp-project-id',
       antigravityProjectIdHint:
         'Antigravity standard-tier accounts that do not receive an automatic project_id need a user-owned GCP project.',
+      imageInputModels: 'Models accepting image inputs (optional)',
+      imageInputModelsHint: 'Enter exact upstream model IDs after mapping. This adds image input labels in the marketplace without granting access to new models. Leave blank to use existing capability data.',
+      imageInputModelsPlaceholder: 'Enter an upstream model ID and press Enter',
       accountSchedulingThresholdOverride: 'Account Auto-Pause Threshold Override',
       accountSchedulingThresholdOverrideHint:
         'Override the platform auto-pause threshold for this account only. Disable to use platform settings.',

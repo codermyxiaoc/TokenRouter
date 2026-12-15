@@ -93,6 +93,11 @@ func validateModelSyncProxy(account *Account) error {
 
 // FetchUpstreamSupportedModels 根据账号的上游 API 形态拉取实时支持模型列表。
 func (s *AccountTestService) FetchUpstreamSupportedModels(ctx context.Context, account *Account) ([]string, error) {
+	return s.fetchSupportedModels(ctx, account, nil)
+}
+
+// 管理员同步复用同一次列表请求，普通预览不保存能力。
+func (s *AccountTestService) fetchSupportedModels(ctx context.Context, account *Account, catalog *UpstreamModelCatalog) ([]string, error) {
 	if s == nil {
 		return nil, newUpstreamModelSyncConfigError("Account test service is not configured", nil)
 	}
@@ -131,7 +136,7 @@ func (s *AccountTestService) FetchUpstreamSupportedModels(ctx context.Context, a
 		return catalog.Models, nil
 	}
 
-	models, err := s.fetchUpstreamModelsWithRequest(req, account)
+	models, err := s.fetchUpstreamModelsWithRequest(req, account, catalog)
 	var nativeErr *UpstreamModelSyncError
 	if err == nil || !account.HasGeminiThirdPartyBaseURL() ||
 		!errors.As(err, &nativeErr) || !nativeErr.allowGeminiListFallback || ctx.Err() != nil {
@@ -151,7 +156,7 @@ func (s *AccountTestService) FetchUpstreamSupportedModels(ctx context.Context, a
 	}
 	compatReq.Header.Del("x-goog-api-key")
 	compatReq.Header.Set("Authorization", "Bearer "+strings.TrimSpace(account.GetCredential("api_key")))
-	models, compatErr := s.fetchUpstreamModelsWithRequest(compatReq, account)
+	models, compatErr := s.fetchUpstreamModelsWithRequest(compatReq, account, nil)
 	if compatErr == nil {
 		return models, nil
 	}
@@ -169,7 +174,7 @@ func (s *AccountTestService) FetchUpstreamSupportedModels(ctx context.Context, a
 }
 
 // fetchUpstreamModelsWithRequest 统一处理单次列表请求，复用代理、TLS、响应大小限制和模型解析。
-func (s *AccountTestService) fetchUpstreamModelsWithRequest(req *http.Request, account *Account) ([]string, error) {
+func (s *AccountTestService) fetchUpstreamModelsWithRequest(req *http.Request, account *Account, catalog *UpstreamModelCatalog) ([]string, error) {
 	body, err := s.readUpstreamModelsResponse(req, account)
 	if err != nil {
 		return nil, err
@@ -177,6 +182,10 @@ func (s *AccountTestService) fetchUpstreamModelsWithRequest(req *http.Request, a
 	extractModels := extractUpstreamModelIDs
 	if account.IsGrok() {
 		extractModels = extractGrokUpstreamModelIDs
+	} else if catalog != nil {
+		extractModels = func(body []byte) ([]string, error) {
+			return extractUpstreamModelIDsWithSelector(body, catalog.collectInputModalities)
+		}
 	}
 	models, err := extractModels(body)
 	if err != nil {
@@ -502,10 +511,12 @@ func (s *AccountTestService) buildOpenAIOAuthUpstreamModelsRequest(ctx context.C
 		)
 	}
 
+	// 查询参数和请求头使用同一份自动维护的身份，避免版本刷新时出现错配。
+	identity := resolveCodexOutboundIdentity(credentialAccount.GetOpenAIUserAgent())
 	modelsURL, err := buildCodexModelsManifestURL(
 		chatgptCodexModelsURL,
 		false,
-		CodexCanonicalClientVersion(),
+		identity.version,
 	)
 	if err != nil {
 		return nil, newUpstreamModelSyncConfigError("Invalid OpenAI Codex model list URL", err)
@@ -539,7 +550,6 @@ func (s *AccountTestService) buildOpenAIOAuthUpstreamModelsRequest(ctx context.C
 		req.Header.Set("Authorization", "Bearer "+accessToken)
 	}
 
-	identity := resolveCodexOutboundIdentity(credentialAccount.GetOpenAIUserAgent())
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Originator", identity.originator)
 	req.Header.Set("User-Agent", identity.userAgent)
@@ -547,7 +557,7 @@ func (s *AccountTestService) buildOpenAIOAuthUpstreamModelsRequest(ctx context.C
 	setOpenAIChatGPTAccountHeaders(req.Header, credentialAccount)
 	applyOpenCodeUpstreamUserAgent(credentialAccount, req.URL.String(), req.Header)
 	credentialAccount.ApplyHeaderOverrides(withoutHeaderOverrideRequestScope(req.Context()), req.Header)
-	enforceCodexIdentityHeadersWithUA(req.Header, credentialAccount.GetOpenAIUserAgent())
+	enforceCodexIdentityHeadersWithUA(req.Header, identity.userAgent)
 	return req, nil
 }
 
@@ -702,13 +712,40 @@ func buildGeminiModelsURL(base string) string {
 }
 
 type upstreamModelEntry struct {
-	ID           string          `json:"id"`
-	Slug         string          `json:"slug"`
-	Model        string          `json:"model"`
-	ModelID      string          `json:"modelId"`
-	ModelIDSnake string          `json:"model_id"`
-	Name         string          `json:"name"`
-	Meta         json.RawMessage `json:"_meta"`
+	ID              string          `json:"id"`
+	Slug            string          `json:"slug"`
+	Model           string          `json:"model"`
+	ModelID         string          `json:"modelId"`
+	ModelIDSnake    string          `json:"model_id"`
+	Name            string          `json:"name"`
+	Meta            json.RawMessage `json:"_meta"`
+	InputModalities json.RawMessage `json:"input_modalities"`
+	Modalities      json.RawMessage `json:"modalities"`
+}
+
+// 可选模态字段不影响旧版型号解析。只保留标准模态名，不落库其它上游字段。
+func (catalog *UpstreamModelCatalog) collectInputModalities(entry upstreamModelEntry) string {
+	id := upstreamModelEntryID(entry)
+	if id == "" {
+		return id
+	}
+	var input []string
+	if len(entry.InputModalities) == 0 || json.Unmarshal(entry.InputModalities, &input) != nil || len(input) == 0 {
+		var nested struct {
+			Input []string `json:"input"`
+		}
+		if len(entry.Modalities) == 0 || json.Unmarshal(entry.Modalities, &nested) != nil {
+			return id
+		}
+		input = nested.Input
+	}
+	if values := sanitizeModalities(input); len(values) > 0 {
+		if catalog.Metadata == nil {
+			catalog.Metadata = make(map[string]UpstreamModelMetadata)
+		}
+		catalog.Metadata[id] = UpstreamModelMetadata{InputModalities: values}
+	}
+	return id
 }
 
 type upstreamModelEntryMetadata struct {

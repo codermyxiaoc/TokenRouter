@@ -37,7 +37,7 @@ Compose 的 `.env` 还包含只供部署工具插值的变量：`SUB2API_IMAGE` 
 
 `gateway.video_max_processing_minutes`（环境变量 `GATEWAY_VIDEO_MAX_PROCESSING_MINUTES`）是独立 Video 任务从创建起的最长排队与生成时间，默认 180 分钟，0 沿用默认，负数或大于 10080 拒绝启动；声明式模板的 `poll.max_processing_minutes` 优先。超时仍未交付成品的任务失败并释放预扣，详见[未交付即释放](../domains/video_tasks.md#video_task_delivery_release)。
 
-`gateway.disable_openai_transport_error_cooldown`（环境变量 `GATEWAY_DISABLE_OPENAI_TRANSPORT_ERROR_COOLDOWN`）默认 `false`。非池模式 OpenAI 账号遇到 DNS 域名不存在、连接拒绝或网络不可达时冷却 30 秒，代理认证失败时冷却 10 分钟。设为 `true` 只关闭这两种传输故障冷却，错误记录与请求内 failover 不变，也不清除已有冷却、管理员暂停或其它类型冷却。共享出口仍故障时后续请求会继续尝试该账号。修改需要重启。
+`gateway.disable_openai_transport_error_cooldown`（环境变量 `GATEWAY_DISABLE_OPENAI_TRANSPORT_ERROR_COOLDOWN`）默认 `false`。OpenAI 账号遇到 DNS 域名不存在、连接拒绝或网络不可达时，非池模式冷却 30 秒，池模式只在本次请求内换号。代理拒绝认证时，两种模式均冷却 10 分钟。设为 `true` 只关闭这两种传输故障冷却，错误记录与请求内换号不变，也不清除已有冷却、管理员暂停或其它类型冷却。修改需要重启。
 
 `gateway.openai_ws.http_bridge_threshold_bytes` 默认 `0`，表示自动确定首帧触发 HTTP 桥的字节阈值。网关按账号记住上游握手声明的消息上限，最长 24 小时。上限大于 1 MiB 时预留 1 MiB，否则直接采用该上限。显式正值限制最大阈值。两者都没有时使用 15 MiB。该配置不改变客户端入站消息大小限制。
 

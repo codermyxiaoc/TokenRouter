@@ -265,6 +265,33 @@ describe('CreateAccountModal OpenAI account options', () => {
     wrapper.unmount()
   })
 
+  it('为可用账号保存精确的图片输入型号，切换平台时移除旧声明', async () => {
+    const wrapper = mountModal()
+    const field = '[data-testid="image-input-models"]'
+    await selectButtonByText(wrapper, 'OpenAI')
+    await selectButtonByText(wrapper, 'API Key')
+    const input = wrapper.get(field + ' input')
+    for (const name of [' Relay-Vision ', 'relay-vision']) {
+      await input.setValue(name)
+      await input.trigger('keydown', { key: 'Enter' })
+    }
+    await wrapper.get('form#create-account-form input[type="text"]').setValue('Vision')
+    await wrapper.get('form#create-account-form input[type="password"]').setValue('test-api-key')
+    await wrapper.get('form#create-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(createAccountMock.mock.calls[0][0].extra.image_input_models).toEqual(['Relay-Vision'])
+    wrapper.unmount()
+    const other = mountModal()
+    await selectButtonByText(other, 'OpenAI')
+    await other.get(field + ' input').setValue('model-a')
+    await other.get(field + ' input').trigger('keydown', { key: 'Enter' })
+    await selectButtonByText(other, 'Anthropic')
+    expect(other.find(field).exists()).toBe(false)
+    await selectButtonByText(other, 'OpenAI')
+    expect(other.get(field).text()).not.toContain('model-a')
+    other.unmount()
+  })
+
   it('enables group text sync independently of cost sync', async () => {
     const wrapper = mountModal()
     await selectButtonByText(wrapper, 'OpenAI')

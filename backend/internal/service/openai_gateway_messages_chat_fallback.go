@@ -123,6 +123,8 @@ func (s *OpenAIGatewayService) forwardAnthropicViaRawChatCompletions(
 		return nil, err
 	}
 	SetActualOpenAIUpstreamEndpoint(c, "/v1/chat/completions")
+	// 即使发送失败也保留本次映射后的模型。
+	SetOpsUpstreamModel(c, upstreamModel)
 	resp, err := s.sendCCUpstreamRequest(ctx, c, account, targetURL, chatBody, clientStream, apiKey, account.GetOpenAIUserAgent(), "", tlsRouterMatch...)
 	if err != nil {
 		return nil, err
@@ -159,7 +161,7 @@ func (s *OpenAIGatewayService) bufferChatCompletionsAsAnthropic(
 	accounts ...*Account,
 ) (*OpenAIForwardResult, error) {
 	requestID := resp.Header.Get("x-request-id")
-	ccResp, usage, err := s.readCCUpstreamJSONResponse(c, resp, writeAnthropicError, accounts...)
+	ccResp, usage, err := s.readCCUpstreamJSONResponse(c, resp, writeAnthropicError, upstreamModel, accounts...)
 	if err != nil {
 		return nil, err
 	}
@@ -245,7 +247,7 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsAnthropic(
 		}
 	}
 
-	scan = s.scanCCStream(c, resp, "openai messages chat fallback", requestID, startTime, emitChunk)
+	scan = s.scanCCStream(c, resp, "openai messages chat fallback", requestID, startTime, rawChatCompletionsReasoningCompatEnabled(account, upstreamModel), emitChunk)
 	usage := scan.Usage
 
 	if scan.Err != nil {

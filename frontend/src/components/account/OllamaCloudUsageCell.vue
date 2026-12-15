@@ -20,6 +20,15 @@
       color="emerald"
       data-testid="ollama-cloud-seven-day"
     />
+    <!-- 只有余额、没有滚动窗口的快照仍应可见。保留官方原文，不根据余额推测月度额度。 -->
+    <div
+      v-if="snapshot?.data?.balance && !snapshot.data.five_hour && !snapshot.data.seven_day"
+      class="truncate text-[10px] text-gray-500 dark:text-gray-400"
+      :title="balanceSnapshotTime"
+      data-testid="ollama-cloud-balance"
+    >
+      {{ t('admin.accounts.ollamaCloud.balance') }} {{ snapshot.data.balance }}
+    </div>
     <div v-if="state.configured" class="flex items-center pt-0.5">
       <button
         type="button"
@@ -57,6 +66,13 @@ const { t } = useI18n()
 const state = ref(props.account.ollama_cloud_usage)
 const refreshing = ref(false)
 const snapshot = computed(() => state.value?.snapshot)
+const balanceSnapshotTime = computed(() => {
+  const raw = snapshot.value?.fetched_at
+  if (!raw) return undefined
+  const date = new Date(raw)
+  const time = Number.isNaN(date.getTime()) ? raw : date.toLocaleString()
+  return `${t('admin.accounts.ollamaCloud.updatedAt')} ${time}`
+})
 
 watch(() => props.account.ollama_cloud_usage, (next) => {
   state.value = next

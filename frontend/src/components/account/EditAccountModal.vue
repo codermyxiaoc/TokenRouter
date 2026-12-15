@@ -1727,6 +1727,12 @@
         </span>
       </label>
 
+      <ImageInputModelsField
+        v-if="account && !account.parent_account_id && supportsImageInputDeclaration(account.platform, account.type)"
+        v-model="imageInputModels"
+        :platform="account.platform"
+      />
+
       <div
         v-if="supportsAccountSchedulingThresholdOverride"
         class="border-t border-gray-200 pt-4 dark:border-dark-600"
@@ -3141,6 +3147,8 @@ import ProxySelector from '@/components/common/ProxySelector.vue'
 import GroupSelector from '@/components/common/GroupSelector.vue'
 import CodexImageToolModeSelector from '@/components/account/CodexImageToolModeSelector.vue'
 import ModelWhitelistSelector from '@/components/account/ModelWhitelistSelector.vue'
+import ImageInputModelsField from './ImageInputModelsField.vue'
+import { normalizeImageInputModels, supportsImageInputDeclaration } from './imageInputModels'
 import QuotaLimitCard from '@/components/account/QuotaLimitCard.vue'
 import GrokBaseUrlPresets from '@/components/account/GrokBaseUrlPresets.vue'
 import OpenCodeGoProtocolRulesEditor from '@/components/account/OpenCodeGoProtocolRulesEditor.vue'
@@ -3589,6 +3597,7 @@ const antigravityWhitelistModels = ref<string[]>([])
 const antigravityModelMappings = ref<ModelMapping[]>([])
 const isSyncingAntigravityUpstream = ref(false)
 const tempUnschedEnabled = ref(false)
+const imageInputModels = ref<string[]>([])
 const accountSchedulingThresholdOverrideEnabled = ref(false)
 const accountSchedulingThresholdOverrideValue = ref(100)
 const ACCOUNT_SCHEDULING_THRESHOLD_CREDENTIAL_KEY = 'account_scheduling_threshold'
@@ -4220,6 +4229,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
   mixedScheduling.value = false
   allowOverages.value = false
   const extra = newAccount.extra as Record<string, unknown> | undefined
+  imageInputModels.value = normalizeImageInputModels(extra?.image_input_models)
   upstreamUsageEnabled.value = true
   upstreamUsageAdapter.value = 'sub2api'
   upstreamUsageBaseUrl.value = ''
@@ -6104,6 +6114,15 @@ const handleSubmit = async () => {
         delete newExtra.upstream_request_id_header
       }
       updatePayload.extra = newExtra
+    }
+
+    // 只提交管理员编辑的型号，空列表显式撤销声明，保留同次表单的其他配置。
+    if (!props.account.parent_account_id && supportsImageInputDeclaration(props.account.platform, props.account.type)) {
+      const previous = normalizeImageInputModels(props.account.extra?.image_input_models)
+      if (JSON.stringify(previous) !== JSON.stringify(imageInputModels.value)) {
+        const extra = (updatePayload.extra as Record<string, unknown> | undefined) ?? props.account.extra
+        updatePayload.extra = { ...extra, image_input_models: [...imageInputModels.value] }
+      }
     }
 
     // 倍率开关只通过顶层显式增量提交，不能回传弹窗打开时的旧开关或服务端快照。

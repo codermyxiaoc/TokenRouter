@@ -219,6 +219,7 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 	grokCacheIdentity string,
 	tlsRouterMatch ...TLSFingerprintRouterMatchResult,
 ) (*http.Response, error) {
+	body = applyRawChatCompletionsReasoningCompatRequest(account, body)
 	// DeepSeek thinking mode 要求历史 assistant 回传 reasoning_content。
 	// Responses→Chat 回退在缓存未命中时补单个空格，真实内容不会被覆盖。
 	body = ensureDeepSeekChatReasoningPlaceholders(account, body)
@@ -322,6 +323,7 @@ func (s *OpenAIGatewayService) scanCCStream(
 	logPrefix string,
 	requestID string,
 	startTime time.Time,
+	reasoningCompat bool,
 	emit func(*apicompat.ChatCompletionsChunk),
 ) ccStreamScanState {
 	var st ccStreamScanState
@@ -368,7 +370,12 @@ func (s *OpenAIGatewayService) scanCCStream(
 		}
 
 		var chunk apicompat.ChatCompletionsChunk
-		if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
+		// 合并多行 SSE 后再补齐字段，保留原始用量和错误观察。
+		data := []byte(payload)
+		if reasoningCompat {
+			data = normalizeOllamaCloudChatCompletionsResponseJSON(data)
+		}
+		if err := json.Unmarshal(data, &chunk); err != nil {
 			logger.L().Warn(logPrefix+": failed to parse chat stream chunk",
 				zap.Error(err),
 				zap.String("request_id", requestID),
@@ -590,6 +597,7 @@ func (s *OpenAIGatewayService) readCCUpstreamJSONResponse(
 	c *gin.Context,
 	resp *http.Response,
 	writeError compatErrorWriter,
+	upstreamModel string,
 	accounts ...*Account,
 ) (*apicompat.ChatCompletionsResponse, OpenAIUsage, error) {
 	respBody, err := ReadUpstreamResponseBody(resp.Body, s.cfg, c, openAITooLargeError)
@@ -606,6 +614,9 @@ func (s *OpenAIGatewayService) readCCUpstreamJSONResponse(
 			writeError(c, http.StatusBadGateway, "api_error", "Invalid Cline upstream response")
 			return nil, OpenAIUsage{}, err
 		}
+	}
+	if len(accounts) > 0 {
+		respBody = applyRawChatCompletionsReasoningCompatResponse(accounts[0], upstreamModel, respBody)
 	}
 	var ccResp apicompat.ChatCompletionsResponse
 	if err := json.Unmarshal(respBody, &ccResp); err != nil {

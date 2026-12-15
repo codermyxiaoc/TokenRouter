@@ -3520,6 +3520,12 @@
         <p class="input-hint">{{ t('admin.accounts.expiresAtHint') }}</p>
       </div>
 
+      <ImageInputModelsField
+        v-if="supportsImageInputDeclaration(form.platform, accountCategory === 'oauth-based' ? 'oauth' : accountCategory)"
+        v-model="imageInputModels"
+        :platform="form.platform"
+      />
+
       <!-- 账号级自动停调阈值覆盖（可选）：关闭时跟随平台，100 表示关闭停调 -->
       <div
         v-if="supportsCreateSchedulingThresholdOverride"
@@ -4604,6 +4610,8 @@ import Icon from '@/components/icons/Icon.vue'
 import ProxySelector from '@/components/common/ProxySelector.vue'
 import GroupSelector from '@/components/common/GroupSelector.vue'
 import ModelWhitelistSelector from '@/components/account/ModelWhitelistSelector.vue'
+import ImageInputModelsField from './ImageInputModelsField.vue'
+import { normalizeImageInputModels, supportsImageInputDeclaration } from './imageInputModels'
 import QuotaLimitCard from '@/components/account/QuotaLimitCard.vue'
 import GrokBaseUrlPresets from '@/components/account/GrokBaseUrlPresets.vue'
 import OpenCodeGoProtocolRulesEditor from '@/components/account/OpenCodeGoProtocolRulesEditor.vue'
@@ -4694,6 +4702,7 @@ const setUpstreamBillingFlag = (field: 'probe' | 'sync', enabled: boolean) => {
   if (field === 'probe' && !enabled) upstreamGroupSyncEnabled.value = false
   upstreamBillingFlags.value = updateUpstreamBillingFlags(upstreamBillingFlags.value, field, enabled)
 }
+const imageInputModels = ref<string[]>([])
 const upstreamRequestIdHeader = ref('')
 const withUpstreamRequestIdHeader = <T extends Record<string, unknown> | undefined>(extra: T): T | Record<string, unknown> => {
   const name = upstreamRequestIdHeader.value.trim()
@@ -5571,6 +5580,7 @@ const applyOpenAIOAuthImportDefaultsToForm = () => {
   }
 
   const extra = defaults.extra || {}
+  imageInputModels.value = normalizeImageInputModels(extra.image_input_models)
   if (extra.openai_passthrough === true || extra.openai_oauth_passthrough === true) {
     openaiPassthroughEnabled.value = true
   }
@@ -5752,6 +5762,7 @@ const supportsCreateSchedulingThresholdOverride = computed(() =>
   (SCHEDULING_THRESHOLD_PLATFORMS as readonly string[]).includes(form.platform)
 )
 watch(() => form.platform, () => {
+  imageInputModels.value = []
   createSchedulingThresholdOverrideEnabled.value = false
   createSchedulingThresholdOverrideValue.value = 100
 })
@@ -6444,6 +6455,7 @@ const submitCreateAccount = async (
 
 // Methods
 const resetForm = () => {
+  imageInputModels.value = []
   createSchedulingThresholdOverrideEnabled.value = false
   createSchedulingThresholdOverrideValue.value = 100
   ignoreDefaultTierDowngrade.value = false
@@ -6627,6 +6639,9 @@ const buildOpenAIExtra = (base?: Record<string, unknown>): Record<string, unknow
       ? openAIOAuthImportDefaults.value?.extra
       : undefined
   const extra: Record<string, unknown> = { ...(defaultsExtra || {}), ...(base || {}) }
+  // OAuth 单条授权与批量导入也共用这个入口。
+  if (imageInputModels.value.length) extra.image_input_models = [...imageInputModels.value]
+  else delete extra.image_input_models
   if (accountCategory.value === 'oauth-based') {
     extra.openai_oauth_responses_websockets_v2_mode = openaiOAuthResponsesWebSocketV2Mode.value
     extra.openai_oauth_responses_websockets_v2_enabled = isOpenAIWSModeEnabled(openaiOAuthResponsesWebSocketV2Mode.value)
@@ -7467,6 +7482,9 @@ const createAccountAndFinish = async (
   }
   // 配额账号统一保存总、日与周额度，Vertex 与 API Key 使用相同规则。
   let finalExtra = withUpstreamRequestIdHeader(extra)
+  if (imageInputModels.value.length && supportsImageInputDeclaration(platform, type)) {
+    finalExtra = { ...finalExtra, image_input_models: [...imageInputModels.value] }
+  }
   if (supportsAccountQuota(type)) {
     const quotaExtra: Record<string, unknown> = { ...(finalExtra || {}) }
     if (editQuotaLimit.value != null && editQuotaLimit.value > 0) {

@@ -38,6 +38,8 @@ OpenAI 兼容请求的显式粘性会话头按 `session-id`、`session_id`、`co
 <a id="openai_protocol_dispatch"></a>
 ## 协议与传输
 
+OpenAI 兼容账号连接官方 Ollama Cloud 时，Chat 与 Responses 按实际出站地址限制过大的输出预算，默认上限 65,535，`extra.ollama_max_tokens_cap` 为非正数时关闭。官方 Responses 使用单一 `/v1/responses`，普通 DeepSeek 仍使用原路径。Chat 和兼容回退在最终目标为 Ollama 的 DeepSeek 时双向兼容推理字段，其他 OpenAI API Key 中转可显式启用 `openai_chat_reasoning_content`。历史用量快照不能决定本次请求用什么协议。
+
 OpenAI 平台拥有以下正式协议族：
 
 | 协议 | 处理边界 |
@@ -57,7 +59,7 @@ OpenAI API Key 的 Messages 入口可启用搜索模拟，复用现有全局搜�
 <a id="codex_native_images"></a>
 ### OAuth 原生 Codex Images
 
-`/v1/images/generations` 可直接提交参考图片、遮罩与标注，原生通道将其组装为 `images`、`mask` 和 `markup`。带图片输入的生成仍使用 generations 端点。启用图片安全换号策略后，同一账号只允许提交一次，编辑端点拒绝不会在同一账号自动重发生成。
+`/v1/images/generations` 可直接提交参考图片、遮罩与标注，原生通道将其组装为 `images`、`mask` 和 `markup`。若原生编辑端点明确返回 404 或 405 且允许换号，备用 Codex 账号映射到同一实际型号时，可在原发送预算内改用 generations 并保留三类输入。模型不存在时不切端点。已受理、已有用量或结果未知时不重发。启用图片安全换号策略后，同一账号只允许提交一次。
 
 第三方 API Key 客户端可使用 `/v1/images/generations/async`、`/v1/images/edits/async` 提交任务，以 `/v1/images/tasks/:task_id` 轮询。后台仍执行完整同步网关链路和当前 Token/图片结算规则，结果转存 S3 后返回链接；功能默认关闭，不隐式改变同步 SDK 行为。配置、归属、重启与账务边界见[异步图片与任务记录](../domains/media_tasks.md)。
 
@@ -146,6 +148,8 @@ OpenAI 兼容非流式响应的 usage 按 `usage`、`response.usage`、`data.usa
 
 <a id="responses_bridge_compatibility"></a>
 ### Responses 桥接保真
+
+GPT-6.1 Sol、Terra、GPT-6.2 Sol、Astra 和 GPT-6.3 Astra 带工具的请求仍先遵守账号协议配置。Responses 转 Chat 的上游明确以 400 拒绝工具并要求 Responses 时，只有完整错误、没有执行或用量证据且允许换号的请求才尝试其它账号。不对原账号计健康故障。换号耗尽后优先使用已有错误透传规则，否则返回 400。普通工具参数错误不触发这一行为。
 
 官方 Codex OAuth 类账号通过 Messages 使用支持工具搜索的 GPT-6 Astra、GPT-6.1 Sol/Terra 和 GPT-6.2 模型时，Claude 的延迟工具经 Responses 原生 `tool_search` 公开。强制选择未公开工具时沿用普通函数。托管网页搜索返回可用来源。上游以空 `output` 结束时，非流式响应按已接收事件还原文本、工具、推理及搜索结果。
 

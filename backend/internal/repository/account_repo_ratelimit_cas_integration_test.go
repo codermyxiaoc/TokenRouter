@@ -107,7 +107,9 @@ func TestAccountRepositoryOllama429GenerationAlwaysAdvances(t *testing.T) {
 		current, err := repo.GetByID(ctx, account.ID)
 		require.NoError(t, err)
 		require.True(t, current.RateLimitedAt.After(*previous.RateLimitedAt))
-		require.Equal(t, reset, *current.RateLimitResetAt)
+		// PostgreSQL 按会话时区返回 timestamptz，统一到 UTC 后精确比较同一恢复时刻。
+		require.NotNil(t, current.RateLimitResetAt)
+		require.Equal(t, reset, current.RateLimitResetAt.UTC())
 		updated, err := repo.SetRateLimitedIfUnchanged(ctx, account.ID, current.UpdatedAt, first.RateLimitedAt, first.RateLimitResetAt, reset.Add(time.Hour))
 		require.NoError(t, err)
 		require.False(t, updated, "旧回调不能借用当前 updated_at 越过新的限流代次")

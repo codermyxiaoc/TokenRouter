@@ -129,6 +129,40 @@ func TestHandleOpenAIUpstreamTransportError_PersistentEvictsAndFailsOver(t *test
 	require.Equal(t, 0, rec.Body.Len())
 }
 
+// 池模式的节点故障与代理凭据故障处理不同，关闭冷却时一律只换号。
+func TestOpenAITransportPoolCooldown(t *testing.T) {
+	for _, tc := range []struct {
+		name, message      string
+		disabled, cooldown bool
+	}{
+		{"节点不可达", "dial tcp: connection refused", false, false},
+		{"代理认证失败", "socks connect tcp: username/password authentication failed", false, true},
+		{"代理拒绝", "407 Proxy Authentication Required", false, true},
+		{"运维关闭冷却", "407 Proxy Authentication Required", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := &openAITransportAccountRepoStub{}
+			svc := &OpenAIGatewayService{accountRepo: repo, cfg: &config.Config{}}
+			svc.cfg.Gateway.DisableOpenAITransportErrorCooldown = tc.disabled
+			account := &Account{ID: 9237, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"pool_mode": true}}
+			c, rec := newOpenAITransportErrTestContext()
+			before := time.Now()
+			err := svc.handleOpenAIUpstreamTransportError(context.Background(), c, account, errors.New(tc.message), false)
+			var failover *UpstreamFailoverError
+			require.ErrorAs(t, err, &failover)
+			require.True(t, failover.ShouldRetryNextAccount())
+			require.Empty(t, rec.Body.String())
+			require.Equal(t, tc.cooldown, svc.isOpenAIAccountRuntimeBlocked(account))
+			if tc.cooldown {
+				require.Len(t, repo.tempUnschedCalls, 1)
+				require.WithinDuration(t, before.Add(10*time.Minute), repo.tempUnschedCalls[0].until, 2*time.Second)
+			} else {
+				require.Empty(t, repo.tempUnschedCalls)
+			}
+		})
+	}
+}
+
 func TestHandleOpenAIUpstreamTransportError_TransientFailsOverWithoutEviction(t *testing.T) {
 	repo := &openAITransportAccountRepoStub{}
 	svc := &OpenAIGatewayService{accountRepo: repo}

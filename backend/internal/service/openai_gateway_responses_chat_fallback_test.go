@@ -256,6 +256,64 @@ func TestForwardResponses_AutoSupportedAccountStillUsesResponsesEndpoint(t *test
 	require.Equal(t, "max", *result.ReasoningEffort)
 }
 
+// 不凭模型名提前排除 Chat 账号，只有实际请求被明确拒绝时才允许尝试其它账号。
+func TestResponsesChatToolsCompatibilityFailover(t *testing.T) {
+	const rejected = `{"error":{"type":"invalid_request_error","message":"Tool calls are only supported on the Responses API"}}`
+	for _, tc := range []struct {
+		name, model, response            string
+		hasTools, managed, switchAccount bool
+	}{
+		{"Sol", "gpt-6.1-sol", rejected, true, true, true},
+		{"Terra", "gpt-6.1-terra", rejected, true, true, true},
+		{"Astra", "gpt-6.3-astra", `{"error":{"code":"tools_require_responses"}}`, true, true, true},
+		{"普通请求", "gpt-6.1-sol", rejected, false, true, false},
+		{"工具结果缺字段", "gpt-6.1-sol", `{"error":{"message":"Tool responses require a valid ID"}}`, true, true, false},
+		{"已有输出", "gpt-6.1-sol", `{"output":[{"type":"function_call"}],"error":{"code":"tools_require_responses"}}`, true, true, false},
+		{"单账号测试", "gpt-6.1-sol", rejected, true, false, false},
+		{"无关型号", "gpt-5.4", rejected, true, true, false},
+		{"已有用量", "gpt-6.1-sol", `{"usage":{"prompt_tokens":2},"error":{"code":"tools_require_responses"}}`, true, true, false},
+		{"工具参数有误", "gpt-6.1-sol", `{"error":{"type":"invalid_request_error","code":"invalid_function_parameters","message":"Invalid tool schema"}}`, true, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tools := ""
+			if tc.hasTools {
+				tools = `,"tools":[{"type":"function","name":"lookup","parameters":{"type":"object","properties":{}}}]`
+			}
+			body := []byte(`{"model":"alias","input":"hello"` + tools + `}`)
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
+			c.Request.Header.Set("Content-Type", "application/json")
+			upstream := &httpUpstreamRecorder{resp: &http.Response{
+				StatusCode: http.StatusBadRequest, Header: http.Header{"Content-Type": []string{"application/json"}},
+				Body: io.NopCloser(strings.NewReader(tc.response)),
+			}}
+			svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: upstream}
+			if tc.managed {
+				svc.accountRepo = stubOpenAIAccountRepo{}
+			}
+			account := forceChatResponsesFallbackAccount()
+			account.Credentials["model_mapping"] = map[string]any{"alias": tc.model}
+			_, err := svc.Forward(context.Background(), c, account, body)
+			require.Error(t, err)
+			require.NotNil(t, upstream.lastReq)
+			require.Equal(t, "/v1/chat/completions", upstream.lastReq.URL.Path)
+			require.Equal(t, tc.model, gjson.GetBytes(upstream.lastBody, "model").String())
+			var failure *UpstreamFailoverError
+			if tc.switchAccount {
+				require.ErrorAs(t, err, &failure)
+				require.True(t, failure.ShouldRetryNextAccount())
+				require.False(t, failure.ShouldReportAccountScheduleFailure())
+				require.False(t, failure.RetryableOnSameAccount)
+				require.False(t, c.Writer.Written())
+			} else {
+				require.NotErrorAs(t, err, &failure)
+				require.Equal(t, http.StatusBadRequest, rec.Code)
+			}
+		})
+	}
+}
+
 func forceChatResponsesFallbackAccount() *Account {
 	account := rawChatCompletionsTestAccount()
 	account.Extra = map[string]any{

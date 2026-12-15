@@ -68,7 +68,7 @@ func TestSmartRoutingChatStreamFramingCompatibilityAndBounds(t *testing.T) {
 		cfg := rawChatCompletionsTestConfig()
 		cfg.Gateway.MaxLineSize = limit
 		svc := &OpenAIGatewayService{cfg: cfg}
-		return svc.scanCCStream(c, &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"text/event-stream"}}, Body: io.NopCloser(reader)}, "local framing", "local framing", time.Now(), emit)
+		return svc.scanCCStream(c, &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"text/event-stream"}}, Body: io.NopCloser(reader)}, "local framing", "local framing", time.Now(), false, emit)
 	}
 	t.Run("complete_data_delivered_before_next_read_without_blank", func(t *testing.T) {
 		emitted := false

@@ -1323,6 +1323,15 @@ func (s *PricingService) GetModelPricing(modelName string) *LiteLLMModelPricing 
 		return pricing
 	}
 	fallbackModel := normalizeModelNameForPricing(lastSegment(modelLower))
+	// Ollama 等平台的 GPT 标签不是部署版本。先保留完整目录价，再精确查基名，
+	// 不能把 gpt-j:6b、gpt-oss:120b-cloud 等未知产品猜成默认 OpenAI 型号。
+	if strings.HasPrefix(fallbackModel, "gpt-") && strings.Contains(fallbackModel, ":") {
+		_, tag, _ := strings.Cut(lastSegment(modelLower), ":")
+		if tag == "" || strings.Contains(tag, ":") {
+			return nil
+		}
+		return s.lookupModelCatalogEntryLocked(buildModelLookupCandidates(strings.TrimSuffix(modelLower, ":"+tag)))
+	}
 
 	// 2. 去除日期和部署版本段后，按基础名称模糊匹配。
 	// claude-opus-4-5-20251101 -> claude-opus-4-5

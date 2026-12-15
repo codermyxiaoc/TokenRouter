@@ -66,6 +66,9 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 				return nil, nil, err
 			}
 			targetURL = buildAnthropicMessagesURL(validatedURL)
+			if isOllamaCloudOutboundBaseURL(validatedURL) {
+				body = clampOllamaCloudMaxTokens(account, body)
+			}
 		}
 	} else if account.IsCustomBaseURLEnabled() {
 		customURL := account.GetCustomBaseURL()

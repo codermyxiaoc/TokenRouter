@@ -409,6 +409,20 @@ func TestOllamaCloudUsageCredentialAndBulkUpdatesPreserveManagedStateOnlyWhenSaf
 	require.NotContains(t, rawUpdated.Extra, service.OllamaCloudUsageAutoRefreshExtraKey)
 	require.NotContains(t, rawUpdated.Extra, service.OllamaCloudUsageSnapshotExtraKey)
 
+	// 显式 JSON null 参与 SQL 逻辑比较时必须清除旧身份，不能把未知结果当作地址仍相同。
+	cleared := newAccount("ollama-cleared-base-url")
+	count, err := repo.BulkUpdate(ctx, []int64{cleared.ID}, service.AccountBulkUpdate{
+		Credentials: map[string]any{"base_url": nil},
+	})
+	require.NoError(t, err)
+	require.Equal(t, int64(1), count)
+	cleared, err = repo.GetByID(ctx, cleared.ID)
+	require.NoError(t, err)
+	require.Nil(t, cleared.Credentials["base_url"])
+	require.NotContains(t, cleared.Extra, service.OllamaCloudUsageSessionExtraKey)
+	require.NotContains(t, cleared.Extra, service.OllamaCloudUsageAutoRefreshExtraKey)
+	require.NotContains(t, cleared.Extra, service.OllamaCloudUsageSnapshotExtraKey)
+
 	bulkAccount := newAccount("ollama-bulk-credentials")
 	rows, err := repo.BulkUpdate(ctx, []int64{bulkAccount.ID}, service.AccountBulkUpdate{
 		Credentials: map[string]any{"base_url": "HTTPS://WWW.OLLAMA.COM:443/v1"},

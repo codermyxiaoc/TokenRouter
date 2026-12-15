@@ -1849,6 +1849,9 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesOAuth(
 		return nil, err
 	}
 	direct := usesCodexDirectImages(upstreamModel) && !isOpenAIImagesForceResponses(ctx)
+	if direct && parsed.IsEdits() && shouldUseUnifiedCodexEdits(ctx, account.ID, upstreamModel) {
+		ctx = withOpenAIImagesForceUnifiedGenerations(ctx)
+	}
 	beginUpstreamResponseModelObservation(c)
 	SetOpsUpstreamModel(c, upstreamModel)
 	// 记录每个上传分片的类型与大小（不含内容），便于排查上游拒绝的图片。
@@ -1955,13 +1958,18 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesOAuth(
 		}
 		_ = resp.Body.Close()
 		respBody = s.redactAgentIdentitySensitiveBody(upstreamCtx, account, respBody)
+		// 模型不存在不等同于编辑端点不可用，不能据此切换接口。
+		endpointUnavailable := (resp.StatusCode == http.StatusMethodNotAllowed || resp.StatusCode == http.StatusNotFound) &&
+			!isOpenAICompatibleModelNotFoundBody(respBody)
 		if ImageAttemptHasPolicy(ctx) {
 			resp.Body = io.NopCloser(bytes.NewReader(respBody))
-			return s.imageAttemptHTTPFailure(ctx, c, account, resp, respBody, upstreamModel)
+			result, failure := s.imageAttemptHTTPFailure(ctx, c, account, resp, respBody, upstreamModel)
+			if direct && parsed.IsEdits() && !isOpenAIImagesForceUnifiedGenerations(ctx) && endpointUnavailable {
+				rememberUnavailableCodexEdits(ctx, upstreamModel)
+			}
+			return result, failure
 		}
 		// 只在端点明确不存在时切换一次协议；网络失败、限流和服务错误不触发二次生成。
-		endpointUnavailable := resp.StatusCode == http.StatusMethodNotAllowed ||
-			(resp.StatusCode == http.StatusNotFound && !isOpenAICompatibleModelNotFoundBody(respBody))
 		if direct && parsed.IsEdits() && !isOpenAIImagesForceUnifiedGenerations(ctx) && endpointUnavailable {
 			return s.forwardOpenAIImagesOAuth(withOpenAIImagesForceUnifiedGenerations(ctx), c, account, parsed, channelMappedModel, tlsRouterMatch...)
 		}

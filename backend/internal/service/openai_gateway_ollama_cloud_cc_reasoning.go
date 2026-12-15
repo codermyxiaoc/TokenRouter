@@ -4,84 +4,43 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/TokenFlux/TokenRouter/internal/pkg/openai_compat"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
 
-// Ollama Cloud 的 OpenAI 兼容 /v1/chat/completions 把思维放在 reasoning / thinking，
-// 而 DeepSeek/OpenAI 客户端只认 reasoning_content。仅在 raw CC 直转路径上做 wire JSON
-// 双向补齐，不改 CC↔Responses / Anthropic / Grok 桥。vLLM、SGLang 等自托管上游同样
-// 返回 reasoning，其 OpenAI API Key 账号可通过 OpenAIChatReasoningContentExtraKey 启用
-// 同一套补齐。
-
-// OpenAIChatReasoningContentExtraKey 是账号 extra 中的可选开关，通过 admin 账号更新 API
-// 的 extra 字段设置。为 true 时，OpenAI API Key 账号在 raw CC 直转路径上启用与 Ollama
-// Cloud 相同的 reasoning 字段补齐。
+// OpenAIChatReasoningContentExtraKey 允许兼容上游显式补齐 Chat 的推理字段。
 const OpenAIChatReasoningContentExtraKey = "openai_chat_reasoning_content"
 
-// OpenAI API Key 可明确启用这一转换，Ollama 仍以实际账号协议判断。
-func rawChatCompletionsReasoningCompatEnabled(account *Account) bool {
-	return isOllamaCloudRawChatCompletionsAccount(account) || account != nil && account.IsOpenAIApiKey() && account.getExtraBool(OpenAIChatReasoningContentExtraKey)
+// 自动兼容只看本次 Chat 的真实地址和映射后模型，历史管理会话快照不能决定出站协议。
+func rawChatCompletionsReasoningCompatEnabled(account *Account, upstreamModel string) bool {
+	if account == nil || account.Type != AccountTypeAPIKey {
+		return false
+	}
+	return account.IsOpenAIApiKey() && account.getExtraBool(OpenAIChatReasoningContentExtraKey) ||
+		isDeepSeekModel(upstreamModel) && isOllamaCloudOutboundBaseURL(account.GetOpenAIBaseURL())
 }
 
-func isOllamaCloudRawChatCompletionsAccount(account *Account) bool {
-	if account == nil || account.Platform != PlatformOpenAI || account.Type != AccountTypeAPIKey {
-		return false
-	}
-	// fork 将手动模式与探测状态分开存储；两者合并后的实际协议为 Chat 时才启用桥。
-	if openai_compat.ResolveUpstreamTextProtocol(
-		account.Extra,
-		openai_compat.TextProtocolResponses,
-	) != openai_compat.TextProtocolChatCompletions {
-		return false
-	}
-	if accountHasOllamaCloudUsageExtra(account) {
-		return true
-	}
-	if account.Credentials == nil {
-		return false
-	}
-	baseURL, _ := account.Credentials["base_url"].(string)
-	return isOllamaCloudBaseURL(baseURL)
-}
-
-func accountHasOllamaCloudUsageExtra(account *Account) bool {
-	if account == nil || account.Extra == nil {
-		return false
-	}
-	for _, key := range []string{
-		OllamaCloudUsageSessionExtraKey,
-		OllamaCloudUsageAutoRefreshExtraKey,
-		OllamaCloudUsageSnapshotExtraKey,
-	} {
-		if _, ok := account.Extra[key]; ok {
-			return true
-		}
-	}
-	return false
-}
-
+// Chat 原生和两条回退路径均在完成模型映射后调用。限额与推理兼容独立判断。
 func applyRawChatCompletionsReasoningCompatRequest(account *Account, body []byte) []byte {
-	if !rawChatCompletionsReasoningCompatEnabled(account) || len(body) == 0 {
+	if account == nil || account.Type != AccountTypeAPIKey || len(body) == 0 {
 		return body
 	}
-	body = normalizeOllamaCloudChatCompletionsRequest(body)
-	return clampOllamaCloudMaxTokens(account, body)
+	official := isOllamaCloudOutboundBaseURL(account.GetOpenAIBaseURL())
+	if account.IsOpenAIApiKey() && account.getExtraBool(OpenAIChatReasoningContentExtraKey) ||
+		official && isDeepSeekModel(gjson.GetBytes(body, "model").String()) {
+		body = normalizeOllamaCloudChatCompletionsRequest(body)
+	}
+	if official {
+		body = clampOllamaCloudMaxTokens(account, body)
+	}
+	return body
 }
 
-func applyRawChatCompletionsReasoningCompatResponse(account *Account, body []byte) []byte {
-	if !rawChatCompletionsReasoningCompatEnabled(account) || len(body) == 0 {
+func applyRawChatCompletionsReasoningCompatResponse(account *Account, upstreamModel string, body []byte) []byte {
+	if !rawChatCompletionsReasoningCompatEnabled(account, upstreamModel) || len(body) == 0 {
 		return body
 	}
 	return normalizeOllamaCloudChatCompletionsResponseJSON(body)
-}
-
-func applyRawChatCompletionsReasoningCompatSSELine(account *Account, line string) string {
-	if !rawChatCompletionsReasoningCompatEnabled(account) || line == "" {
-		return line
-	}
-	return normalizeOllamaCloudChatCompletionsSSELine(line)
 }
 
 func normalizeOllamaCloudChatCompletionsRequest(body []byte) []byte {

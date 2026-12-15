@@ -21,6 +21,35 @@ import (
 	"go.uber.org/zap"
 )
 
+// OpenAIResponsesToolsUnsupportedReason 用于区分协议能力不匹配和账号自身故障。
+const OpenAIResponsesToolsUnsupportedReason GatewayFailureReason = "openai_responses_tools_unsupported"
+
+// 自建上游可能扩展了 Chat 工具能力，因此先按配置发送。仅在明确拒绝、且没有执行或计费证据时换号。
+func chatToolsRequireResponses(model string, body []byte) bool {
+	if !isOpenAIGPT61SolModel(model) && !isOpenAIGPT61TerraModel(model) && openAIAstraOrSolModelID(model) == "" {
+		return false
+	}
+	if !gjson.ValidBytes(body) || gjson.GetBytes(body, "id").Exists() || gjson.GetBytes(body, "usage").Exists() ||
+		gjson.GetBytes(body, "choices").Exists() || gjson.GetBytes(body, "response").Exists() || gjson.GetBytes(body, "output").Exists() {
+		return false
+	}
+	if hit, _, _ := detectOpenAICyberPolicy(body); hit {
+		return false
+	}
+	code := strings.ToLower(gjson.GetBytes(body, "error.code").String())
+	switch code {
+	case "tools_require_responses", "tool_calls_require_responses":
+		return true
+	case "", "invalid_request_error", "unsupported_parameter", "unsupported_value":
+		message := strings.ToLower(gjson.GetBytes(body, "error.message").String())
+		// “tool responses”也可能指工具返回值，只有明确指定 Responses 接口才判协议不匹配。
+		return strings.Contains(message, "tool") && (strings.Contains(message, "responses api") || strings.Contains(message, "/responses")) &&
+			(strings.Contains(message, "require") || strings.Contains(message, "only supported") ||
+				strings.Contains(message, "only available") || strings.Contains(message, "must use"))
+	}
+	return false
+}
+
 // forwardResponsesViaRawChatCompletions 将 `/v1/responses` 入站请求桥接到
 // 只支持 `/v1/chat/completions` 的上游。
 func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
@@ -117,7 +146,21 @@ func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode >= 400 {
-		respBody, upstreamMsg := s.readOpenAIUpstreamError(resp)
+		respBody, upstreamMsg, complete := s.readOpenAIUpstreamErrorWithCompleteness(resp)
+		if resp.StatusCode == http.StatusBadRequest && complete && len(effectiveTools) != 0 &&
+			s.accountRepo != nil && account.IsOpenAIApiKey() && account.ShouldHandleErrorCode(resp.StatusCode) &&
+			!IsOpenAICyberWarningPayload(respBody, upstreamMsg) && !isOpenAIContextWindowError(upstreamMsg, respBody) &&
+			chatToolsRequireResponses(upstreamModel, respBody) {
+			appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
+				Platform: account.Platform, AccountID: account.ID, AccountName: account.Name,
+				UpstreamStatusCode: resp.StatusCode, UpstreamRequestID: resp.Header.Get("x-request-id"),
+				Kind: "failover", Scope: "request", Message: upstreamMsg,
+			})
+			return nil, &UpstreamFailoverError{
+				StatusCode: resp.StatusCode, ResponseBody: respBody, Scope: GatewayFailureScopeRequest,
+				Reason: OpenAIResponsesToolsUnsupportedReason, NextAccountAction: NextAccountRetry,
+			}
+		}
 		if foErr := s.failoverOpenAIUpstreamHTTPError(ctx, c, account, resp, respBody, upstreamMsg, upstreamModel); foErr != nil {
 			return nil, foErr
 		}
@@ -146,7 +189,7 @@ func (s *OpenAIGatewayService) bufferChatCompletionsAsResponses(
 	accounts ...*Account,
 ) (*OpenAIForwardResult, error) {
 	requestID := resp.Header.Get("x-request-id")
-	ccResp, usage, err := s.readCCUpstreamJSONResponse(c, resp, writeOpenAIResponsesFallbackError, accounts...)
+	ccResp, usage, err := s.readCCUpstreamJSONResponse(c, resp, writeOpenAIResponsesFallbackError, upstreamModel, accounts...)
 	if err != nil {
 		return nil, err
 	}
@@ -237,7 +280,7 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 		c.Writer.Flush()
 	}
 
-	scan = s.scanCCStream(c, resp, "openai responses chat fallback", requestID, startTime, func(chunk *apicompat.ChatCompletionsChunk) {
+	scan = s.scanCCStream(c, resp, "openai responses chat fallback", requestID, startTime, rawChatCompletionsReasoningCompatEnabled(account, upstreamModel), func(chunk *apicompat.ChatCompletionsChunk) {
 		outputStarted = outputStarted || chatChunkStartsResponsesOutput(chunk)
 		events := apicompat.ChatCompletionsChunkToResponsesEvents(chunk, state)
 		s.cacheReasoningItemsFromEvents(events)

@@ -15,6 +15,8 @@
 <a id="anthropic_account_and_transport"></a>
 ## 账号与认证
 
+目标为官方 Ollama Cloud 的 API Key 账号使用 Bearer 认证，构造 Messages、计数和管理员测试请求时只保留一层 `/v1`。过大的 Messages 输出预算遵守账号的 `ollama_max_tokens_cap`，默认 65,535。其它中转继续遵守原有地址和账号认证配置。
+
 Anthropic 管理端正式支持以下账号：
 
 | 类型 | 上游认证和边界 |

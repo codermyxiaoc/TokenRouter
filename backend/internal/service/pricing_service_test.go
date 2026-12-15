@@ -11,6 +11,25 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// 带标签模型优先使用字面价，缺失时仅认同一基名，不允许借用通用 GPT 价卡。
+func TestTaggedGPTPricingRequiresIdentifiedModel(t *testing.T) {
+	prices := &PricingService{pricingData: map[string]*LiteLLMModelPricing{
+		"gpt-5.4":          {InputCostPerToken: 2.5e-6},
+		"gpt-4o-mini":      {InputCostPerToken: 0.3e-6},
+		"gpt-4o-mini:free": {},
+		"gpt-oss:20b":      {InputCostPerToken: 0.1e-6},
+	}}
+	require.Same(t, prices.pricingData["gpt-4o-mini:free"], prices.GetModelPricing("gpt-4o-mini:free"))
+	require.Same(t, prices.pricingData["gpt-4o-mini"], prices.GetModelPricing("openai/gpt-4o-mini:latest"))
+	require.Same(t, prices.pricingData["gpt-oss:20b"], prices.GetModelPricing("gpt-oss:20b"))
+	billing := NewBillingService(&config.Config{}, prices)
+	for _, name := range []string{"gpt-j:6b", "ollama/gpt-oss:120b-cloud", "gpt-oss:120b"} {
+		require.Nil(t, prices.GetModelPricing(name), name)
+		_, err := billing.GetModelPricing(name)
+		require.ErrorIs(t, err, ErrModelPricingUnavailable, name)
+	}
+}
+
 func TestPricingSchedulerBlankRemoteURLDoesNotStart(t *testing.T) {
 	svc := NewPricingService(&config.Config{Pricing: config.PricingConfig{RemoteURL: "  \t  "}}, nil)
 	defer svc.Stop()

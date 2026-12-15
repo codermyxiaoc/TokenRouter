@@ -117,6 +117,8 @@ func NormalizeDeprecatedAccountExtraUpdate(extra map[string]any) (map[string]any
 	}
 	normalized := maps.Clone(extra)
 	DiscardDeprecatedAccountExtra(normalized)
+	// 仅携带只读快照的编辑不能触发整份替换并清空其他声明。
+	delete(normalized, UpstreamModelMetadataExtraKey)
 	if len(extra) > 0 && len(normalized) == 0 {
 		return nil, false
 	}
@@ -535,6 +537,8 @@ func buildAccountForCreate(input *CreateAccountInput, accountExtra map[string]an
 	delete(accountExtra, OllamaCloudUsageAutoRefreshExtraKey)
 	delete(accountExtra, OllamaCloudUsageSnapshotExtraKey)
 	delete(accountExtra, CNUsageMonitorSnapshotExtraKey)
+	// 创建、导入及复制均应从新账号实际端点同步能力，不能复用表单中的快照。
+	delete(accountExtra, UpstreamModelMetadataExtraKey)
 	accountExtra = prepareCodexFingerprintExtraForCreate(input.Platform, input.Type, accountExtra)
 	account := &Account{
 		Name:        input.Name,
@@ -1070,6 +1074,7 @@ func (s *adminServiceImpl) UpdateAccountExtra(ctx context.Context, id int64, upd
 	delete(updates, OllamaCloudUsageAutoRefreshExtraKey)
 	delete(updates, OllamaCloudUsageSnapshotExtraKey)
 	delete(updates, CNUsageMonitorSnapshotExtraKey)
+	delete(updates, UpstreamModelMetadataExtraKey)
 	if hasOpenAIConfigurationPatch(nil, updates) {
 		account, err := s.accountRepo.GetByID(ctx, id)
 		if err != nil {
@@ -1131,6 +1136,7 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 	delete(input.Extra, OllamaCloudUsageAutoRefreshExtraKey)
 	delete(input.Extra, OllamaCloudUsageSnapshotExtraKey)
 	delete(input.Extra, CNUsageMonitorSnapshotExtraKey)
+	delete(input.Extra, UpstreamModelMetadataExtraKey)
 
 	if len(input.AccountIDs) == 0 && input.Filters != nil {
 		accountIDs, err := s.resolveBulkUpdateTargetIDs(ctx, input.Filters)

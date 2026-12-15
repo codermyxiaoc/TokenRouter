@@ -3638,6 +3638,12 @@ func (h *OpenAIGatewayHandler) handleFailoverExhausted(c *gin.Context, failoverE
 		return
 	}
 
+	// 只有 Chat 上游明确拒绝该工具协议才进入此分支。保留 400，不泄露内部模型或中转地址。
+	if failoverErr.Reason == service.OpenAIResponsesToolsUnsupportedReason {
+		service.MarkOpsRequestScopedError(c, string(failoverErr.Reason))
+		h.handleStreamingAwareError(c, http.StatusBadRequest, "invalid_request_error", "Tool calls for this model require a Responses-compatible upstream", streamStarted)
+		return
+	}
 	// 保留显式透传规则的优先级；切换耗尽后再呈现图片余额不足原因。
 	if failoverErr.Reason == service.OpenAIImagesInsufficientBalanceReason {
 		service.SetOpsUpstreamError(c, statusCode, service.ExtractUpstreamErrorMessage(responseBody), "")

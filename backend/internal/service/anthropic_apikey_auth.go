@@ -29,9 +29,10 @@ func (a *Account) GetAnthropicAPIKeyAuthScheme() string {
 	}
 }
 
-// setAnthropicAPIKeyAuthHeader 按账号配置写入 Anthropic API Key 上游认证头。
+// 官方 Ollama 仅接受 Bearer，反代及其它上游仍按账号配置写入认证头。
 func setAnthropicAPIKeyAuthHeader(header http.Header, account *Account, token string) {
-	if account.GetAnthropicAPIKeyAuthScheme() == AnthropicAPIKeyAuthSchemeAuthorizationBearer {
+	official := account != nil && account.Type == AccountTypeAPIKey && isOllamaCloudOutboundBaseURL(getAnthropicGatewayBaseURL(account))
+	if official || account.GetAnthropicAPIKeyAuthScheme() == AnthropicAPIKeyAuthSchemeAuthorizationBearer {
 		setHeaderRaw(header, "authorization", "Bearer "+token)
 		return
 	}

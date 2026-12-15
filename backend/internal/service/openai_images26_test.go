@@ -439,6 +439,70 @@ func TestGPTImage26EditsFallsForwardToUnifiedGenerationsWhenEditsUnavailable(t *
 	})
 }
 
+// 公开入口的编辑回退应消耗原有的换号机会，不能在原账号上追加一次生成。
+func TestCodexEditsFallbackUsesNextAccountOnly(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		status       int
+		failure      string
+		nextEndpoint string
+	}{
+		{"端点已撤下", 404, `{"error":{"message":"edits endpoint retired"}}`, "generations"},
+		{"不支持编辑方法", 405, `{"error":{"message":"method not allowed"}}`, "generations"},
+		{"模型不存在", 404, `{"error":{"code":"model_not_found","message":"model not found"}}`, "edits"},
+		{"调用结果未知", 503, `{"error":{"message":"unavailable"}}`, ""},
+		{"错误含计量证据", 404, `{"usage":{"input_tokens":10},"error":{"message":"edits endpoint retired"}}`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := []byte(`{"model":"gpt-image-2.6-flare","prompt":"edit","images":[{"image_url":"data:image/png;base64,AA=="}],"mask":{"image_url":"data:image/png;base64,Ag=="},"markup":{"image_url":"data:image/png;base64,Aw=="}}`)
+			c, _ := newOpenAIImagesTestContext(t, body)
+			c.Request.URL.Path = openAIImagesEditsEndpoint
+			ctx, cancel := WithImageAttemptPolicy(context.Background(), 0)
+			defer cancel()
+			var paths []string
+			var ids []int64
+			var payload []byte
+			upstream := &codexModelsHTTPUpstreamStub{do: func(req *http.Request, _ string, id int64, _ int) (*http.Response, error) {
+				ids = append(ids, id)
+				paths = append(paths, req.URL.Path)
+				payload, _ = io.ReadAll(req.Body)
+				if len(paths) == 1 {
+					return &http.Response{StatusCode: tc.status, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(tc.failure))}, nil
+				}
+				return openAIImagesJSONResponse(), nil
+			}}
+			svc := newOpenAIImagesTestService(upstream)
+			parsed, err := svc.ParseOpenAIImagesRequest(c, body)
+			require.NoError(t, err)
+			first := directImagesTestAccount()
+			_, err = svc.ForwardImages(ctx, c, first, body, parsed, "")
+			require.Error(t, err)
+			require.Equal(t, []string{"/backend-api/codex/images/edits"}, paths)
+			require.False(t, shouldUseUnifiedCodexEdits(ctx, first.ID, parsed.Model))
+			require.False(t, shouldUseUnifiedCodexEdits(ctx, first.ID+1, "gpt-image-2.6-sunburst"))
+			decision, ok := ImageAttemptDecisionForError(err)
+			require.True(t, ok)
+			require.Equal(t, tc.nextEndpoint != "", ImageAttemptCanSwitch(decision))
+			if tc.nextEndpoint == "" {
+				require.False(t, shouldUseUnifiedCodexEdits(ctx, first.ID+1, parsed.Model))
+				return
+			}
+			second := directImagesTestAccount()
+			second.ID++
+			result, err := svc.ForwardImages(ctx, c, second, body, parsed, "")
+			require.NoError(t, err)
+			require.Equal(t, []int64{first.ID, second.ID}, ids)
+			require.Equal(t, ImageAttemptMaxSends, ImageAttemptSendCount(ctx))
+			require.Equal(t, "/backend-api/codex/images/"+tc.nextEndpoint, paths[1])
+			require.Equal(t, paths[1], result.UpstreamEndpoint)
+			require.Equal(t, parsed.Model, gjson.GetBytes(payload, "model").String())
+			for _, key := range []string{"images.0.image_url", "mask.image_url", "markup.image_url"} {
+				require.Equal(t, gjson.GetBytes(body, key).String(), gjson.GetBytes(payload, key).String())
+			}
+		})
+	}
+}
+
 // codexModelsHTTPUpstreamStub 是 2.6 测试使用的可编程上游桩。
 type codexModelsHTTPUpstreamStub struct {
 	do func(req *http.Request, proxyURL string, accountID int64, accountConcurrency int) (*http.Response, error)

@@ -753,6 +753,9 @@ export default {
       antigravityProjectIdPlaceholder: 'your-gcp-project-id',
       antigravityProjectIdHint:
         'standard-tier 且未自动返回 project_id 的 Antigravity 账号需要填写用户自带 GCP project。',
+      imageInputModels: '支持图片输入的模型（可选）',
+      imageInputModelsHint: '填写映射后的上游模型 ID，按完整名称匹配。只补充模型广场的能力标记，不会开放新模型。留空时按已有信息判断。',
+      imageInputModelsPlaceholder: '输入上游模型 ID 后按回车',
       accountSchedulingThresholdOverride: '账号自动停调阈值覆盖',
       accountSchedulingThresholdOverrideHint:
         '仅对当前账号覆盖平台级自动停调阈值；关闭后使用平台设置。',

@@ -1442,6 +1442,9 @@ func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.
 				return nil, err
 			}
 			targetURL = buildOpenAIResponsesURLForPlatform(account.Platform, validatedURL)
+			if isOllamaCloudOutboundBaseURL(validatedURL) {
+				body = clampOllamaCloudResponsesMaxTokens(account, body)
+			}
 		}
 	default:
 		targetURL = openaiPlatformAPIURL

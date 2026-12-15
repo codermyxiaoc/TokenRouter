@@ -545,6 +545,9 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthrough(
 				return nil, err
 			}
 			targetURL = buildOpenAIResponsesURLForPlatform(account.Platform, validatedURL)
+			if isOllamaCloudOutboundBaseURL(validatedURL) {
+				body = clampOllamaCloudResponsesMaxTokens(account, body)
+			}
 		}
 	}
 	targetURL = appendOpenAIResponsesRequestPathSuffix(targetURL, openAIResponsesRequestPathSuffix(c))

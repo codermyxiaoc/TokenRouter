@@ -53,13 +53,14 @@ func (s *GatewayService) resolveRequestableModelsWithAccounts(
 	baseModels []string,
 	accounts []Account,
 ) RequestableModelsResult {
-	result, _ := s.resolveRequestableModelsFromSnapshot(ctx, groupID, platform, baseModels, accounts, nil)
+	result, _ := s.resolveRequestableModelsFromSnapshot(ctx, groupID, platform, baseModels, accounts, nil, nil)
 	return result
 }
 
 // resolveRequestableModelsFromSnapshot 同时返回兼容性回退目录和加载错误，购买预览只接受成功解析的目录。
 func (s *GatewayService) resolveRequestableModelsFromSnapshot(
 	ctx context.Context, groupID *int64, platform string, baseModels []string, accounts []Account, previewGroup *Group,
+	observe func(string, *Account, string),
 ) (RequestableModelsResult, error) {
 	accounts = filterRequestableModelAccounts(accounts, platform)
 	if previewGroup != nil && previewGroup.RequirePrivacySet {
@@ -100,7 +101,7 @@ func (s *GatewayService) resolveRequestableModelsFromSnapshot(
 				if platform == PlatformAnthropic && normalizeClaudeCodeLongContextModel(model) != model {
 					continue
 				}
-				if resolved, ok := s.resolveRequestableModel(ctx, groupID, nil, accounts, model, previewGroup); ok {
+				if resolved, ok := s.resolveRequestableModelWithObserver(ctx, groupID, nil, accounts, model, previewGroup, observe); ok {
 					fallback.Models = append(fallback.Models, resolved)
 				}
 			}
@@ -130,7 +131,7 @@ func (s *GatewayService) resolveRequestableModelsFromSnapshot(
 			variants = append(variants, requestedModel)
 			continue
 		}
-		if resolved, ok := s.resolveRequestableModel(ctx, groupID, channel, accounts, requestedModel, previewGroup); ok {
+		if resolved, ok := s.resolveRequestableModelWithObserver(ctx, groupID, channel, accounts, requestedModel, previewGroup, observe); ok {
 			result.Models = append(result.Models, resolved)
 			if len(scopes) > 0 {
 				variants = append(variants, requestedModel+claudeCodeLongContextModelSuffix)
@@ -365,6 +366,14 @@ func (s *GatewayService) resolveRequestableModel(
 	requestedModel string,
 	previewGroup *Group,
 ) (RequestableModel, bool) {
+	return s.resolveRequestableModelWithObserver(ctx, groupID, channel, accounts, requestedModel, previewGroup, nil)
+}
+
+// 广场只观察所有准入过滤后的实际映射目标，不能用定价型号反推账号能力。
+func (s *GatewayService) resolveRequestableModelWithObserver(
+	ctx context.Context, groupID *int64, channel *Channel, accounts []Account, requestedModel string, previewGroup *Group,
+	observe func(string, *Account, string),
+) (RequestableModel, bool) {
 	channelMappedModel := requestedModel
 	channelMapped := false
 	billingSource := BillingModelSourceRequested
@@ -420,6 +429,9 @@ func (s *GatewayService) resolveRequestableModel(
 			if account.IsTypeSafe() {
 				// 与真实结算使用同一公开价目；先完成上面的渠道、账号准入检查。
 				return RequestableModel{ID: requestedModel, PricingModel: requestedModel}, true
+			}
+			if observe != nil {
+				observe(requestedModel, account, upstreamModel)
 			}
 			upstreamModels = append(upstreamModels, upstreamModel)
 		}

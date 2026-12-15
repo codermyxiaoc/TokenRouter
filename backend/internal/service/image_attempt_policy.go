@@ -51,6 +51,8 @@ type imageAttemptPolicy struct {
 	last       ImageAttemptDecision
 	lastSet    bool
 	mayProceed bool
+	// 本请求内确认不可用的 Codex 编辑端点，仅供下一个账号在原预算内选择兼容端点。
+	unavailableEditModel string
 	// allCooling 表示本组没有可用账号（含全部处于生图冷却），且一次都没有发送。
 	allCooling bool
 }

@@ -774,7 +774,8 @@ func (e *UpstreamFailoverError) IsCredentialFailure() bool {
 // ShouldReportAccountScheduleFailure 防止把提供方级或请求级凭据失败误归因到当前账号。
 // 旧版错误和推理错误继续保持原有的调度健康上报行为。
 func (e *UpstreamFailoverError) ShouldReportAccountScheduleFailure() bool {
-	if e == nil {
+	// 指定模型的工具协议不受支持，账号本身仍可正常承接其它请求。
+	if e == nil || e.Reason == OpenAIResponsesToolsUnsupportedReason {
 		return false
 	}
 	return !e.IsCredentialFailure() || e.Scope == GatewayFailureScopeAccount

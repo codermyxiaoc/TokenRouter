@@ -129,10 +129,7 @@ func TestOllamaCloudMaxTokensCap(t *testing.T) {
 	}
 }
 
-// TestApplyOllamaCloudRawChatCompletionsRequestClampsMaxTokens 验证 max_tokens clamp
-// 已接入组合钩子 applyRawChatCompletionsReasoningCompatRequest，并遵循该钩子的账号判定门槛
-// （isOllamaCloudRawChatCompletionsAccount：platform openai + type apikey +
-// force_chat_completions + ollama.com 或 Ollama usage extra）。
+// 上限只依赖本次真实目标，无需强制协议；其它兼容账号即使打开推理转换也不能被误限。
 func TestApplyOllamaCloudRawChatCompletionsRequestClampsMaxTokens(t *testing.T) {
 	body := []byte(`{"model":"deepseek-chat","max_tokens":100000}`)
 
@@ -149,10 +146,13 @@ func TestApplyOllamaCloudRawChatCompletionsRequestClampsMaxTokens(t *testing.T) 
 	}
 	require.Equal(t, body, applyRawChatCompletionsReasoningCompatRequest(official, body))
 
-	// ollama.com 但无 force_chat_completions（Extra 缺键）→ 不通过钩子判定门槛，字节级不变。
+	// 原协议模式和非 DeepSeek 模型也使用上限。
 	noForce := ollamaCloudRawChatCompletionsTestAccount()
 	noForce.Extra = nil
-	require.Equal(t, body, applyRawChatCompletionsReasoningCompatRequest(noForce, body))
+	require.JSONEq(t, `{"model":"deepseek-chat","max_tokens":65535}`, string(applyRawChatCompletionsReasoningCompatRequest(noForce, body)))
+	require.JSONEq(t, `{"model":"glm","max_tokens":65535}`, string(applyRawChatCompletionsReasoningCompatRequest(noForce, []byte(`{"model":"glm","max_tokens":100000}`))))
+	official.Extra[OpenAIChatReasoningContentExtraKey] = true
+	require.Equal(t, body, applyRawChatCompletionsReasoningCompatRequest(official, body))
 
 	// 空 body → 原样返回。
 	require.Equal(t, []byte(nil), applyRawChatCompletionsReasoningCompatRequest(ollama, nil))

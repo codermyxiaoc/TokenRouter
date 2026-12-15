@@ -21,7 +21,7 @@ type UpstreamModelMetadata struct {
 
 // UpstreamModelMetadataSnapshot 与账号其他extra键独立更新，禁止把原始上游正文落库。
 type UpstreamModelMetadataSnapshot struct {
-	Binding   string                           `json:"binding,omitempty"` // Anthropic 能力只对同步时的账号身份及目标站点有效。
+	Binding   string                           `json:"binding,omitempty"` // 绑定身份的能力只对同步时的账号及目标站点有效。
 	Source    string                           `json:"source"`
 	UpdatedAt time.Time                        `json:"updated_at"`
 	Models    map[string]UpstreamModelMetadata `json:"models"`
@@ -68,6 +68,23 @@ func (s *AccountTestService) SyncUpstreamModelCatalog(ctx context.Context, accou
 			return nil, err
 		}
 		return s.syncAnthropicModelCatalog(ctx, account)
+	}
+	if supportsInputCatalog(account.Platform) {
+		catalog := &UpstreamModelCatalog{}
+		models, err := s.fetchSupportedModels(ctx, account, catalog)
+		if err != nil {
+			return nil, err
+		}
+		catalog.Models = models
+		// 只有已保存账号的管理员同步才更新快照，预览和普通查询始终只读。
+		if binding := inputCatalogBinding(account); binding != "" && account.ID > 0 &&
+			(len(catalog.Metadata) != 0 || account.Extra[UpstreamModelMetadataExtraKey] != nil) {
+			snapshot := UpstreamModelMetadataSnapshot{Source: "upstream", Binding: binding, UpdatedAt: time.Now().UTC(), Models: catalog.Metadata}
+			if err := s.saveUpstreamMetadataSnapshot(ctx, account, snapshot); err != nil {
+				return nil, err
+			}
+		}
+		return catalog, nil
 	}
 	if account.Platform != PlatformAntigravity || account.Type == AccountTypeAPIKey {
 		models, err := s.FetchUpstreamSupportedModels(ctx, account)

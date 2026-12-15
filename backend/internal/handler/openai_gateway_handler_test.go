@@ -509,6 +509,22 @@ data: {"type":"response.failed","error":{"message":"This content was flagged"}}
 	})
 }
 
+// 工具协议切换耗尽时保留请求错误语义，不向客户端回显实际中转或映射目标。
+func TestOpenAIHandleFailoverExhausted_ToolsRequireResponses(t *testing.T) {
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	h := &OpenAIGatewayHandler{}
+	h.handleFailoverExhausted(c, &service.UpstreamFailoverError{
+		StatusCode:   http.StatusBadRequest,
+		Reason:       service.OpenAIResponsesToolsUnsupportedReason,
+		ResponseBody: []byte(`{"error":{"message":"private-model requires Responses for tools"}}`),
+	}, false)
+	require.Equal(t, http.StatusBadRequest, w.Code)
+	require.Contains(t, w.Body.String(), "invalid_request_error")
+	require.NotContains(t, w.Body.String(), "private-model")
+}
+
 func TestOpenAIHandleFailoverExhausted_CyberWarningPassesThroughMessage(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	w := httptest.NewRecorder()

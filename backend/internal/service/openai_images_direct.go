@@ -44,6 +44,31 @@ func isOpenAIImagesForceUnifiedGenerations(ctx context.Context) bool {
 	return forced
 }
 
+// 仅记录已允许换号的首次拒绝。已受理、无法确认结果或策略禁止重试时不提供回退提示。
+func rememberUnavailableCodexEdits(ctx context.Context, model string) {
+	policy := imagePolicyFromContext(ctx)
+	if policy == nil {
+		return
+	}
+	policy.mu.Lock()
+	defer policy.mu.Unlock()
+	if policy.sends == 1 && policy.mayProceed && policy.last.Outcome == ImageAttemptRejected {
+		policy.unavailableEditModel = model
+	}
+}
+
+// 不引入新的重发路径。备用账号仍由调度器选择，发送前仍由 BeginImageAttempt 核验账号和次数。
+func shouldUseUnifiedCodexEdits(ctx context.Context, accountID int64, model string) bool {
+	policy := imagePolicyFromContext(ctx)
+	if policy == nil || model == "" {
+		return false
+	}
+	policy.mu.Lock()
+	defer policy.mu.Unlock()
+	_, used := policy.accounts[accountID]
+	return !used && policy.sends == 1 && policy.mayProceed && policy.unavailableEditModel == model
+}
+
 func isGPTImage26Model(model string) bool {
 	normalized := strings.ToLower(strings.TrimSpace(model))
 	return normalized == "gpt-image-2.6" || strings.HasPrefix(normalized, "gpt-image-2.6-")

@@ -82,6 +82,35 @@ data: {"type":"response.completed"}
 	}
 }
 
+// 管理员的固定与自适应协议测试应命中同一官方地址，其他中转继续提示疑似错误的 /v1。
+func TestAccountTestService_OllamaCloudAnthropicEndpoint(t *testing.T) {
+	for _, protocol := range []string{APIProtocolAnthropic, APIProtocolAdaptive} {
+		t.Run(protocol, func(t *testing.T) {
+			account := adaptiveCNAccountTestAccount(320, PlatformZhipu)
+			const base = "https://ollama.com/v1/"
+			account.Credentials["api_protocol"] = protocol
+			account.Credentials["api_base_urls"].(map[string]any)[APIProtocolAnthropic] = base
+			responses := []*http.Response{adaptiveCNAnthropicTestResponse()}
+			if protocol == APIProtocolAdaptive {
+				responses = append([]*http.Response{adaptiveCNChatTestResponse()}, responses...)
+			} else {
+				account.Credentials["base_url"] = base
+			}
+			svc, upstream := adaptiveCNAccountTestService(account, responses...)
+			c, _ := newTestContext()
+			require.NoError(t, svc.TestAccountConnection(c, account.ID, "glm-4.7", "hello", AccountTestModeDefault))
+			require.Len(t, upstream.requests, len(responses))
+			request := upstream.requests[len(upstream.requests)-1]
+			require.Equal(t, "https://ollama.com/v1/messages", request.URL.String())
+			require.Equal(t, "Bearer sk-adaptive-test", getHeaderRaw(request.Header, "authorization"))
+			require.Empty(t, getHeaderRaw(request.Header, "x-api-key"))
+		})
+	}
+	for _, base := range []string{"https://api.deepseek.com/v1", "http://ollama.com/v1", "https://ollama.com.example.org/v1"} {
+		require.NotEmpty(t, cnAnthropicBaseURLMisconfigHint(base), base)
+	}
+}
+
 func TestAccountTestService_AdaptiveChatOnlyProvidersTestChatAndAnthropicEndpoints(t *testing.T) {
 	account := adaptiveCNAccountTestAccount(301, PlatformZhipu)
 	svc, upstream := adaptiveCNAccountTestService(

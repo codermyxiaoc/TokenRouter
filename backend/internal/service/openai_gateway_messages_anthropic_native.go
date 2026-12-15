@@ -168,7 +168,7 @@ func (s *OpenAIGatewayService) nativeAnthropicTargetURL(account *Account) (strin
 	if account.IsOpenCodeGo() || account.IsCommandCode() {
 		return buildOpenAIEndpointURL(validatedURL, "/v1/messages"), nil
 	}
-	return strings.TrimRight(validatedURL, "/") + "/v1/messages", nil
+	return anthropicMessagesBaseURL(validatedURL) + "/v1/messages", nil
 }
 
 func (s *OpenAIGatewayService) buildNativeAnthropicUpstreamRequest(
@@ -200,6 +200,9 @@ func (s *OpenAIGatewayService) buildNativeAnthropicUpstreamRequest(
 	clientBeta = filterSonnet55ToolsetBeta(clientBeta, body, model)
 	if sanitized, changed := sanitizeAnthropicBodyForBetaTokens(body, clientBeta); changed {
 		body = sanitized
+	}
+	if isOllamaCloudOutboundBaseURL(account.GetAnthropicProtocolBaseURL()) {
+		body = clampOllamaCloudMaxTokens(account, body)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(body))

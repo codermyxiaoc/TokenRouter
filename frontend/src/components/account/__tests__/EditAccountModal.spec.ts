@@ -375,6 +375,33 @@ describe('EditAccountModal', () => {
     wrapper.unmount()
   })
 
+  it.each(['openai','opencode_go','command_code','deepseek'])('编辑 %s 显示已声明的实际图片输入型号', async platform => {
+    const account = buildAccount()
+    account.platform = platform
+    account.extra = { image_input_models: [' Relay-Vision ', 'relay-vision'] }
+    const wrapper = mountModal(account)
+    await flushPromises()
+    const field = wrapper.get('[data-testid="image-input-models"]')
+    expect(field.text()).toContain('Relay-Vision')
+    expect(field.findAll('button')).toHaveLength(1)
+    wrapper.unmount()
+  })
+
+  it('清空图片输入声明时保留已有账号选项', async () => {
+    const account = buildAccount()
+    account.extra = { image_input_models: ['relay-vision'], openai_passthrough: true }
+    updateAccountMock.mockResolvedValue(account)
+    const wrapper = mountModal(account)
+    await flushPromises()
+    await wrapper.get('[data-testid="image-input-models"] button').trigger('click')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updateAccountMock.mock.calls[0][1].extra).toMatchObject({
+      image_input_models: [], openai_passthrough: true
+    })
+    wrapper.unmount()
+  })
+
   // 官方直连始终服从上游的档位声明，第三方中转须显式开启。
   it('切换中转地址后清除旧地址的计费豁免', async () => {
     const account = buildAccount()

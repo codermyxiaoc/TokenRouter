@@ -108,6 +108,16 @@ describe('OllamaCloudUsageCell', () => {
     expect(wrapper.text()).not.toContain('gpt-oss:120b-cloud')
   })
 
+  it('仅返回余额时展示官方金额与采样时间，不构造虚假的额度进度', () => {
+    const state = usageState()
+    state.snapshot!.data = { balance: '$12.00' }
+    const wrapper = mount(OllamaCloudUsageCell, { props: { account: account(state) } })
+    const amount = wrapper.get('[data-testid="ollama-cloud-balance"]')
+    expect(amount.text()).toContain('$12.00')
+    expect(amount.attributes('title')).toContain('admin.accounts.ollamaCloud.updatedAt')
+    expect(wrapper.findAllComponents(UsageProgressBar)).toHaveLength(0)
+  })
+
   it('reacts to an account snapshot update', async () => {
     const wrapper = mount(OllamaCloudUsageCell, { props: { account: account() } })
     const next = usageState()

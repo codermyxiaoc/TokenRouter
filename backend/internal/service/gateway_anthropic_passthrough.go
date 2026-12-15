@@ -314,6 +314,9 @@ func (s *GatewayService) buildUpstreamRequestAnthropicAPIKeyPassthrough(
 			return nil, nil, err
 		}
 		targetURL = buildAnthropicMessagesURL(validatedURL)
+		if isOllamaCloudOutboundBaseURL(validatedURL) {
+			body = clampOllamaCloudMaxTokens(account, body)
+		}
 	}
 
 	clientHeaders := http.Header{}

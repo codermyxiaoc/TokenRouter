@@ -55,9 +55,9 @@ func buildOpenAIResponsesURL(base string) string {
 }
 
 // buildOpenAIResponsesURLForPlatform 组装平台对应的 Responses 端点。
-// DeepSeek 原生 Responses 使用 /responses，其它 OpenAI 兼容平台沿用 /v1/responses。
+// 官方 Ollama 使用 /v1/responses，即便托管的是 DeepSeek。其它 DeepSeek 地址沿用 /responses。
 func buildOpenAIResponsesURLForPlatform(platform, base string) string {
-	if platform == PlatformDeepseek {
+	if platform == PlatformDeepseek && !isOllamaCloudOutboundBaseURL(base) {
 		return buildOpenAIEndpointURL(base, "/responses")
 	}
 	return buildOpenAIResponsesURL(base)

@@ -55,7 +55,7 @@ type ModelMarketplaceModel struct {
 	// ModelDescription 仅投影开启的纯文本公开说明。
 	ModelDescription string
 	Pricing          ModelDisplayPricing
-	// InputModalities/OutputModalities 来自定价文件的模型能力元数据；
+	// 输入能力可由实际可用账号的共同声明修正，输出能力仍沿用共享目录；
 	// 查询不到时为 nil，前端能力标签降级为本地规则。
 	InputModalities  []string
 	OutputModalities []string
@@ -209,7 +209,7 @@ func (s *ModelMarketplaceService) ListGroupModelIDs(ctx context.Context, groups 
 	}
 	for i := range groups {
 		g := &groups[i]
-		resolution, err := s.gatewayService.resolveRequestableModelsFromSnapshot(ctx, &g.ID, g.Platform, nil, accounts[g.ID], g)
+		resolution, err := s.gatewayService.resolveRequestableModelsFromSnapshot(ctx, &g.ID, g.Platform, nil, accounts[g.ID], g, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -411,8 +411,8 @@ func parsePositiveMarketplaceSettingFloat(raw string) (float64, bool) {
 }
 
 func (s *ModelMarketplaceService) listPublicModelsForGroup(ctx context.Context, group *Group) []ModelMarketplaceModel {
-	if s.gatewayService != nil && group != nil && marketplaceSupportsVideoEndpoints(group.Platform) {
-		// 预取失败时按分组取得同一份账号快照，同时生成目录和端点，避免两次读取产生混合能力。
+	if s.gatewayService != nil && group != nil && (marketplaceSupportsVideoEndpoints(group.Platform) || supportsInputCatalog(group.Platform)) {
+		// 预取失败时按分组取得同一份账号快照，同时生成目录和能力，避免两次读取产生混合结果。
 		if accounts, err := s.gatewayService.listRequestableModelAccounts(ctx, &group.ID); err == nil {
 			return s.listPublicModelsForGroupWithAccounts(ctx, group, accounts)
 		}
@@ -446,6 +446,7 @@ func (s *ModelMarketplaceService) buildPublicModelsForGroup(ctx context.Context,
 			pricing = s.getRequestableModelDisplayPricing(ctx, group, modelDef, imageConfig)
 		}
 		inputModalities, outputModalities := s.marketplaceModelModalities(modelDef)
+		inputModalities, outputModalities = modelDef.inputs.apply(inputModalities, outputModalities)
 		if group.Platform == PlatformGrok && (len(inputModalities) == 0 || len(outputModalities) == 0) {
 			// 明确的 Voice 身份可以补足能力，但不能让未知音频族继承聊天 token 价。
 			pricingModel := firstNonEmptyMarketplaceHint(modelDef.PricingModel, modelDef.ID)
@@ -704,14 +705,29 @@ func (s *ModelMarketplaceService) resolveGroupModelsWithAccounts(ctx context.Con
 	}
 	groupID := group.ID
 	baseModels := configuredRequestModelsFromAccounts(accounts, group.Platform)
-	resolution := s.gatewayService.resolveRequestableModelsWithAccounts(context.WithValue(ctx, ctxkey.Group, group), &groupID, group.Platform, baseModels, accounts)
+	var inputs marketplaceInputCatalog
+	var observe func(string, *Account, string)
+	if supportsInputCatalog(group.Platform) {
+		inputs = newMarketplaceInputCatalog()
+		observe = inputs.observe
+	}
+	resolution, _ := s.gatewayService.resolveRequestableModelsFromSnapshot(context.WithValue(ctx, ctxkey.Group, group), &groupID, group.Platform, baseModels, accounts, nil, observe)
 	if len(resolution.Models) == 0 {
 		return nil
 	}
-	return buildMarketplaceModelDefsFromRequestable(resolution.Models, group.Platform)
+	defs := buildMarketplaceModelDefsFromRequestable(resolution.Models, group.Platform)
+	for i := range defs {
+		defs[i].inputs = inputs.models[defs[i].ID]
+		// 公开名或计费别名指向别的部署时，不能从 Astra 的价卡继承音频输入。
+		if group.Platform == PlatformOpenAI && isOpenAIGPT63Model(defs[i].PricingModel) {
+			defs[i].inputs.audioKnown = true
+		}
+	}
+	return defs
 }
 
 type marketplaceModelDef struct {
+	inputs           marketplaceInputSupport
 	ID               string
 	DisplayName      string
 	BaseModelHint    string

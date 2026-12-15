@@ -5,11 +5,19 @@ import (
 	"strings"
 )
 
+// Ollama 官方地址可包含 /v1，消息、计数和账号测试共用这一规则，其他中转保留原路径。
+func anthropicMessagesBaseURL(baseURL string) string {
+	if isOllamaCloudOutboundBaseURL(baseURL) {
+		return strings.TrimSuffix(strings.TrimRight(strings.TrimSpace(baseURL), "/"), "/v1")
+	}
+	return strings.TrimRight(baseURL, "/")
+}
+
 // buildAnthropicMessagesURL 在已校验的 base URL 后追加 Messages 端点。
 // Cloudflare 账号级 REST 端点会拒绝 beta 查询参数，因此只对该精确路径省略；
 // 其余上游（包括 Cloudflare 原生 AI Gateway）保持原有的 ?beta=true。
 func buildAnthropicMessagesURL(baseURL string) string {
-	targetURL := strings.TrimRight(baseURL, "/") + "/v1/messages"
+	targetURL := anthropicMessagesBaseURL(baseURL) + "/v1/messages"
 	parsed, err := url.Parse(targetURL)
 	if err == nil && strings.EqualFold(parsed.Scheme, "https") && parsed.User == nil &&
 		parsed.RawQuery == "" && !parsed.ForceQuery && parsed.Fragment == "" && parsed.RawPath == "" {

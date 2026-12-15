@@ -1,25 +1,28 @@
 package websearch
 
 import (
-	"strings"
+	"context"
+	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
 
-func TestTruncateBody_Short(t *testing.T) {
-	body := []byte("short body")
-	require.Equal(t, "short body", truncateBody(body))
-}
-
-func TestTruncateBody_Long(t *testing.T) {
-	body := []byte(strings.Repeat("x", 500))
-	result := truncateBody(body)
-	require.Len(t, result, errorBodyTruncLen+len("...(truncated)"))
-	require.True(t, strings.HasSuffix(result, "...(truncated)"))
-}
-
-func TestTruncateBody_ExactBoundary(t *testing.T) {
-	body := []byte(strings.Repeat("x", errorBodyTruncLen))
-	require.Equal(t, string(body), truncateBody(body))
+// 无论错误在哪里包装，诊断都只保留可信的本地分类。
+func TestSafeSearchFailure(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{&providerStatusError{provider: ProviderTypeBrave, status: 429}, "brave: status 429"},
+		{errInvalidProxyURL, "brave: invalid proxy URL"},
+		{context.DeadlineExceeded, "brave: request timed out"},
+		{context.Canceled, "brave: request canceled"},
+		{errors.New("connection refused"), "brave: network or proxy error"},
+		{errors.New("invalid response"), "brave: search failed"},
+	} {
+		err := fmt.Errorf("private details: %w", tc.err)
+		require.EqualError(t, safeSearchFailure(ProviderTypeBrave, err), tc.want)
+	}
 }

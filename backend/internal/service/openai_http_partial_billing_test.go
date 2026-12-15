@@ -97,6 +97,11 @@ func runHTTPPartialBillingForward(t *testing.T, passthrough bool, resp *http.Res
 	if len(imageRequest) > 0 && imageRequest[0] {
 		body = []byte(`{"model":"gpt-6-astra","stream":true,"input":"draw","tools":[{"type":"image_generation","model":"gpt-image-2","size":"1024x1024"}]}`)
 	}
+	return runHTTPPartialBillingRequest(t, passthrough, resp, body)
+}
+
+func runHTTPPartialBillingRequest(t *testing.T, passthrough bool, resp *http.Response, body []byte) (*OpenAIForwardResult, error, *httptest.ResponseRecorder, *httpUpstreamRecorder) {
+	t.Helper()
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
@@ -107,6 +112,52 @@ func runHTTPPartialBillingForward(t *testing.T, passthrough bool, resp *http.Res
 		Extra:       map[string]any{"openai_passthrough": passthrough, "openai_responses_supported": true}, Status: StatusActive, Schedulable: true}
 	result, err := svc.Forward(context.Background(), c, account, body)
 	return result, err, rec, upstream
+}
+
+// 下游要求 JSON 时，上游仍可能返回 SSE。失败前已报告的用量必须交给网关结算。
+func TestOpenAIHTTPPartialBillingNonStreaming(t *testing.T) {
+	body := []byte(`{"model":"gpt-6-astra","stream":false,"input":"hello","instructions":"test","service_tier":"priority"}`)
+	for _, passthrough := range []bool{false, true} {
+		mode := map[bool]string{false: "native", true: "passthrough"}[passthrough]
+		for _, tc := range []struct {
+			name   string
+			events []string
+			tier   string
+		}{
+			{"失败终态", []string{httpPartialUsageFailed}, "flex"},
+			{"前导计量后裸错误", []string{httpPartialUsageProgress, streamBusyEvent}, ""},
+			{"零值终态保留前导计量", []string{httpPartialUsageProgress, `{"type":"response.failed","response":{"usage":{"input_tokens":0},"error":{"code":"server_error","message":"upstream interrupted"}}}`}, ""},
+		} {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				result, err, rec, upstream := runHTTPPartialBillingRequest(t, passthrough, busyTestResponse(busyTestSSE(tc.events...)), body)
+				require.Error(t, err)
+				var failover *UpstreamFailoverError
+				require.False(t, errors.As(err, &failover))
+				require.NotNil(t, result)
+				require.False(t, result.Stream)
+				require.Equal(t, http.StatusBadGateway, rec.Code)
+				require.Len(t, upstream.requests, 1)
+				require.Equal(t, "resp_partial", result.ResponseID)
+				require.Equal(t, "upstream-busy-test", result.RequestID)
+				require.Equal(t, tc.tier, result.UpstreamResponseServiceTier)
+				require.Equal(t, 11, result.Usage.InputTokens)
+				require.Equal(t, 3, result.Usage.CacheReadInputTokens)
+				require.Equal(t, 7, result.Usage.OutputTokens)
+			})
+		}
+		t.Run(mode+"/仅完整图片", func(t *testing.T) {
+			image := `{"type":"response.output_item.done","item":{"id":"img","type":"image_generation_call","status":"completed","size":"1024x1024","result":"aGVsbG8="}}`
+			resp := busyTestResponse(busyTestSSE(image, streamBusyFailedEvent))
+			result, err, _, upstream := runHTTPPartialBillingRequest(t, passthrough, resp, body)
+			require.Error(t, err)
+			var failover *UpstreamFailoverError
+			require.False(t, errors.As(err, &failover))
+			require.NotNil(t, result)
+			require.Equal(t, 1, result.ImageCount)
+			require.Equal(t, []string{"1024x1024"}, result.ImageOutputSizes)
+			require.Len(t, upstream.requests, 1)
+		})
+	}
 }
 
 // 完整图片已返回时也应保留媒体计费信息，即使上游不提供 token usage。

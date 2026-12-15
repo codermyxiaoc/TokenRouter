@@ -70,7 +70,7 @@ func (e *ExaProvider) Search(ctx context.Context, req SearchRequest) (*SearchRes
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("exa: status %d", resp.StatusCode)
+		return nil, &providerStatusError{provider: e.Name(), status: resp.StatusCode}
 	}
 
 	var raw exaResponse

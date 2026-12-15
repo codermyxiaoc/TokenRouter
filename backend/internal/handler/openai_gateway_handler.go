@@ -2620,6 +2620,8 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		return
 	}
 	clientReqModel := reqModel
+	// 各轮从连接原始上下文解析 Key 映射，避免后续未命中映射的型号继承首帧追踪。
+	modelBaseCtx := ctx
 	ctx, reqModel = apiKeyModelRedirectContext(ctx, apiKey, clientReqModel)
 	c.Request = c.Request.WithContext(ctx)
 	previousResponseID := strings.TrimSpace(gjson.GetBytes(firstMessage, "previous_response_id").String())
@@ -2684,18 +2686,31 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		return
 	}
 
-	// 首轮账号选择必须按渠道模型 C 判断生图能力，避免别名映射绕过 Responses 能力检查。
-	channelMappingWS, _ := h.gatewayService.ResolveChannelMappingAndRestrict(ctx, apiKey.GroupID, reqModel)
-	mappedFirstMessage, routingModelWS, _ := resolveOpenAIChannelMappedImageIntent(
-		"/v1/responses", reqModel, firstMessage, channelMappingWS, openAICompatibleRequestPlatform(apiKey), h.gatewayService.ReplaceModelInBody,
-	)
-	imageIntent := service.IsExplicitImageGenerationIntent("/v1/responses", routingModelWS, mappedFirstMessage)
-	initialSchedulingCtx := ctx
-	if imageIntent {
-		// 首轮账号选择也要遵守显式生图请求的模型级限流。
-		initialSchedulingCtx = service.WithOpenAIImageGenerationIntent(initialSchedulingCtx)
+	// 首帧和重放帧按本轮 Key 重定向后的模型选号，生图能力则以渠道映射后的请求判定。
+	requestPlatform := openAICompatibleRequestPlatform(apiKey)
+	type wsTurnRoute struct {
+		ctx         context.Context
+		channel     service.ChannelMappingResult
+		imageIntent bool
+		capability  service.OpenAIEndpointCapability
 	}
-	if imageIntent && !service.GroupAllowsImageGeneration(apiKey.Group) {
+	resolveTurnRoute := func(turnCtx context.Context, model string, payload []byte) wsTurnRoute {
+		channel, _ := h.gatewayService.ResolveChannelMappingAndRestrict(turnCtx, apiKey.GroupID, model)
+		mapped, routingModel, _ := resolveOpenAIChannelMappedImageIntent(
+			"/v1/responses", model, payload, channel, requestPlatform, h.gatewayService.ReplaceModelInBody,
+		)
+		route := wsTurnRoute{ctx: turnCtx, channel: channel, capability: service.OpenAIEndpointCapabilityTextGeneration}
+		if service.IsExplicitImageGenerationIntent("/v1/responses", routingModel, mapped) {
+			route.imageIntent = true
+			route.ctx = service.WithOpenAIImageGenerationIntent(turnCtx)
+			if requestPlatform == service.PlatformOpenAI {
+				route.capability = service.OpenAIEndpointCapabilityResponses
+			}
+		}
+		return route
+	}
+	route := resolveTurnRoute(ctx, reqModel, firstMessage)
+	if route.imageIntent && !service.GroupAllowsImageGeneration(apiKey.Group) {
 		service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalFeatureGate)
 		closeOpenAIClientWS(wsConn, coderws.StatusPolicyViolation, service.ImageGenerationPermissionMessage())
 		return
@@ -2749,7 +2764,6 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 	}
 
 	subscription, _ := middleware2.GetSubscriptionFromContext(c)
-	requestPlatform := openAICompatibleRequestPlatform(apiKey)
 	if err := h.billingCacheService.CheckBillingEligibility(ctx, apiKey.User, apiKey, apiKey.Group, subscription, service.QuotaPlatform(c.Request.Context(), apiKey)); err != nil {
 		reqLog.Info("openai.websocket_billing_eligibility_check_failed", zap.Error(err))
 		closeOpenAIClientWS(wsConn, coderws.StatusPolicyViolation, "billing check failed")
@@ -2804,7 +2818,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			return false
 		}
 		if failoverErr.ShouldReportAccountScheduleFailure() {
-			h.gatewayService.ReportOpenAIAccountScheduleResultForSelection(selection, account.ID, account.GetMappedModel(channelMappingWS.MappedModel), false, nil)
+			h.gatewayService.ReportOpenAIAccountScheduleResultForSelection(selection, account.ID, account.GetMappedModel(route.channel.MappedModel), false, nil)
 		}
 		releaseAccountSlot()
 		if !failoverErr.ShouldRetryNextAccount() {
@@ -2839,28 +2853,22 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		return ensureUserSlotHeld()
 	}
 
-	// 与 HTTP Responses 路径保持一致：生图意图请求要求账号支持 Responses API（#4417）。
-	// WSv2 传输本身已隐含 Responses 支持，此处为防御性对齐。
-	// 首轮显式意图已按渠道模型 C 判断，被动 namespace 不会误过滤账号（#4476）。
-	requiredCapability := service.OpenAIEndpointCapabilityTextGeneration
-	if imageIntent && requestPlatform == service.PlatformOpenAI {
-		requiredCapability = service.OpenAIEndpointCapabilityResponses
-	}
-
+	// HTTP 桥重放把失败轮提升为新连接的首轮，必须沿用已冻结的分组价卡和本轮定价时刻。
+	var replayBillingKey *service.APIKey
 	for {
 		if ctx.Err() != nil {
 			return
 		}
 		reqLog.Debug("openai.websocket_account_selecting", zap.Int("excluded_account_count", len(failedAccountIDs)))
 		selection, scheduleDecision, err := h.gatewayService.SelectAccountWithSchedulerForCapability(
-			initialSchedulingCtx,
+			route.ctx,
 			apiKey.GroupID,
 			previousResponseID,
 			sessionHash,
 			reqModel,
 			failedAccountIDs,
 			service.OpenAIUpstreamTransportResponsesWebsocketV2Ingress,
-			requiredCapability,
+			route.capability,
 			false,
 			previousResponseCanMove,
 			requestPlatform,
@@ -2959,7 +2967,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			return
 		}
 		tlsRouterMatch := h.gatewayService.MatchOpenAITLSFingerprintRouterForRequest(c, account)
-		if err := h.gatewayService.EnforceOpenAIClientPolicyForRequest(ctx, c, account, firstMessage, tlsRouterMatch); err != nil {
+		if err := h.gatewayService.EnforceOpenAIClientPolicyForRequest(ctx, c, account, wsAttemptMessage, tlsRouterMatch); err != nil {
 			reqLog.Warn("openai.websocket_client_policy_rejected", zap.Int64("account_id", account.ID), zap.Error(err))
 			closeOpenAIClientWS(wsConn, coderws.StatusPolicyViolation, "client is not allowed")
 			return
@@ -2973,7 +2981,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		)
 
 		// 首帧保持客户端模型 R，由 service 层与后续 turn 一样逐轮执行 R -> C -> U。
-		wsFirstMessageForUsageFallback := append([]byte(nil), firstMessage...)
+		wsFirstMessageForUsageFallback := wsAttemptMessage
 		// 每轮通过现有鉴权缓存刷新策略；刷新失败时沿用最近一次有效值，避免瞬时故障中断长连接。
 		var currentFastModePolicy atomic.Value
 		currentFastModePolicy.Store(apiKey.FastModePolicy)
@@ -2992,7 +3000,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		}
 		var turnBillingAPIKeys openAIWSTurnBillingAPIKeys
 		hooks := &service.OpenAIWSIngressHooks{
-			RetryCapacityBeforeOutput:   !imageIntent && previousResponseID == "",
+			RetryCapacityBeforeOutput:   !route.imageIntent && previousResponseID == "",
 			ClientLifecycleContext:      clientLifecycleCtx,
 			InitialRequestModel:         reqModel,
 			InitialTurnStartedAt:        firstTurnStartedAt,
@@ -3020,13 +3028,9 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				if requestedModel == "" {
 					requestedModel = clientReqModel
 				}
-				turnCtx, redirectedModel := apiKeyModelRedirectContext(ctx, apiKey, requestedModel)
-				turnMapping, _ := h.gatewayService.ResolveChannelMappingAndRestrict(turnCtx, apiKey.GroupID, redirectedModel)
-				mappedPayload, turnRoutingModel, _ := resolveOpenAIChannelMappedImageIntent(
-					"/v1/responses", redirectedModel, payload, turnMapping, requestPlatform, h.gatewayService.ReplaceModelInBody,
-				)
-				turnImageIntent := service.IsExplicitImageGenerationIntent("/v1/responses", turnRoutingModel, mappedPayload)
-				if turnImageIntent && !service.GroupAllowsImageGeneration(apiKey.Group) {
+				turnCtx, redirectedModel := apiKeyModelRedirectContext(modelBaseCtx, apiKey, requestedModel)
+				turnRoute := resolveTurnRoute(turnCtx, redirectedModel, payload)
+				if turnRoute.imageIntent && !service.GroupAllowsImageGeneration(apiKey.Group) {
 					service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalFeatureGate)
 					return "", service.NewOpenAIWSClientCloseError(
 						coderws.StatusPolicyViolation,
@@ -3034,20 +3038,8 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 						nil,
 					)
 				}
-				if turnImageIntent {
-					// 后续 turn 的账号资格检查必须包含该轮生图限流范围。
-					turnCtx = service.WithOpenAIImageGenerationIntent(turnCtx)
-				}
-				turnCapability := service.OpenAIEndpointCapabilityTextGeneration
-				if turnImageIntent && requestPlatform == service.PlatformOpenAI {
-					turnCapability = service.OpenAIEndpointCapabilityResponses
-				}
 				routingModel, resolveErr := h.gatewayService.ResolveOpenAIWSRoutingModelForAccount(
-					turnCtx,
-					apiKey.GroupID,
-					account,
-					redirectedModel,
-					turnCapability,
+					turnRoute.ctx, apiKey.GroupID, account, redirectedModel, turnRoute.capability,
 				)
 				if resolveErr != nil {
 					return "", newOpenAIWSLocalRoutingRejectedError(redirectedModel, resolveErr)
@@ -3153,13 +3145,21 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			AfterTurn: func(capture service.OpenAIWSTurnCapture) {
 				turn := capture.Turn
 				turnBillingAPIKey := turnBillingAPIKeys.forTurn(turn, apiKey)
+				if turn == 1 && replayBillingKey != nil {
+					turnBillingAPIKey = replayBillingKey
+					capture.StartedAt = firstTurnStartedAt
+				} else if turn > 1 && capture.PayloadSource == "http_bridge" && capture.Err != nil {
+					// 只有 HTTP 桥同步回调后才可能返回可重放的后续轮。此处只保存快照，重放资格由服务层判定。
+					replayBillingKey = turnBillingAPIKey
+					firstTurnStartedAt = capture.StartedAt
+				}
 				result := capture.Result
 				turnErr := capture.Err
 				turnClientModel := strings.TrimSpace(capture.OriginalModel)
 				if turnClientModel == "" {
 					turnClientModel = clientReqModel
 				}
-				turnCtx, turnModel := apiKeyModelRedirectContext(ctx, apiKey, turnClientModel)
+				turnCtx, turnModel := apiKeyModelRedirectContext(modelBaseCtx, apiKey, turnClientModel)
 				turnChannelMapping, _ := h.gatewayService.ResolveChannelMappingAndRestrict(turnCtx, apiKey.GroupID, turnModel)
 				releaseTurnSlots()
 				defer clearCyberPolicyTurnState(c)
@@ -3284,7 +3284,17 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			wsAttemptMessage = nextAttemptMessage
 			if retryCurrentTurn {
 				pendingModeration = currentTurnModeration.Load()
+				// 安全重放包已补全输入并还原客户端型号，重算选路条件但不改变分组和会话绑定。
+				clientReqModel = strings.TrimSpace(gjson.GetBytes(wsAttemptMessage, "model").String())
+				retryCtx, retryModel := apiKeyModelRedirectContext(modelBaseCtx, apiKey, clientReqModel)
+				reqModel = retryModel
+				route = resolveTurnRoute(retryCtx, reqModel, wsAttemptMessage)
 				previousResponseID = ""
+				previousResponseCanMove = true
+				hooks.InitialRequestModel = reqModel
+				hooks.InitialTurnStartedAt = firstTurnStartedAt
+				hooks.RetryCapacityBeforeOutput = !route.imageIntent
+				wsFirstMessageForUsageFallback = wsAttemptMessage
 				wsFirstMessage = append([]byte(nil), wsAttemptMessage...)
 				reqLog.Warn("openai.websocket_current_turn_failover_retry",
 					zap.Int64("account_id", account.ID),
@@ -3296,7 +3306,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				break
 			}
 			if failoverErr.ShouldReportAccountScheduleFailure() {
-				h.gatewayService.ReportOpenAIAccountScheduleResultForSelection(selection, account.ID, account.GetMappedModel(channelMappingWS.MappedModel), false, nil)
+				h.gatewayService.ReportOpenAIAccountScheduleResultForSelection(selection, account.ID, account.GetMappedModel(route.channel.MappedModel), false, nil)
 			}
 			retryDelay := sameAccountRetryDelayFor(failoverErr, retryCount+1)
 			retryFields := appendUpstreamRetryAfterField([]zap.Field{
@@ -3370,7 +3380,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			}
 
 			if shouldReportOpenAIWSProxyAccountFailure(err) {
-				h.gatewayService.ReportOpenAIAccountScheduleResultForSelection(selection, account.ID, account.GetMappedModel(channelMappingWS.MappedModel), false, nil)
+				h.gatewayService.ReportOpenAIAccountScheduleResultForSelection(selection, account.ID, account.GetMappedModel(route.channel.MappedModel), false, nil)
 			}
 			closeStatus, closeReason := summarizeWSCloseErrorForLog(err)
 			proxyFailedFields := []zap.Field{

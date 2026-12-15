@@ -174,14 +174,10 @@ func observedUpstreamResponseModel(c *gin.Context) string {
 	return upstreamResponseModelObserverFromContext(c).displayModel()
 }
 
-// WebSocket 可跨轮次复用请求上下文。只重置模型观测，保留原服务档位的处理逻辑。
+// 同一连接复用 Gin 上下文，但模型和服务档位只属于本轮的上游响应。
+// 使用独立观测器，避免前一轮的降档或冲突影响本轮计费。
 func beginWSResponseModelObservation(c *gin.Context) *upstreamResponseModelObserver {
-	observer := upstreamResponseModelObserverFromContext(c)
-	if observer == nil {
-		return beginUpstreamResponseModelObservation(c)
-	}
-	observer.first, observer.terminal, observer.conflict = "", "", false
-	return observer
+	return beginUpstreamResponseModelObservation(c)
 }
 
 // 只保存明确授权的模型名。拒绝控制字符，避免异常声明破坏用量写入或伪装成多行映射。

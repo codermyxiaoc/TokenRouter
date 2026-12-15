@@ -100,6 +100,23 @@ func TestProxyOpenAIWSHTTPBridgeTurn_KeepsOutboundAndObservedServiceTiersSeparat
 	require.NotNil(t, result.ServiceTier)
 	require.Equal(t, "priority", *result.ServiceTier)
 	require.Equal(t, "default", result.UpstreamResponseServiceTier)
+	require.Equal(t, "default", ApplyOpenAIServiceTierBillingResolution(account, result).Billing)
+
+	// 同一连接下一轮未声明实际档位，按本轮出站档位结算。
+	upstream.resp = &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+		Body:       io.NopCloser(strings.NewReader("data: " + `{"type":"response.completed","response":{"id":"resp_next","model":"gpt-5.5","status":"completed","usage":{"input_tokens":1,"output_tokens":1}}}` + "\n\n")),
+	}
+	next, err := svc.proxyOpenAIWSHTTPBridgeTurn(
+		context.Background(), c, account, "test-token", payload, len(payload),
+		"gpt-5.5", "", "", "", "", 2,
+		func([]byte) error { return nil },
+	)
+	require.NoError(t, err)
+	require.NotNil(t, next)
+	require.Empty(t, next.UpstreamResponseServiceTier)
+	require.Equal(t, "priority", ApplyOpenAIServiceTierBillingResolution(account, next).Billing)
 }
 
 func TestProxyOpenAIWSHTTPBridgeTurn_NormalizesFastWithoutLosingObservedDefault(t *testing.T) {

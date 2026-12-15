@@ -1802,22 +1802,61 @@ func bodyHasSSEFraming(body []byte) bool {
 	return false
 }
 
+// 只在聚合失败时回读各帧。与流式转发共用用量合并规则，避免全零终态覆盖前导中的实际用量。
+func (s *OpenAIGatewayService) nonStreamingSSEPartialResult(body string) *openaiNonStreamingResult {
+	usage := &OpenAIUsage{}
+	images := newOpenAIImageOutputCounter()
+	var responseID string
+	forEachOpenAISSEFrame(body, func(eventType string, data []byte) {
+		if responseID == "" {
+			responseID = extractOpenAIResponseIDFromJSONBytes(data)
+		}
+		s.parseSSEUsageBytesWithType(data, eventType, usage)
+		images.AddSSEData(data)
+		if eventType == "response.failed" {
+			// 有些上游只在失败包的 response.output 中提供完整图片，计数器按图片去重。
+			images.AddJSONResponse(data)
+		}
+	})
+	if !openAIStreamHasBillableResult(usage, images.Count()) {
+		return nil
+	}
+	return &openaiNonStreamingResult{
+		OpenAIUsage: usage, usage: usage, responseID: responseID,
+		imageCount: images.Count(), imageOutputSizes: images.Sizes(),
+	}
+}
+
+// 透传和普通路径的裸 error 都先确认实际消耗，再决定能否回退模型或切换账号。
+func (s *OpenAIGatewayService) handleNonStreamingTerminalError(c *gin.Context, resp *http.Response, account *Account, passthrough bool, body, terminalType string, payload []byte, mappedModel string) (*openaiNonStreamingResult, error) {
+	msg := extractOpenAISSEErrorMessage(payload)
+	if msg == "" {
+		msg = "Upstream compact response failed"
+	}
+	partial := s.nonStreamingSSEPartialResult(body)
+	if partial == nil {
+		if compactErr := newOpenAICompactFallbackSignal(c, payload, msg); compactErr != nil {
+			return nil, compactErr
+		}
+		if failoverErr := s.nonStreamingTerminalFailureFailover(c, resp, account, passthrough, terminalType, payload, msg, mappedModel); failoverErr != nil {
+			return nil, failoverErr
+		}
+	} else if account != nil {
+		// 禁止重放不应跳过账号限流处理，风控拒绝仍由独立的警告路径负责。
+		if hit, _, _ := detectOpenAICyberPolicy(payload); !hit {
+			s.handleOpenAIStreamTerminalAccountSideEffects(c, account, payload, msg, resp.Header, mappedModel)
+		}
+	}
+	err := s.writeOpenAINonStreamingProtocolError(resp, c, msg)
+	return partial, wrapOpenAIUpstreamWarningIfCyber(resp.StatusCode, payload, msg, err)
+}
+
 func (s *OpenAIGatewayService) handleSSEToJSON(ctx context.Context, resp *http.Response, c *gin.Context, account *Account, body []byte, originalModel, mappedModel string) (*openaiNonStreamingResult, error) {
 	bodyText := string(body)
 	observeOpenAISSEBody(c, bodyText)
 	terminalType, terminalPayload, terminalOK := extractOpenAISSETerminalEvent(bodyText)
 	if terminalOK && terminalType == "error" {
-		msg := extractOpenAISSEErrorMessage(terminalPayload)
-		if msg == "" {
-			msg = "Upstream compact response failed"
-		}
-		if compactErr := newOpenAICompactFallbackSignal(c, terminalPayload, msg); compactErr != nil {
-			return nil, compactErr
-		}
-		if failoverErr := s.nonStreamingTerminalFailureFailover(c, resp, account, false, terminalType, terminalPayload, msg, mappedModel); failoverErr != nil {
-			return nil, failoverErr
-		}
-		return nil, s.writeOpenAINonStreamingProtocolError(resp, c, msg)
+		return s.handleNonStreamingTerminalError(c, resp, account, false, bodyText, terminalType, terminalPayload, mappedModel)
 	}
 	finalResponse, ok := extractCodexFinalResponse(bodyText)
 	nonCompletedTerminal := false
@@ -1867,14 +1906,16 @@ func (s *OpenAIGatewayService) handleSSEToJSON(ctx context.Context, resp *http.R
 		restoredBody = restoreCodexToolNamesFromContext(c, restoredBody)
 		body = ensureOpenAIResponseObjectCreatedAt(restoredBody)
 	} else {
-		terminalType, terminalPayload, terminalOK := extractOpenAISSETerminalEvent(bodyText)
 		if terminalOK && terminalType == "response.failed" {
 			msg := extractOpenAISSEErrorMessage(terminalPayload)
 			if msg == "" {
 				msg = "Upstream compact response failed"
 			}
-			if compactErr := newOpenAICompactFallbackSignal(c, terminalPayload, msg); compactErr != nil {
-				return nil, compactErr
+			partial := s.nonStreamingSSEPartialResult(bodyText)
+			if partial == nil {
+				if compactErr := newOpenAICompactFallbackSignal(c, terminalPayload, msg); compactErr != nil {
+					return nil, compactErr
+				}
 			}
 			policyStatus, decision := s.applyOpenAIStreamFailedAccountPolicy(
 				ctx, account, mappedModel, resp.Header, terminalPayload, msg,
@@ -1882,9 +1923,9 @@ func (s *OpenAIGatewayService) handleSSEToJSON(ctx context.Context, resp *http.R
 			if decision.ShouldReturnGenericError() {
 				MarkResponseCommitted(c)
 				writeOpenAIPassthroughErrorEnvelope(c, http.StatusInternalServerError, resp.Header, "Upstream gateway error")
-				return nil, fmt.Errorf("upstream compact response failed: status=%d (not in custom error codes)", policyStatus)
+				return partial, fmt.Errorf("upstream compact response failed: status=%d (not in custom error codes)", policyStatus)
 			}
-			if !IsResponseCommitted(c) && decision.ShouldFailover(account, policyStatus, openAIStreamFailedEventShouldFailover(terminalPayload, msg)) {
+			if partial == nil && !IsResponseCommitted(c) && decision.ShouldFailover(account, policyStatus, openAIStreamFailedEventShouldFailover(terminalPayload, msg)) {
 				markOpenAIWSFailureSideEffectsApplied(c, policyStatus, decision.StopScheduling)
 				return nil, s.newOpenAIStreamPolicyFailoverError(
 					c, account, false, strings.TrimSpace(resp.Header.Get("x-request-id")), resp.Header,
@@ -1893,7 +1934,7 @@ func (s *OpenAIGatewayService) handleSSEToJSON(ctx context.Context, resp *http.R
 				)
 			}
 			err := s.writeOpenAINonStreamingProtocolError(resp, c, msg)
-			return nil, wrapOpenAIUpstreamWarningIfCyber(resp.StatusCode, terminalPayload, msg, err)
+			return partial, wrapOpenAIUpstreamWarningIfCyber(resp.StatusCode, terminalPayload, msg, err)
 		}
 		usage = s.parseSSEUsageFromBody(bodyText)
 		if originalModel != mappedModel {

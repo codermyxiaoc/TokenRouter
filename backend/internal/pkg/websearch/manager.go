@@ -109,23 +109,25 @@ func (m *Manager) SearchWithBestProvider(ctx context.Context, req SearchRequest)
 			if incremented {
 				m.rollbackQuota(ctx, cfg)
 			}
+			// 保留原错误供故障转移判断，日志与调用方只能看到安全摘要。
+			diagnostic := safeSearchFailure(cfg.Type, err)
 			if isProxyError(err) {
 				m.markProxyUnavailable(ctx, cfg, req.ProxyURL)
 				if req.ProxyURL != "" {
 					// Account-level proxy is shared by all providers — no point
 					// trying others with the same broken proxy; signal account switch.
 					slog.Warn("websearch: account proxy error, aborting failover",
-						"provider", cfg.Type, "error", err)
-					return nil, "", fmt.Errorf("%w: %s", ErrProxyUnavailable, err.Error())
+						"provider", cfg.Type, "error", diagnostic)
+					return nil, "", fmt.Errorf("%w: %s", ErrProxyUnavailable, diagnostic)
 				}
 				// Provider-specific proxy failed — try the next provider which
 				// may use a different (or no) proxy.
 				slog.Warn("websearch: provider proxy error, trying next provider",
-					"provider", cfg.Type, "error", err)
+					"provider", cfg.Type, "error", diagnostic)
 				continue
 			}
 			slog.Warn("websearch: provider search failed",
-				"provider", cfg.Type, "error", err)
+				"provider", cfg.Type, "error", diagnostic)
 			continue
 		}
 		return resp, cfg.Type, nil
@@ -362,7 +364,7 @@ func (m *Manager) TestSearch(ctx context.Context, req SearchRequest) (*SearchRes
 		}
 		resp, err := m.executeSearch(ctx, cfg, req)
 		if err != nil {
-			failures = append(failures, err)
+			failures = append(failures, safeSearchFailure(cfg.Type, err))
 			continue
 		}
 		return resp, cfg.Type, nil
@@ -420,10 +422,10 @@ func newHTTPClient(proxyURL string) (*http.Client, error) {
 	if proxyURL != "" {
 		parsed, err := url.Parse(proxyURL)
 		if err != nil {
-			return nil, fmt.Errorf("invalid proxy URL %q: %w", proxyURL, err)
+			return nil, errInvalidProxyURL
 		}
 		if err := proxyutil.ConfigureTransportProxy(transport, parsed); err != nil {
-			return nil, fmt.Errorf("configure proxy: %w", err)
+			return nil, errInvalidProxyURL
 		}
 	}
 	return &http.Client{Transport: transport, Timeout: searchRequestTimeout}, nil

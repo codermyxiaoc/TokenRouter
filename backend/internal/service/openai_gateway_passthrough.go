@@ -413,8 +413,8 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			imageOutputSizes = result.imageOutputSizes
 		} else {
 			result, handleErr := s.handleNonStreamingResponsePassthrough(ctx, resp, c, account, reqModel, actualModel)
-			if handleErr != nil && ImageAttemptHasPolicy(ctx) && result != nil && openAIStreamHasBillableResult(result.usage, result.imageCount) {
-				// 失败 JSON 的真实图片或 Token 用量仍需结算，不能在错误分支丢掉部分结果。
+			if handleErr != nil && result != nil && openAIStreamHasBillableResult(result.usage, result.imageCount) {
+				// 失败 JSON 和聚合 SSE 的真实图片或 Token 用量仍需结算，不能再次发送。
 				streamErr = handleErr
 			} else if handleErr != nil {
 				if ImageAttemptHasPolicy(ctx) {
@@ -1240,13 +1240,8 @@ type openaiStreamingResultPassthrough struct {
 	imageOutputSizes []string
 }
 
-type openaiNonStreamingResultPassthrough struct {
-	*OpenAIUsage
-	usage            *OpenAIUsage
-	responseID       string
-	imageCount       int
-	imageOutputSizes []string
-}
+// 普通和透传的聚合失败共用同一份可结算结果。
+type openaiNonStreamingResultPassthrough = openaiNonStreamingResult
 
 func recordOpenAIStreamKeepaliveBytes(c *gin.Context, written int) {
 	RecordGatewayStreamHeartbeat(c, written)
@@ -2214,8 +2209,7 @@ func (s *OpenAIGatewayService) newOpenAIStreamPolicyFailoverErrorWithModel(
 // classifier that fails over only on positively transient markers, while
 // `response.failed` uses the fuller one.
 //
-// Replay is safe here because the body was fully buffered by
-// ReadUpstreamResponseBody and this runs before any semantic byte is written.
+// 调用方已排除存在实际用量或图片的失败，只有可安全重放的候选才会进入这里。
 // Whether a failover actually happens stays the handler's call:
 // openAIForwardMayFailover compares OpenAICompactKeepaliveAdjustedWrittenSize
 // against its pre-Forward snapshot, so a request that already emitted output is
@@ -2852,17 +2846,7 @@ func (s *OpenAIGatewayService) handlePassthroughSSEToJSON(resp *http.Response, c
 	bodyText := string(body)
 	terminalType, terminalPayload, terminalOK := extractOpenAISSETerminalEvent(bodyText)
 	if terminalOK && (terminalType == "response.failed" || terminalType == "error") {
-		msg := extractOpenAISSEErrorMessage(terminalPayload)
-		if msg == "" {
-			msg = "Upstream compact response failed"
-		}
-		if compactErr := newOpenAICompactFallbackSignal(c, terminalPayload, msg); compactErr != nil {
-			return nil, compactErr
-		}
-		if failoverErr := s.nonStreamingTerminalFailureFailover(c, resp, account, true, terminalType, terminalPayload, msg, mappedModel); failoverErr != nil {
-			return nil, failoverErr
-		}
-		return nil, s.writeOpenAINonStreamingProtocolError(resp, c, msg)
+		return s.handleNonStreamingTerminalError(c, resp, account, true, bodyText, terminalType, terminalPayload, mappedModel)
 	}
 	finalResponse, ok := extractCodexFinalResponse(bodyText)
 	if !ok && terminalOK {

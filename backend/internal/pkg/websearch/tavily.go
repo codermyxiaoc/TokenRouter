@@ -69,7 +69,7 @@ func (t *TavilyProvider) Search(ctx context.Context, req SearchRequest) (*Search
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("tavily: status %d: %s", resp.StatusCode, truncateBody(body))
+		return nil, &providerStatusError{provider: t.Name(), status: resp.StatusCode}
 	}
 
 	var raw tavilyResponse

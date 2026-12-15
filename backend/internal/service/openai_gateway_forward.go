@@ -1316,7 +1316,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			imageOutputSizes = streamResult.imageOutputSizes
 		} else {
 			nonStreamResult, err := s.handleNonStreamingResponse(ctx, resp, c, account, originalModel, upstreamModel)
-			if err != nil && ImageAttemptHasPolicy(ctx) && nonStreamResult != nil && openAIStreamHasBillableResult(nonStreamResult.usage, nonStreamResult.imageCount) {
+			if err != nil && nonStreamResult != nil && openAIStreamHasBillableResult(nonStreamResult.usage, nonStreamResult.imageCount) {
 				// 已受理失败仍保留真实产物和用量，让原结算路径只结算一次。
 				streamErr = err
 			} else if err != nil {

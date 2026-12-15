@@ -2201,7 +2201,7 @@ func (c *upstreamUsageHTTPClient) getURLWithHeaders(ctx context.Context, endpoin
 	req = req.WithContext(WithHTTPUpstreamRedirectsDisabled(reqCtx))
 	req.Header.Set("Accept", "application/json")
 	applyOpenCodeUpstreamUserAgent(c.account, req.URL.String(), req.Header)
-	c.account.ApplyHeaderOverrides(req.Header)
+	c.account.ApplyHeaderOverrides(withoutHeaderOverrideRequestScope(req.Context()), req.Header)
 	// 账号级覆写不得改变内置适配器的认证身份。
 	req.Header.Del("Authorization")
 	req.Header.Del("api-key")
@@ -2256,7 +2256,7 @@ func (c *upstreamUsageHTTPClient) getURLWithBearer(ctx context.Context, endpoint
 	req = req.WithContext(WithHTTPUpstreamRedirectsDisabled(reqCtx))
 	req.Header.Set("Accept", "application/json")
 	applyOpenCodeUpstreamUserAgent(c.account, req.URL.String(), req.Header)
-	c.account.ApplyHeaderOverrides(req.Header)
+	c.account.ApplyHeaderOverrides(withoutHeaderOverrideRequestScope(req.Context()), req.Header)
 	// Header Override 不能改变管理查询实际使用的认证身份。
 	req.Header.Del("Authorization")
 	if strings.TrimSpace(bearerToken) != "" {

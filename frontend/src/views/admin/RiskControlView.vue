@@ -1284,7 +1284,7 @@
               {{ engineLabel(inputDetailRow.engine_meta.engine) }} · {{ inputDetailRow.engine_meta.model || '-' }} · {{ inputDetailRow.engine_meta.rules_version || '-' }}
               <span v-if="inputDetailRow.engine_meta.skipped_images"> · {{ t('admin.riskControl.skippedImages', { count: inputDetailRow.engine_meta.skipped_images }) }}</span>
             </template>
-            <template v-else>{{ ['cyber_policy', 'keyword_block', 'hash_block'].includes(inputDetailRow.action) ? '-' : t('admin.riskControl.legacyAuditSource') }}</template>
+            <template v-else>{{ ['cyber_policy', 'image_safety', 'keyword_block', 'hash_block'].includes(inputDetailRow.action) ? '-' : t('admin.riskControl.legacyAuditSource') }}</template>
           </div>
           <div class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
             <div class="rounded-lg border border-gray-100 bg-gray-50 p-4 dark:border-dark-700 dark:bg-dark-800/70">
@@ -2814,6 +2814,7 @@ function resultLabel(row: ContentModerationLog): string {
   // 白名单仍保留上游拒绝或本地命中事实，不能显示为已拦截或普通审核错误。
   if (row.mode === 'cyber_log_only') return t('admin.riskControl.result.cyberLogOnly')
   if (row.mode === 'risk_control_log_only') return t('admin.riskControl.result.riskControlLogOnly')
+  if (row.action === 'image_safety') return t('admin.riskControl.action.imageSafety')
   if (row.action === 'keyword_block') return t('admin.riskControl.action.keywordBlock')
   if (row.action === 'hash_block') return t('admin.riskControl.action.hashBlock')
   if (row.action === 'block') return t('admin.riskControl.action.block')
@@ -2827,6 +2828,8 @@ function resultBadgeClass(row: ContentModerationLog): string {
   if (row.action === 'keyword_block') return 'bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-300'
   if (row.action === 'hash_block') return 'bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-300'
   if (row.action === 'block') return 'bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-300'
+  // 图片安全记录使用上游拒绝原因作为错误说明。
+  if (row.action === 'image_safety') return 'bg-pink-100 text-pink-700 dark:bg-pink-900/30 dark:text-pink-300'
   if (row.action === 'error' || row.error) return 'bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-300'
   if (row.flagged) return 'bg-pink-100 text-pink-700 dark:bg-pink-900/30 dark:text-pink-300'
   return 'bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-300'

@@ -15,6 +15,9 @@ import (
 // 智谱 GLM Coding Plan 实测 429 文案：额度充裕时的“限频”。
 const zhipuFrequencyLimitedBody = `{"error":{"code":"1302","message":"您的账户已达到速率限制，请您控制请求频率"}}`
 
+// 智谱错误码 1305 实测 429 文案：平台服务过载，与账号额度无关。
+const zhipuOverloadLimitedBody = `{"error":{"code":"1305","message":"该模型当前访问量过大，请您稍后再试"}}`
+
 // cnFrequencyRepoStub 记录 SetRateLimited 的冷却时间，区分秒级冷却与窗口冷却。
 type cnFrequencyRepoStub struct {
 	rateLimitAccountRepoStub
@@ -80,10 +83,16 @@ func TestCNCodingPlanFrequency429KeepsWindowCooldownWhenQuotaUnclear(t *testing.
 }
 
 func TestCNProviderResponseIndicatesFrequencyLimit(t *testing.T) {
-	for _, body := range []string{zhipuFrequencyLimitedBody, `{"error":{"message":"Too Many Requests"}}`, `{"error":{"message":"请求过于频繁"}}`} {
+	for _, body := range []string{zhipuFrequencyLimitedBody, zhipuOverloadLimitedBody, `{"error":{"message":"Too Many Requests"}}`, `{"error":{"message":"请求过于频繁"}}`} {
 		require.True(t, cnProviderResponseIndicatesFrequencyLimit([]byte(body)), body)
 	}
 	for _, body := range []string{``, `{"error":{"message":"usage limit reached"}}`, `{"error":{"message":"rate limit exceeded: quota"}}`, `{"error":{"message":"server busy"}}`} {
 		require.False(t, cnProviderResponseIndicatesFrequencyLimit([]byte(body)), body)
 	}
+}
+
+// 智谱平台过载且账号仍有充足额度时只短暂冷却。
+func TestZhipuOverloadUsesShortCooldown(t *testing.T) {
+	repo := runCNFrequency429(t, cnFrequencyAccount(PlatformZhipu, 12, 4), zhipuOverloadLimitedBody)
+	require.WithinDuration(t, time.Now().Add(defaultRateLimit429CooldownSeconds*time.Second), repo.lastRateLimitedAt, 30*time.Second)
 }

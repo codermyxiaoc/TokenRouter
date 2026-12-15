@@ -267,6 +267,7 @@ func ProvideAccountUsageService(
 	httpUpstream HTTPUpstream,
 	quotaAutoPauseSettings OpenAIQuotaAutoPauseSettingsReader,
 	openAIGatewayService *OpenAIGatewayService,
+	opsService *OpsService,
 ) *AccountUsageService {
 	service := NewAccountUsageService(
 		accountRepo,
@@ -284,6 +285,9 @@ func ProvideAccountUsageService(
 		quotaAutoPauseSettings,
 	)
 	service.agentIdentityWS = openAIGatewayService
+	if opsService != nil {
+		service.opsMonitoring = opsService
+	}
 	return service
 }
 

@@ -58,7 +58,7 @@ func (e *CreativeExecutor) executeGrok(ctx context.Context, run CreativeRun, pay
 		applyGrokCLIHeaders(req.Header)
 	}
 	// 账号级请求头覆写最后应用，配置值优先于内置默认头。
-	account.ApplyHeaderOverrides(req.Header)
+	account.ApplyHeaderOverrides(req.Context(), req.Header)
 
 	if err := BeginImageAttempt(ctx, account.ID, upstreamModel, run.Operation); err != nil {
 		return nil, err

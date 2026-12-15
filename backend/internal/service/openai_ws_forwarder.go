@@ -259,6 +259,9 @@ func (e *OpenAIWSClientCloseError) Reason() string {
 
 // OpenAIWSIngressHooks 定义入站 WS 每个 turn 的生命周期回调。
 type OpenAIWSIngressHooks struct {
+	BridgeHistory *ResponsesWSBridgeHistory
+	// 只有调用方负责重试预算、账号与并发槽时，才能接收尚未下发的首轮降载错误。
+	RetryCapacityBeforeOutput bool
 	// ClientLifecycleContext 是叠加 ingress 租约取消信号前的客户端请求上下文。
 	// 下行写使用它保留客户端断连和服务关闭信号，同时避免租约丢失中断当前帧。
 	ClientLifecycleContext context.Context
@@ -289,6 +292,9 @@ type OpenAIWSIngressHooks struct {
 
 // openAIWSFastModePolicyContext 为当前 turn 生成带最新单 Key Fast 策略的上下文。
 func openAIWSFastModePolicyContext(ctx context.Context, hooks *OpenAIWSIngressHooks, turn int) context.Context {
+	if hooks != nil && hooks.MaxReasoningEffort != "" {
+		ctx = WithOpenAIReasoningEffortPolicy(ctx, hooks.MaxReasoningEffort, nil, hooks.MaxReasoningEffortOverLimit)
+	}
 	if hooks == nil || hooks.ResolveFastModePolicy == nil {
 		return ctx
 	}

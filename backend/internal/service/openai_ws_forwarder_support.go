@@ -695,7 +695,8 @@ func (s *OpenAIGatewayService) resolveAccountByPreviousResponseIDForCapability(
 	}
 
 	account, err := s.getSchedulableAccount(ctx, accountID)
-	if err != nil || account == nil {
+	// 旧共享池的响应可能绑定未分组账号。开启隔离后，首次命中和回源复查都必须验证归属。
+	if err != nil || account == nil || (s.cfg.SimpleModeGroupIsolationEnabled() && !openAIStickyAccountMatchesGroup(account, groupID)) {
 		_ = store.DeleteResponseAccount(ctx, derefGroupID(groupID), responseID)
 		return 0, nil, "", nil
 	}
@@ -736,7 +737,7 @@ func (s *OpenAIGatewayService) resolveAccountByPreviousResponseIDForCapability(
 			_ = store.DeleteResponseAccount(ctx, derefGroupID(groupID), responseID)
 			return 0, nil, "", nil
 		}
-		if ((isSmartRoutingScoped(ctx) || hasOpenAIAccountGroupMetadata(latest)) && !s.openAIAccountMatchesSchedulingGroup(ctx, latest, groupID)) || !s.openAIAccountPassesPrivacyRequirement(ctx, groupID, latest) {
+		if ((isSmartRoutingScoped(ctx) || s.cfg.SimpleModeGroupIsolationEnabled() || hasOpenAIAccountGroupMetadata(latest)) && !s.openAIAccountMatchesSchedulingGroup(ctx, latest, groupID)) || !s.openAIAccountPassesPrivacyRequirement(ctx, groupID, latest) {
 			return 0, nil, "", nil
 		}
 		if !parentHealthyForShadow(latest, s.parentAccountLookup(ctx)) {

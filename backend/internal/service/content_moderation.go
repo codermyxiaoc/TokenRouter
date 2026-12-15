@@ -789,16 +789,23 @@ type ContentModerationHashCache interface {
 }
 
 type ContentModerationService struct {
-	settingRepo              SettingRepository
-	repo                     ContentModerationRepository
-	hashCache                ContentModerationHashCache
-	groupRepo                GroupRepository
-	userRepo                 UserRepository
-	proxyRepo                ProxyRepository
-	authCacheInvalidator     APIKeyAuthCacheInvalidator
-	emailService             *EmailService
-	httpClient               *http.Client
-	moderationProxyCache     atomic.Pointer[moderationProxyURLCacheEntry]
+	settingRepo          SettingRepository
+	repo                 ContentModerationRepository
+	hashCache            ContentModerationHashCache
+	groupRepo            GroupRepository
+	userRepo             UserRepository
+	proxyRepo            ProxyRepository
+	authCacheInvalidator APIKeyAuthCacheInvalidator
+	emailService         *EmailService
+	httpClient           *http.Client
+	moderationProxyCache atomic.Pointer[moderationProxyURLCacheEntry]
+	// 队列首个任务入队时再分配；替换队列后通过 asyncWake 唤醒等待读取的工作者。
+	asyncQueueMu             sync.RWMutex
+	asyncWake                chan struct{}
+	asyncQueueLazy           bool
+	stopOnce                 sync.Once
+	stopCh                   chan struct{}
+	workers                  sync.WaitGroup
 	asyncQueue               chan contentModerationTask
 	workerCount              int
 	asyncActive              atomic.Int64
@@ -884,11 +891,12 @@ func NewContentModerationService(
 		emailService:         emailService,
 		httpClient:           servertiming.InstrumentClient(nil),
 		workerCount:          maxContentModerationWorkerCount,
-		asyncQueue:           make(chan contentModerationTask, maxContentModerationQueueSize),
-		keyHealth:            make(map[string]*contentModerationKeyHealth),
-		keySchedule:          make(map[string]int64),
+		asyncQueueLazy:       true, asyncWake: make(chan struct{}), stopCh: make(chan struct{}),
+		keyHealth:   make(map[string]*contentModerationKeyHealth),
+		keySchedule: make(map[string]int64),
 	}
 	if settingRepo != nil && repo != nil {
+		svc.workers.Add(svc.workerCount + 1)
 		for i := 0; i < svc.workerCount; i++ {
 			go svc.worker(i)
 		}
@@ -1391,7 +1399,7 @@ func (s *ContentModerationService) Check(ctx context.Context, input ContentModer
 			"group_id", contentModerationLogGroupID(input.GroupID),
 			"endpoint", input.Endpoint,
 			"protocol", input.Protocol,
-			"queue_len", len(s.asyncQueue))
+			"queue_len", len(s.asyncQueueOf()))
 		if !s.enqueueAsync(input, cfg, content, hashText) {
 			queueErr := errors.New("content moderation queue capacity exceeded")
 			auditInput := contentModerationAuditInput(content, cfg)
@@ -1840,17 +1848,152 @@ func (s *ContentModerationService) recordPreBlockSyncMetric(latencyMS int, actio
 	}
 }
 
-func (s *ContentModerationService) enqueueAsync(input ContentModerationCheckInput, cfg *ContentModerationConfig, content ContentModerationInput, hashText string) bool {
-	if s == nil || s.asyncQueue == nil {
+const contentModerationInitialQueueCapacity = 64
+
+func queueDropThreshold(cfg *ContentModerationConfig) int {
+	threshold := defaultContentModerationQueueSize
+	if cfg != nil && cfg.QueueSize > 0 {
+		threshold = cfg.QueueSize
+	}
+	if threshold > maxContentModerationQueueSize {
+		threshold = maxContentModerationQueueSize
+	}
+	if threshold < 1 {
+		threshold = 1
+	}
+	return threshold
+}
+
+// 停止新任务，等待工作者和进行中的配置刷新退出。
+func (s *ContentModerationService) Stop() {
+	if s == nil {
+		return
+	}
+	if s.stopCh != nil {
+		s.stopOnce.Do(func() { close(s.stopCh) })
+		s.workers.Wait()
+	}
+	s.waitRuntimeRefresh()
+}
+
+// 等候持锁刷新的任务完成。
+func (s *ContentModerationService) waitRuntimeRefresh() {
+	s.runtimeRefreshMu.Lock()
+	defer s.runtimeRefreshMu.Unlock()
+}
+
+// 检查工作者是否已停止。
+func (s *ContentModerationService) stopped() bool {
+	select {
+	case <-s.stopCh:
+		return true
+	default:
 		return false
 	}
-	queueSize := defaultContentModerationQueueSize
-	if cfg != nil && cfg.QueueSize > 0 {
-		queueSize = cfg.QueueSize
+}
+
+// 关闭时立即打断休眠。
+func (s *ContentModerationService) sleepUnlessStopped(d time.Duration) {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-s.stopCh:
+	case <-timer.C:
 	}
-	if len(s.asyncQueue) >= queueSize {
-		slog.Warn("content_moderation.async_queue_full", "user_id", input.UserID, "endpoint", input.Endpoint, "queue_size", queueSize)
-		s.asyncDropped.Add(1)
+}
+
+// 读取当前队列快照。
+func (s *ContentModerationService) asyncQueueOf() chan contentModerationTask {
+	if s == nil {
+		return nil
+	}
+	s.asyncQueueMu.RLock()
+	queue := s.asyncQueue
+	s.asyncQueueMu.RUnlock()
+	return queue
+}
+
+// 广播队列切换事件，允许等待者重新获取通道。
+func (s *ContentModerationService) wakeWorkersLocked() {
+	if s.asyncWake == nil {
+		s.asyncWake = make(chan struct{})
+		return
+	}
+	close(s.asyncWake)
+	s.asyncWake = make(chan struct{})
+}
+
+// 在持锁状态下扩容并按原顺序迁移积压任务。
+func (s *ContentModerationService) growAsyncQueueLocked(threshold int) {
+	current := s.asyncQueue
+	next := cap(current) * 2
+	if next < contentModerationInitialQueueCapacity {
+		next = contentModerationInitialQueueCapacity
+	}
+	if next > threshold {
+		next = threshold
+	}
+	if next <= cap(current) {
+		return
+	}
+	grown := make(chan contentModerationTask, next)
+	for {
+		select {
+		case task := <-current:
+			grown <- task
+		default:
+			s.asyncQueue = grown
+			s.wakeWorkersLocked()
+			return
+		}
+	}
+}
+
+// 保留无异步工作者的测试与显式禁用语义。
+func (s *ContentModerationService) queueDisabled() bool {
+	if s == nil {
+		return true
+	}
+	s.asyncQueueMu.RLock()
+	defer s.asyncQueueMu.RUnlock()
+	return s.asyncQueue == nil && !s.asyncQueueLazy
+}
+
+// 按当前配置的条数上限入队，字节预算由调用方负责。
+func (s *ContentModerationService) enqueueTask(cfg *ContentModerationConfig, task contentModerationTask) (bool, int) {
+	if s == nil || s.stopped() {
+		return false, 0
+	}
+	threshold := queueDropThreshold(cfg)
+	s.asyncQueueMu.Lock()
+	defer s.asyncQueueMu.Unlock()
+	if s.asyncQueue == nil {
+		if !s.asyncQueueLazy {
+			return false, threshold
+		}
+		initial := contentModerationInitialQueueCapacity
+		if initial > threshold {
+			initial = threshold
+		}
+		s.asyncQueue = make(chan contentModerationTask, initial)
+		s.wakeWorkersLocked()
+	}
+	if len(s.asyncQueue) >= threshold {
+		return false, threshold
+	}
+	if len(s.asyncQueue) >= cap(s.asyncQueue) {
+		s.growAsyncQueueLocked(threshold)
+	}
+	select {
+	case s.asyncQueue <- task:
+		return true, threshold
+	default:
+		return false, threshold
+	}
+}
+
+func (s *ContentModerationService) enqueueAsync(input ContentModerationCheckInput, cfg *ContentModerationConfig, content ContentModerationInput, hashText string) bool {
+	if s.queueDisabled() {
 		return false
 	}
 	input.Body = nil
@@ -1867,11 +2010,10 @@ func (s *ContentModerationService) enqueueAsync(input ContentModerationCheckInpu
 		s.asyncDropped.Add(1)
 		return false
 	}
-	select {
-	case s.asyncQueue <- task:
+	if accepted, _ := s.enqueueTask(cfg, task); accepted {
 		s.asyncEnqueued.Add(1)
 		return true
-	default:
+	} else {
 		s.releaseContentModerationBufferedBytes(task.bufferedBytes)
 		slog.Warn("content_moderation.async_queue_full", "user_id", input.UserID, "endpoint", input.Endpoint)
 		s.asyncDropped.Add(1)
@@ -1880,20 +2022,7 @@ func (s *ContentModerationService) enqueueAsync(input ContentModerationCheckInpu
 }
 
 func (s *ContentModerationService) enqueueRecord(input ContentModerationCheckInput, cfg *ContentModerationConfig, log *ContentModerationLog, inputHash string, recordHash bool, applySideEffects bool) bool {
-	if s == nil || s.asyncQueue == nil || log == nil {
-		return false
-	}
-	queueSize := defaultContentModerationQueueSize
-	if cfg != nil && cfg.QueueSize > 0 {
-		queueSize = cfg.QueueSize
-	}
-	if len(s.asyncQueue) >= queueSize {
-		slog.Warn("content_moderation.record_queue_full",
-			"user_id", input.UserID,
-			"endpoint", input.Endpoint,
-			"action", log.Action,
-			"queue_size", queueSize)
-		s.asyncDropped.Add(1)
+	if s.queueDisabled() || log == nil {
 		return false
 	}
 	input.Body = nil
@@ -1912,11 +2041,10 @@ func (s *ContentModerationService) enqueueRecord(input ContentModerationCheckInp
 		s.asyncDropped.Add(1)
 		return false
 	}
-	select {
-	case s.asyncQueue <- task:
+	if accepted, _ := s.enqueueTask(cfg, task); accepted {
 		s.asyncEnqueued.Add(1)
 		return true
-	default:
+	} else {
 		s.releaseContentModerationBufferedBytes(task.bufferedBytes)
 		slog.Warn("content_moderation.record_queue_full",
 			"user_id", input.UserID,
@@ -1928,12 +2056,13 @@ func (s *ContentModerationService) enqueueRecord(input ContentModerationCheckInp
 }
 
 func (s *ContentModerationService) worker(id int) {
-	for {
+	defer s.workers.Done()
+	for !s.stopped() {
 		ctx, cancel := context.WithTimeout(context.Background(), maxContentModerationTimeoutMS*time.Millisecond+10*time.Second)
 		runtimeSnapshot, err := s.loadRuntimeSnapshot(ctx)
 		if err != nil || runtimeSnapshot == nil || runtimeSnapshot.config == nil || id >= runtimeSnapshot.config.WorkerCount {
 			cancel()
-			time.Sleep(time.Second)
+			s.sleepUnlessStopped(time.Second)
 			continue
 		}
 		cfg := runtimeSnapshot.config
@@ -2052,21 +2181,53 @@ func (s *ContentModerationService) releaseContentModerationBufferedBytes(size in
 
 func (s *ContentModerationService) dequeueAsyncTask(ctx context.Context, idleWait time.Duration) (contentModerationTask, bool) {
 	var zero contentModerationTask
-	if s == nil || s.asyncQueue == nil {
+	if s == nil {
 		return zero, false
 	}
 	if idleWait <= 0 {
 		idleWait = time.Second
 	}
-	timer := time.NewTimer(idleWait)
-	defer timer.Stop()
-	select {
-	case task, ok := <-s.asyncQueue:
-		return task, ok
-	case <-ctx.Done():
-		return zero, false
-	case <-timer.C:
-		return zero, false
+	for {
+		timer := time.NewTimer(idleWait)
+		s.asyncQueueMu.RLock()
+		queue := s.asyncQueue
+		wake := s.asyncWake
+		s.asyncQueueMu.RUnlock()
+
+		if queue == nil {
+
+			select {
+			case <-wake:
+				timer.Stop()
+				continue
+			case <-ctx.Done():
+				timer.Stop()
+				return zero, false
+			case <-s.stopCh:
+				timer.Stop()
+				return zero, false
+			case <-timer.C:
+				return zero, false
+			}
+		}
+
+		select {
+		case task, ok := <-queue:
+			timer.Stop()
+			return task, ok
+		case <-wake:
+
+			timer.Stop()
+			continue
+		case <-ctx.Done():
+			timer.Stop()
+			return zero, false
+		case <-s.stopCh:
+			timer.Stop()
+			return zero, false
+		case <-timer.C:
+			return zero, false
+		}
 	}
 }
 
@@ -2382,10 +2543,7 @@ func (s *ContentModerationService) GetStatus(ctx context.Context) (*ContentModer
 	if preBlockChecked > 0 {
 		preBlockAvgLatency = s.preBlockLatencyTotalMS.Load() / preBlockChecked
 	}
-	queueLength := 0
-	if s.asyncQueue != nil {
-		queueLength = len(s.asyncQueue)
-	}
+	queueLength := len(s.asyncQueueOf())
 	queueUsage := 0.0
 	if cfg.QueueSize > 0 {
 		queueUsage = float64(queueLength) * 100 / float64(cfg.QueueSize)
@@ -2438,10 +2596,15 @@ func (s *ContentModerationService) GetStatus(ctx context.Context) (*ContentModer
 }
 
 func (s *ContentModerationService) cleanupWorker() {
+	defer s.workers.Done()
 	timer := time.NewTimer(contentModerationCleanupDelay)
 	defer timer.Stop()
 	for {
-		<-timer.C
+		select {
+		case <-s.stopCh:
+			return
+		case <-timer.C:
+		}
 		s.runCleanupOnce()
 		timer.Reset(contentModerationCleanupInterval)
 	}
@@ -2536,7 +2699,7 @@ func (s *ContentModerationService) triggerRuntimeSnapshotRefresh() {
 	if s == nil || s.runtimeRefreshDeferred() || !s.runtimeRefreshMu.TryLock() {
 		return
 	}
-	if s.runtimeRefreshDeferred() {
+	if s.stopped() || s.runtimeRefreshDeferred() {
 		s.runtimeRefreshMu.Unlock()
 		return
 	}

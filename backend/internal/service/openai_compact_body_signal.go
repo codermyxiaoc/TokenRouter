@@ -2,9 +2,12 @@ package service
 
 import (
 	"bytes"
+	"encoding/json"
 	"net/http"
 	"strings"
+	"unicode/utf8"
 
+	"github.com/TokenFlux/TokenRouter/internal/pkg/jsonutil"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 )
@@ -22,6 +25,16 @@ func MarkOpenAINativeCompactionV2(c *gin.Context) {
 	}
 }
 
+// 只在同一份原始正文已通过 JSON 对象校验且不含触发器时跳过重复校验。
+func normalizeCompactionTriggerInputOrderValidated(body []byte, validated bool) ([]byte, bool, error) {
+	if validated && !bytes.Contains(body, compactionTriggerToken) && !JSONMayEscapePlainASCII(body) {
+		if trimmed := bytes.TrimLeft(body, " \t\r\n"); len(trimmed) > 0 && trimmed[0] == '{' {
+			return body, false, nil
+		}
+	}
+	return NormalizeCompactionTriggerInputOrder(body)
+}
+
 // NormalizeCompactionTriggerInputOrder keeps a single compaction trigger as
 // the final Responses input item, as required by the upstream v2 wire format.
 func NormalizeCompactionTriggerInputOrder(body []byte) ([]byte, bool, error) {
@@ -31,6 +44,49 @@ func NormalizeCompactionTriggerInputOrder(body []byte) ([]byte, bool, error) {
 	if !compactionTriggerNeedsDecode(body) {
 		return body, false, nil
 	}
+	// 直接读取历史项的类型，让普通长会话和图片请求复用原始字节。
+	// 重复键与异常输入沿用完整解码的既有语义。
+	root := parseRawJSONView(body)
+	if !json.Valid(body) || !utf8.Valid(body) || !root.IsObject() || hasDuplicateJSONObjectKeys(root) {
+		return normalizeCompactionTriggerInputOrderDecoded(body)
+	}
+	input := root.Get("input")
+	if !input.IsArray() {
+		return body, false, nil
+	}
+	items := make([]string, 0)
+	triggerCount := 0
+	lastIsTrigger := false
+	duplicateKeys := false
+	input.ForEach(func(_, item gjson.Result) bool {
+		if item.IsObject() && hasDuplicateJSONObjectKeys(item) {
+			duplicateKeys = true
+			return false
+		}
+		typ := item.Get("type")
+		lastIsTrigger = item.IsObject() && typ.Type == gjson.String && typ.Str == "compaction_trigger"
+		if lastIsTrigger {
+			triggerCount++
+		} else {
+			items = append(items, item.Raw)
+		}
+		return true
+	})
+	if duplicateKeys {
+		return normalizeCompactionTriggerInputOrderDecoded(body)
+	}
+	if triggerCount == 0 || (triggerCount == 1 && lastIsTrigger) {
+		return body, false, nil
+	}
+	// 重排前核对所有嵌套对象，使输出继续采用完整解码的末值语义。
+	if _, conflict := jsonutil.ConflictingField("application/json", body, false); conflict {
+		return normalizeCompactionTriggerInputOrderDecoded(body)
+	}
+	items = append(items, `{"type":"compaction_trigger"}`)
+	return replaceOpenAIRawInput(body, input, items), true, nil
+}
+
+func normalizeCompactionTriggerInputOrderDecoded(body []byte) ([]byte, bool, error) {
 	var payload map[string]any
 	if err := decodeOpenAIJSONUseNumber(body, &payload); err != nil {
 		return body, false, err

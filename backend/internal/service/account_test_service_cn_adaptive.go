@@ -82,7 +82,7 @@ func (s *AccountTestService) testCNProviderAdaptiveAnthropicConnection(c *gin.Co
 	setAnthropicAPIKeyAuthHeader(req.Header, account, authToken)
 	applyAccountTestUserAgent(req)
 	applyOpenCodeUpstreamUserAgent(account, req.URL.String(), req.Header)
-	account.ApplyHeaderOverrides(req.Header)
+	account.ApplyHeaderOverrides(withoutHeaderOverrideRequestScope(req.Context()), req.Header)
 
 	resp, err := s.doCNProviderAdaptiveRequest(req, account)
 	if err != nil {
@@ -176,7 +176,7 @@ func (s *AccountTestService) testCNProviderAdaptiveResponsesConnection(c *gin.Co
 	applyOpenAICodexProbeHeaders(req.Header)
 	applyAccountTestUserAgent(req)
 	applyOpenCodeUpstreamUserAgent(account, req.URL.String(), req.Header)
-	account.ApplyHeaderOverrides(req.Header)
+	account.ApplyHeaderOverrides(withoutHeaderOverrideRequestScope(req.Context()), req.Header)
 
 	resp, err := s.doCNProviderAdaptiveRequest(req, account)
 	if err != nil {

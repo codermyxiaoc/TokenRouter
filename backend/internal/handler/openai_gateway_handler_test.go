@@ -169,6 +169,11 @@ func TestOpenAIForwardSucceededForScheduling(t *testing.T) {
 
 // TestShouldReportOpenAIWSProxyAccountFailure 验证本地路由拒绝不会污染账号健康状态。
 func TestShouldReportOpenAIWSProxyAccountFailure(t *testing.T) {
+	t.Run("桥接历史超出本地预算不惩罚账号", func(t *testing.T) {
+		err := service.NewOpenAIWSClientCloseError(coderws.StatusTryAgainLater, "reconnect", service.ErrResponsesWSBridgeHistoryLimit)
+		require.False(t, shouldReportOpenAIWSProxyAccountFailure(fmt.Errorf("wrapped turn: %w", err)))
+	})
+
 	t.Run("本地模型路由拒绝不惩罚账号", func(t *testing.T) {
 		routingErr := errors.New("model is not supported by the selected websocket account")
 		err := fmt.Errorf("wrapped ingress turn: %w", newOpenAIWSLocalRoutingRejectedError("gpt-unsupported", routingErr))
@@ -1302,6 +1307,26 @@ func TestOpenAIResponsesWebSocket_FirstMessageTimeoutUsesConfig(t *testing.T) {
 		return ok && readTimeout == time.Second &&
 			logSink.ContainsMessageAtLevel("openai.websocket_read_first_message_failed", "warn")
 	}, time.Second, 10*time.Millisecond)
+}
+
+func TestOpenAIResponsesWebSocket_AnnouncesClientReadLimit(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	h := newOpenAIHandlerForPreviousResponseIDValidation(t, nil)
+	h.cfg = &config.Config{}
+	h.cfg.Gateway.OpenAIWS.ClientReadLimitBytes = 96 * 1024 * 1024
+	h.cfg.Gateway.OpenAIWS.ClientFirstMessageTimeoutSeconds = 1
+	wsServer := newOpenAIWSHandlerTestServer(t, h, middleware.AuthSubject{UserID: 1, Concurrency: 1})
+	defer wsServer.Close()
+
+	dialCtx, cancelDial := context.WithTimeout(context.Background(), 3*time.Second)
+	clientConn, resp, err := coderws.Dial(dialCtx, "ws"+strings.TrimPrefix(wsServer.URL, "http")+"/openai/v1/responses", nil)
+	cancelDial()
+	require.NoError(t, err)
+	defer func() { _ = clientConn.CloseNow() }()
+
+	require.NotNil(t, resp)
+	require.Equal(t, "100663296", resp.Header.Get("x-codex-websocket-max-message-bytes"))
 }
 
 func TestOpenAIResponsesWebSocket_IngressLeaseReleasedOnEarlyReturn(t *testing.T) {
@@ -3422,6 +3447,8 @@ func runOpenAIResponsesWebSocketUsageLogCase(t *testing.T, tc openAIResponsesWSU
 		},
 	}
 	h := &OpenAIGatewayHandler{
+		// 与正式装配一致，入口的父响应检查和上游转发必须读取相同的 WS 模式。
+		cfg:                 cfg,
 		gatewayService:      gatewaySvc,
 		billingCacheService: billingCacheSvc,
 		apiKeyService:       &service.APIKeyService{},

@@ -109,7 +109,8 @@ func TestAPIKeyCreateLimitDeletionAndDuplicateAttemptsStayIndependent(t *testing
 	repo.duplicate = true
 	custom := "sk_existing_key_collision"
 	_, err = svc.Create(context.Background(), 7, CreateAPIKeyRequest{Name: "duplicate", CustomKey: &custom})
-	require.ErrorIs(t, err, ErrAPIKeyExists)
+	require.ErrorIs(t, err, ErrAPIKeyUnavailable)
+	require.NotErrorIs(t, err, ErrAPIKeyExists)
 	require.Equal(t, int64(1), cache.failed.Load())
 	require.Equal(t, int64(1), cache.created.Load())
 	require.NoError(t, svc.Delete(context.Background(), key.ID, 7))

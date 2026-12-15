@@ -8,7 +8,7 @@
 # =============================================================================
 
 ARG NODE_IMAGE=node:24-alpine
-ARG GOLANG_IMAGE=golang:1.27.4-alpine
+ARG GOLANG_IMAGE=golang:1.27.5-alpine
 # 运行层使用仍在安全维护期的 Alpine 3.22（OpenSSL 3.5 系列）；构建时 apk upgrade 拉取发布后的安全修复。
 ARG ALPINE_IMAGE=alpine:3.22
 # 固定已经验证过的多架构镜像清单，使重新构建使用同一套备份客户端。

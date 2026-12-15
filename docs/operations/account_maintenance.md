@@ -72,7 +72,7 @@ OpenAI API Key 的 Responses 探测只维护 `extra.openai_responses_probe_statu
 
 账号创建、编辑、批量更新和导入会把旧 OpenAI 配置规范化为新字段；复制账号保留 `credentials.openai_workload_capabilities`、`openai_text_route_mode` 与 continuation 能力开关，丢弃已有探测状态并重新探测。调度投影必须同时包含工作负载集合、路由策略、探测状态和 continuation 能力开关，探测状态变化要触发投影失效。Ollama Cloud 等兼容 API Key 上游可以保存其管理会话和用量快照，但只有明确匹配的账号才进入探测，不能把探测协议推广到所有 `apikey`。Grok 计费与媒体资格、各平台额度探测也继续使用各自独立协议。
 
-API Key 账号可显式开启[上游声明倍率探测](../interfaces/upstream_billing_probe.md)，按全局周期刷新，也可手动探测。自动探测只更新展示快照；另行开启同步后，成功声明才可按受限范围更新账号基准倍率。账号创建/编辑、复制、代理更新和仓储写入必须保留有效开关并保护服务端快照，身份变更清除旧观测，旧探测通过条件写回被拒绝。该功能不恢复公开账单自省、不影响账号排序，也不得干扰 Ollama Cloud 会话/用量、endpoint capability 或其它额度状态。
+API Key 账号可显式开启[上游声明倍率探测](../interfaces/upstream_billing_probe.md)，按全局周期刷新，也可手动探测。未开启同步时只更新展示快照。账号可分别授权同步基准倍率及分组文案，后者按上游返回的有效文本替换账号名称和备注，复制账号不继承自动替换权限。账号创建、编辑、代理更新和仓储写入必须保护服务端快照，身份变更清除旧观测，旧探测通过条件写回被拒绝。该功能不恢复公开账单自省、不影响账号排序，也不得干扰 Ollama Cloud 会话/用量、endpoint capability 或其它额度状态。
 
 实时探测失败时保留最近成功快照并同时暴露当前错误，不把旧数据标为实时。任何配额耗尽或 capability 变化都要触发相关调度投影失效。
 

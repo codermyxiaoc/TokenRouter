@@ -6,6 +6,26 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+// 识别代理上下文中携带的函数调用结果。
+func ResponsesInputHasAgentFunctionCallOutput(body []byte) bool {
+	input := parseRawJSONView(body).Get("input")
+	if !input.IsArray() {
+		return false
+	}
+	found := false
+	input.ForEach(func(_, item gjson.Result) bool {
+		if !item.IsObject() || item.Get("type").String() != "function_call_output" || item.Get("namespace").String() != "agent" {
+			return true
+		}
+		if strings.TrimSpace(item.Get("call_id").String()) != "" {
+			return true
+		}
+		found = true
+		return false
+	})
+	return found
+}
+
 // ResponsesInputHasFunctionCallOutputNamed reports whether the top-level input
 // array holds an object item whose type is "function_call_output" and whose
 // name starts with one of namePrefixes. Keys and string values are compared

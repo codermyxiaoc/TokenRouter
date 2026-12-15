@@ -4101,6 +4101,13 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_WriteFailBeforeD
 }
 
 func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_PreviousResponseNotFoundRecoversByDroppingPrevID(t *testing.T) {
+	// 完整历史才能在新连接上重建输入，只有父 ID 的旧会话须明确失败。
+	t.Run("complete_history", func(t *testing.T) { runOpenAIWSPreviousResponseRecovery(t, true) })
+	t.Run("external_parent_only", func(t *testing.T) { runOpenAIWSPreviousResponseRecovery(t, false) })
+}
+
+func runOpenAIWSPreviousResponseRecovery(t *testing.T, completeHistory bool) {
+	t.Helper()
 	gin.SetMode(gin.TestMode)
 
 	cfg := &config.Config{}
@@ -4219,14 +4226,27 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_PreviousResponse
 		return message
 	}
 
-	writeMessage(`{"type":"response.create","model":"gpt-5.1","stream":false,"previous_response_id":"resp_seed_anchor"}`)
+	if completeHistory {
+		writeMessage(`{"type":"response.create","model":"gpt-5.1","stream":false,"input":[{"type":"input_text","text":"seed"}]}`)
+	} else {
+		writeMessage(`{"type":"response.create","model":"gpt-5.1","stream":false,"previous_response_id":"resp_seed_anchor"}`)
+	}
 	firstTurn := readMessage()
 	require.Equal(t, "resp_turn_prev_recover_1", gjson.GetBytes(firstTurn, "response.id").String())
 
-	writeMessage(`{"type":"response.create","model":"gpt-5.1","stream":false,"previous_response_id":"resp_turn_prev_recover_1"}`)
+	if completeHistory {
+		writeMessage(`{"type":"response.create","model":"gpt-5.1","stream":false,"previous_response_id":"resp_turn_prev_recover_1","input":[{"type":"input_text","text":"follow-up"}]}`)
+	} else {
+		writeMessage(`{"type":"response.create","model":"gpt-5.1","stream":false,"previous_response_id":"resp_turn_prev_recover_1"}`)
+	}
 	secondTurn := readMessage()
-	require.Equal(t, "response.completed", gjson.GetBytes(secondTurn, "type").String())
-	require.Equal(t, "resp_turn_prev_recover_2", gjson.GetBytes(secondTurn, "response.id").String())
+	if completeHistory {
+		require.Equal(t, "response.completed", gjson.GetBytes(secondTurn, "type").String())
+		require.Equal(t, "resp_turn_prev_recover_2", gjson.GetBytes(secondTurn, "response.id").String())
+	} else {
+		require.Equal(t, "error", gjson.GetBytes(secondTurn, "type").String())
+		require.Equal(t, "previous_response_not_found", gjson.GetBytes(secondTurn, "error.code").String())
+	}
 
 	require.NoError(t, clientConn.Close(coderws.StatusNormalClosure, "done"))
 	select {
@@ -4236,6 +4256,10 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_PreviousResponse
 		t.Fatal("等待 ingress websocket 结束超时")
 	}
 
+	if !completeHistory {
+		require.Equal(t, 1, dialer.DialCount(), "不能在缺失历史时移除父响应 ID 重试")
+		return
+	}
 	require.Equal(t, 2, dialer.DialCount(), "previous_response_not_found 恢复应触发换连重试")
 
 	firstConn.mu.Lock()
@@ -4249,6 +4273,8 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_PreviousResponse
 	secondConn.mu.Unlock()
 	require.Len(t, secondWrites, 1, "恢复重试应在第二个连接发送一次请求")
 	require.False(t, gjson.Get(requestToJSONString(secondWrites[0]), "previous_response_id").Exists(), "恢复重试应移除 previous_response_id")
+	require.Equal(t, "seed", gjson.Get(requestToJSONString(secondWrites[0]), "input.0.text").String())
+	require.Equal(t, "follow-up", gjson.Get(requestToJSONString(secondWrites[0]), "input.1.text").String())
 }
 
 func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_StoreDisabledStrictAffinityPreviousResponseNotFoundLayer2Recovery(t *testing.T) {

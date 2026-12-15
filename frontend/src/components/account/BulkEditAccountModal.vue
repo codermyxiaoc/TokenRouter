@@ -207,6 +207,18 @@
 
       <!-- OpenAI API Key 工作负载能力 -->
       <div v-if="allOpenAIAPIKey" class="border-t border-gray-200 pt-4 dark:border-dark-600">
+        <label class="flex items-center gap-2">
+          <input v-model="editTierOverride" type="checkbox" class="rounded text-primary-600" />
+          {{ t('admin.accounts.openai.ignoreDefaultServiceTierDowngrade') }}
+        </label>
+        <p class="input-hint">{{ t('admin.accounts.openai.ignoreDefaultServiceTierDowngradeDesc') }}</p>
+        <label v-if="editTierOverride" class="mt-2 flex items-center gap-2">
+          <input v-model="ignoreDefaultTierDowngrade" type="checkbox" class="rounded text-primary-600" />
+          {{ t('common.enabled') }}
+        </label>
+      </div>
+
+      <div v-if="allOpenAIAPIKey" class="border-t border-gray-200 pt-4 dark:border-dark-600">
         <div class="mb-3 flex items-center justify-between gap-4">
           <div class="flex-1">
             <label
@@ -806,6 +818,7 @@
 
             <HeaderOverrideEditor
               :rows="headerOverrideRows"
+              :allow-variables="headerOverrideAllowVariables"
               @update:rows="headerOverrideRows = $event"
             />
           </div>
@@ -1755,6 +1768,7 @@
 </template>
 
 <script setup lang="ts">
+import { OPENAI_IGNORE_DEFAULT_SERVICE_TIER_DOWNGRADE_EXTRA_KEY as tierOverrideKey } from './openaiServiceTierBilling'
 import { ref, watch, computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
@@ -1960,6 +1974,12 @@ const enableBaseUrl = ref(false)
 const enableModelRestriction = ref(false)
 const enableCustomErrorCodes = ref(false)
 const enableInterceptWarmup = ref(false)
+// 身份上报变量仅 api_key 账号可用：所选账号里只要混有其它类型就不开放
+const headerOverrideAllowVariables = computed(
+  () =>
+    targetSelectedTypes.value.length > 0 &&
+    targetSelectedTypes.value.every((type) => type === 'apikey')
+)
 const enableHeaderOverride = ref(false)
 const enableProxy = ref(false)
 const enableConcurrency = ref(false)
@@ -2010,6 +2030,9 @@ const priority = ref(1)
 const rateMultiplier = ref(1)
 const status = ref<'active' | 'inactive'>('active')
 const groupIds = ref<number[]>([])
+// 开关只影响管理员明确选择的自定义中转。
+const ignoreDefaultTierDowngrade = ref(false)
+const editTierOverride = ref(false)
 const openaiPassthroughEnabled = ref(false)
 // 透传账号显式开启“调度时按模型过滤”（extra.openai_passthrough_model_filter）
 const openaiPassthroughModelFilterEnabled = ref(false)
@@ -2511,6 +2534,9 @@ const buildUpdatePayload = (): Record<string, unknown> | null => {
     applyCodexImageToolMode(extra, codexImageToolMode.value, 'null')
   }
 
+  if (editTierOverride.value && allOpenAIAPIKey.value) {
+    ensureExtra()[tierOverrideKey] = ignoreDefaultTierDowngrade.value
+  }
   if (enableOpenAIWorkloadCapabilities.value && allOpenAIAPIKey.value) {
     // 仅文本与向量组合等于历史默认能力；包含视频时必须保留显式配置。
     credentials.openai_workload_capabilities =
@@ -2742,6 +2768,7 @@ const handleSubmit = async () => {
   }
 
   const hasAnyFieldEnabled =
+    (editTierOverride.value && allOpenAIAPIKey.value) ||
     enableBaseUrl.value ||
     enableOpenAIPassthrough.value ||
     (enableOpenAIPassthroughModelFilter.value && allOpenAIPassthroughCapable.value) ||
@@ -2813,7 +2840,9 @@ const handleSubmit = async () => {
       appStore.showError(t('admin.accounts.headerOverride.bulkEmptyRows'))
       return
     }
-    const headerError = validateHeaderOverrideRows(headerOverrideRows.value)
+    const headerError = validateHeaderOverrideRows(headerOverrideRows.value, {
+      allowVariables: headerOverrideAllowVariables.value
+    })
     if (headerError) {
       appStore.showError(t(`admin.accounts.headerOverride.${headerError}`))
       return
@@ -2908,6 +2937,8 @@ const resetBulkEditFormState = () => {
   enableOpenAIPassthroughModelFilter.value = false
   enableOpenAIFlattenNamespaces.value = false
   enableCodexImageToolMode.value = false
+  editTierOverride.value = false
+  ignoreDefaultTierDowngrade.value = false
   enableOpenAIWorkloadCapabilities.value = false
   enableOpenAITextRouteMode.value = false
   enableOpenAIResponsesContinuationSupported.value = false

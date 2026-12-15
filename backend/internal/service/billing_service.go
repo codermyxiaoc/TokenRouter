@@ -132,9 +132,6 @@ type ModelPricing struct {
 	CacheCreation12hPricePerToken *float64
 }
 
-// gemini4CarbonStandardPriceFrom 是 Gemini 4 Carbon 推广价结束、官方价翻倍的时间点（太平洋时间零点）。
-var gemini4CarbonStandardPriceFrom = time.Date(2026, 12, 1, 8, 0, 0, 0, time.UTC)
-
 // pricingWithPriorityMultiplier 按统一倍率派生 priority 档各项单价，返回副本不修改入参。
 func pricingWithPriorityMultiplier(base *ModelPricing, multiplier float64) *ModelPricing {
 	if base == nil {
@@ -622,12 +619,11 @@ func (s *BillingService) initFallbackPricing() {
 		}
 	}
 
-	// Argon采用上游v0.2.17静态回退价；显式配置仍优先，不按时间自动调价。
-	s.fallbackPrices["gemini-4-argon"] = &ModelPricing{
-		InputPricePerToken:     2e-6,
-		OutputPricePerToken:    10e-6,
-		CacheReadPricePerToken: 0.1e-6,
-		SupportsCacheBreakdown: false,
+	// Argon、Carbon 和 Argon Cyber 使用常规价和 1.8 倍 Priority。渠道显式价格优先。
+	for _, id := range []string{"gemini-4-argon", "gemini-4-carbon", "gemini-4-argon-cyber-permissive"} {
+		s.fallbackPrices[id] = pricingWithPriorityMultiplier(&ModelPricing{
+			InputPricePerToken: 4e-6, OutputPricePerToken: 20e-6, CacheReadPricePerToken: 0.2e-6,
+		}, 1.8)
 	}
 
 	// Gemini 4 Hydrogen（Google AI 定价：输入 $1.50 / 输出 $7.50 / 缓存读 $0.075 每 MTok，
@@ -638,30 +634,6 @@ func (s *BillingService) initFallbackPricing() {
 		CacheReadPricePerToken: 0.075e-6,
 		SupportsCacheBreakdown: false,
 	}, 1.8)
-
-	// Gemini 4 Carbon：2026-11-30 前为 Google AI 推广价 $2/$10/$0.10 每 MTok（Priority 1.8 倍），
-	// 2026-12-01 起官方价翻倍为 $4/$20/$0.20；切换由 getFallbackPricing 按当前时间选择，
-	// 只支持隐式缓存（无存储费）。
-	s.fallbackPrices["gemini-4-carbon"] = pricingWithPriorityMultiplier(&ModelPricing{
-		InputPricePerToken:     2e-6,
-		OutputPricePerToken:    10e-6,
-		CacheReadPricePerToken: 0.1e-6,
-		SupportsCacheBreakdown: false,
-	}, 1.8)
-	s.fallbackPrices["gemini-4-carbon-standard"] = pricingWithPriorityMultiplier(&ModelPricing{
-		InputPricePerToken:     4e-6,
-		OutputPricePerToken:    20e-6,
-		CacheReadPricePerToken: 0.2e-6,
-		SupportsCacheBreakdown: false,
-	}, 1.8)
-
-	// Cyber型号不适用Argon优惠价，使用独立价格。
-	s.fallbackPrices["gemini-4-argon-cyber-permissive"] = &ModelPricing{
-		InputPricePerToken:     4e-6,
-		OutputPricePerToken:    20e-6,
-		CacheReadPricePerToken: 0.2e-6,
-		SupportsCacheBreakdown: false,
-	}
 
 	// OpenAI GPT-5.4（业务指定价格）
 	s.fallbackPrices["gpt-5.4"] = &ModelPricing{
@@ -708,7 +680,7 @@ func (s *BillingService) initFallbackPricing() {
 	// Sol/Luna 共用官方 272K 边界和 Fast 2 倍策略，但保留各自价格。
 	// GPT-6.2 Sol 与 6.1 Sol 公布价相同；GPT-6.2 Astra 使用独立价卡。
 	for model, price := range map[string]*LiteLLMModelPricing{
-		"gpt-6.2-sol": openAIGPT61SolPricing, "gpt-6.2-astra": openAIGPT62AstraPricing,
+		"gpt-6.3-astra": openAIGPT62AstraPricing, "gpt-6.2-sol": openAIGPT61SolPricing, "gpt-6.2-astra": openAIGPT62AstraPricing,
 		"gpt-6.1-sol": openAIGPT61SolPricing, "gpt-6.1-terra": openAIGPT61TerraPricing, "gpt-6-sol": openAIGPT6SolPricing, "gpt-6-luna": openAIGPT6LunaPricing,
 	} {
 		s.fallbackPrices[model] = &ModelPricing{
@@ -918,6 +890,10 @@ func (s *BillingService) initFallbackPricing() {
 	// ---- 月之暗面 Kimi（K 系列）----
 	// 资料来源：https://platform.moonshot.cn/docs/pricing/overview
 	// Moonshot V1 与旧 K2 型号未保留清晰美元价，不做宽泛回退。
+	// K3.1 两个版本的缓存读取单价相同，写入和生成价格独立。
+	s.fallbackPrices["k3.1-pro"] = &ModelPricing{InputPricePerToken: 2e-6, OutputPricePerToken: 10e-6, CacheReadPricePerToken: 0.2e-6, CacheCreationPricePerToken: 2e-6, CacheCreation5mPrice: 2e-6, CacheCreation1hPrice: 4e-6, SupportsCacheBreakdown: true}
+	s.fallbackPrices["k3.1-pro-highspeed"] = &ModelPricing{InputPricePerToken: 4e-6, OutputPricePerToken: 20e-6, CacheReadPricePerToken: 0.2e-6, CacheCreationPricePerToken: 4e-6, CacheCreation5mPrice: 4e-6, CacheCreation1hPrice: 8e-6, SupportsCacheBreakdown: true}
+	s.fallbackPrices["minimax-m4"] = &ModelPricing{InputPricePerToken: 0.80e-6, OutputPricePerToken: 3.10e-6, CacheReadPricePerToken: 0.05e-6}
 	s.fallbackPrices["kimi-k3"] = &ModelPricing{
 		InputPricePerToken:     3e-6,
 		OutputPricePerToken:    15e-6,
@@ -1122,7 +1098,7 @@ func (s *BillingService) getFallbackPricing(model string) *ModelPricing {
 	}
 	modelLower := normalizeAntigravityClaudeTierAlias(strings.ToLower(model))
 	// GPT Image 2.6 与 2.5 官方 token 费率相同；动态价格服务不可用时也不能借用旧图片模型价格。
-	if modelLower == "gpt-image-2.6-flare" || modelLower == "gpt-image-2.6-sunburst" {
+	if isGPTImage26Model(modelLower) {
 		p := openAIGPTImage25FallbackPricing
 		return &ModelPricing{
 			InputPricePerToken: p.InputCostPerToken, CacheReadPricePerToken: p.CacheReadInputTokenCost,
@@ -1220,9 +1196,6 @@ func (s *BillingService) getFallbackPricing(model string) *ModelPricing {
 	}
 	// Carbon 含档位后缀（-low/-high 等）时归一到基名；推广价截止后自动切换为官方标准价。
 	if normalizeGeminiThinkingTierAlias(lastSegment(strings.TrimSpace(modelLower))) == "gemini-4-carbon" {
-		if !time.Now().Before(gemini4CarbonStandardPriceFrom) {
-			return s.fallbackPrices["gemini-4-carbon-standard"]
-		}
 		return s.fallbackPrices["gemini-4-carbon"]
 	}
 
@@ -1293,6 +1266,9 @@ func (s *BillingService) getFallbackPricing(model string) *ModelPricing {
 	}
 	// Kimi Code 使用无厂商前缀的 bare ID；这里只做完整 ID 或路径尾段匹配，
 	// 避免把客户端上下文语法 kimi-k3[1m] 和其他近似名称误计为 K3。
+	if isKimiK31Model(modelLower) || lastOpenAIModelSegment(modelLower) == "minimax-m4" {
+		return s.fallbackPrices[lastOpenAIModelSegment(modelLower)]
+	}
 	if modelLower == "kimi-k3" || strings.HasSuffix(modelLower, "/kimi-k3") ||
 		modelLower == "k3" || modelLower == "k3-256k" ||
 		strings.HasSuffix(modelLower, "/k3") || strings.HasSuffix(modelLower, "/k3-256k") {
@@ -1349,7 +1325,7 @@ func (s *BillingService) getFallbackPricing(model string) *ModelPricing {
 	// OpenAI 仅匹配已知 GPT/Codex 族，避免未知 OpenAI 型号误计价。
 	if normalized := normalizeKnownOpenAICodexModel(modelLower); normalized != "" {
 		switch normalized {
-		case "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-sol", "gpt-6-luna":
+		case "gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-sol", "gpt-6-luna":
 			return s.fallbackPrices[normalized]
 		case "gpt-6-astra":
 			return s.fallbackPrices["gpt-6-astra"]
@@ -1476,7 +1452,7 @@ func (s *BillingService) GetModelPricing(model string) (*ModelPricing, error) {
 			price1h := litellmPricing.CacheCreationInputTokenCostAbove1hr
 			enableBreakdown := price1h > 0 && price1h > price5m
 			// 只为新 Sol/Luna 保留目录字段来源，旧 GPT 的已部署补价策略保持原样。
-			preserveCatalogPrices := isOpenAIGPT62Model(model) || isOpenAIGPT61SolModel(model) || isOpenAIGPT61TerraModel(model) || isOpenAIGPT6SolModel(model) || isOpenAIGPT6LunaModel(model)
+			preserveCatalogPrices := openAIAstraOrSolModelID(model) != "" || isOpenAIGPT61SolModel(model) || isOpenAIGPT61TerraModel(model) || isOpenAIGPT6SolModel(model) || isOpenAIGPT6LunaModel(model)
 			return s.applyModelSpecificPricingPolicy(model, &ModelPricing{
 				priceOverrides:                             litellmPricing.priceOverrides,
 				InputPricePerToken:                         litellmPricing.InputCostPerToken,
@@ -2069,7 +2045,7 @@ func (s *BillingService) applyModelSpecificPricingPolicyAt(model string, pricing
 		applyOpenAI12hCacheWriteDefault(&cloned)
 		return &cloned
 	}
-	if isOpenAIGPT62Model(normalized) || isOpenAIGPT61SolModel(normalized) || isOpenAIGPT61TerraModel(normalized) || isOpenAIGPT6SolModel(normalized) || isOpenAIGPT6LunaModel(normalized) {
+	if openAIAstraOrSolModelID(normalized) != "" || isOpenAIGPT61SolModel(normalized) || isOpenAIGPT61TerraModel(normalized) || isOpenAIGPT6SolModel(normalized) || isOpenAIGPT6LunaModel(normalized) {
 		// 目录与 override 的显式价格优先；只有缺失项才补官方 1.25x/2x。
 		// 每次克隆，避免渠道覆盖修改共享目录或静态回退价。
 		cloned := *pricing
@@ -2136,7 +2112,7 @@ func longContextMultiplierOrOne(multiplier float64) float64 {
 // 档的模型（如 gpt-5.5-pro、gpt-5.4-mini/nano）返回 0。
 func openAIModelFastPricingRatio(normalized string) float64 {
 	switch normalized {
-	case "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-sol", "gpt-6-luna", "gpt-5.4", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna":
+	case "gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-sol", "gpt-6-luna", "gpt-5.4", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna":
 		return 2.0
 	case "gpt-5.5":
 		return 2.5

@@ -31,7 +31,9 @@ Code Assist/Google One 需要有效 project；AI Studio 的 project 可选并使
 <a id="gemini_protocol_dispatch"></a>
 ## 协议分派
 
-Claude Messages 转 Gemini 时，最后一个工具结果后的文本或图片独立作为后续用户消息，保留顺序，避免上游拒收混合的最后一轮。
+Claude Messages 转 Gemini 时，按前一轮工具调用 ID 排列能一一匹配的并行结果，`is_error` 结果写入 `functionResponse.response.error`。Gemini 3 及以上型号可在对应的 `functionResponse.parts` 中接收图片。旧型号的图片和所有型号的 base64 PDF 等非图片文档都在函数响应之外作为独立 `inlineData` 发送，文本型文档并入工具结果文字。最后一轮中排在末个工具结果之后的文本和媒体另起一条用户消息，避免上游拒收。
+
+Vertex 账号的 Messages 响应复用 Antigravity 渲染器，流式和非流式均保留思考摘要、工具签名和缓存读取用量。思考块签名回给客户端时带 `vertex-thought-v1:` 前缀。Messages 回放只接受带该标记的历史思考签名并去掉前缀，普通文本附带的签名不额外生成思考块，工具调用本身的签名仍优先。安全拦截映射为 `refusal`，无可交付内容的畸形函数调用等异常按错误结束。非 Vertex 账号仍使用 Gemini 自身的 Messages 响应转换。
 
 Gemini、Antigravity 及混合分组的原生与 Messages/Chat/Responses 兼容入口统一执行 `allow_image_generation`，识别请求的图片响应模态及映射后的图片型号，关闭时返回客户端协议形状的 400 并在上游调用前拒绝。已绑定缓存或智能/复合 Key 仍按实际选组检查，不能借模型别名绕过。同步保留 fork 现有分组默认值及管理员已保存值，不采用上游 246 将所有 Gemini/Antigravity 分组重新开启的回填；需要图片能力时由管理员显式开启。
 
@@ -40,6 +42,10 @@ Gemini SDK/CLI 使用 `/v1beta/models`、`/v1beta/models/{model}` 和 `{model}:{
 Gemini 分组支持 Messages、Responses、Chat 和 Gemini GenerateContent，新建时默认只启用 GenerateContent；四项都可关闭，迁移前已有分组启用四项。GenerateContent、StreamGenerateContent 和 CountTokens 的 POST 动作受 Gemini 协议开关控制，模型列表 GET 不受影响。
 
 Responses 转换是正式分支：非流和 SSE 共用 Gemini 上游执行、重试与响应适配，保留模型、reasoning、工具调用、usage、结束原因和首次 Token 指标。上游失败只在客户端收到首个字节前允许切换账号；流开始后按 Responses SSE 语义结束，不能回写普通 JSON 或换账号。
+
+Gemini 账号的 Responses 请求只有显式设置 `store: true` 才保存本轮历史。服务在返回非流响应或写出 `response.completed`、`response.incomplete` 之前，尝试把合并后的输入及可回放的文本、拒绝和工具调用写入 Redis，保存 24 小时。单条记录上限 4 MiB，写入最多等待 5 秒，超限或写入失败仍返回本轮结果。下一轮提供 `previous_response_id` 时先核对用户、API Key 和实际分组，再拼接新输入并移除该字段。缺失、过期、归属不符或 ID 超过 256 字节均返回 400 和 `previous_response_not_found`，读取缓存出错返回 503。续接时省略 `store` 或设为 `false` 仍能使用已有历史，但不会保存新的续接点。
+
+Responses 的 `text.format` 和 Chat 的 `response_format` 共用结构化输出转换。显式搜索工具（含 `web_search_preview`）及 Chat 的 `web_search_options` 可启用 Gemini 内置搜索，同名普通函数仍是客户端工具。上游首个候选的 `groundingMetadata` 即使单独出现在 SSE 尾帧也参与转换。Responses 返回 `web_search_call` 和文本 URL 引用，Chat 在消息或增量的 `annotations` 中返回引用。非 Vertex Messages 返回 `server_tool_use`、`web_search_tool_result` 和引用，Vertex Messages 沿用共享渲染器的文本来源说明。
 
 API Key、OAuth 和 Vertex Service Account 在认证头、base URL、project/location 和错误结构上不同；协议转换层必须保留这些传输差异。每次 failover attempt 都重新选择账号并重建 payload，流式输出开始后不再切换。
 
@@ -51,11 +57,13 @@ Antigravity 专用 `/antigravity/v1beta/*` 强制选择 Antigravity 账号，其
 
 可请求模型由分组、渠道和账号能力共同解析。客户端模型依次经过 Key 重定向、渠道映射和账号映射；Vertex 或 AI Studio 的最终模型标识与计费模型可以不同。模型列表不能仅回显默认常量，也不能展示没有可调度账号支持的目标。原生 `/v1beta/models` 在分组内每个可调度 Gemini 账号都声明了模型映射时，列表与详情使用与 `/v1/models` 相同的可请求模型解析（渠道映射与限制、账号映射，并追加 Key 精确别名），不透传某个账号的上游列表，未覆盖的模型详情返回 404；有账号未配置映射、解析结果为空或查询失败时保持选号透传。自定义模型列表与独立 Antigravity 分组的处理仍优先。
 
-兼容层维护 thinking/推理字段、tool/schema、图片输入、usage、finish reason 和 Gemini thought signature。工具 schema 会递归移除 Gemini 不支持的字段；`const` 与标准注解转换/清理遵循原工具参数结构，不把元数据作为额外必填参数；INTEGER 的整数 `exclusiveMinimum` 转换为加一后的包含式 `minimum`，且不覆盖更严格的既有下界，无法等价转换的独占下界只清理不伪造。需要跨轮次的 signature、session 和 cache 连续性时，粘性会话优先复用账号；切换账号必须重新评估可继续性，不能把另一个账号的内部状态当作通用上下文。
+原生列表入口先校验分页参数。仅选号透传至 AI Studio 兼容接口时转发 `pageSize` 和 `pageToken`，保留上游 `nextPageToken`，客户端的 `key` 和其它查询参数不随请求发出。`pageSize` 必须是非负整数，零表示使用上游默认值。游标最多 4096 字节，不得包含 ASCII 控制字符。非法值在请求上游前返回 400。自定义或映射目录、复合或智能 Key 汇总目录及 Vertex 列表仍按原逻辑返回完整结果。
+
+兼容层维护 thinking/推理字段、tool/schema、图片输入、usage、finish reason 和 Gemini thought signature。工具 schema 按 Vertex 支持的关键字及对应类型的 `format` 递归过滤，保留 `properties` 中的业务属性名。仅提供 `oneOf` 时改写为 `anyOf`，字符串 `const` 折算为枚举。INTEGER 的整数 `exclusiveMinimum` 转换为加一后的包含式 `minimum`，且不覆盖更严格的既有下界，无法等价转换的独占下界只清理不伪造。需要跨轮次的 signature、session 和 cache 连续性时，粘性会话优先复用账号，切换账号必须重新评估可继续性，不能把另一个账号的内部状态当作通用上下文。
 
 Messages/Chat 兼容请求按模型代际转发思考意图：Gemini 2.5 使用 `thinkingBudget`，3 及后续适用模型使用 `thinkingLevel`；显式模型档位不被兼容字段覆盖，图片、音频等不支持思考参数的型号不强加配置。开启思考的流请求可返回摘要：Messages 使用独立 thinking block，Chat/Responses 沿用原有 reasoning 输出。历史 thinking/redacted_thinking 与 Chat reasoning 内容从历史剔除，不作为普通提示词重新发送；未知字段和工具参数整数精度保留。原生显式 thinkingLevel 和兼容入口实际转发的档位进入计费记录，预算值本身不猜测收费档位。
 
-Gemini 4 Argon 默认基础价为输入 2、输出 10、缓存读取 0.1 USD/M Token，Cyber 对应 4、20、0.2；精确档位自定义价优先，未配置时档位别名回退基础型号。Argon 使用隐式缓存，不累加显式缓存存储费用。既有渠道/分组自定义价与倍率保持优先，不依据日期自动改变模型价格。
+Gemini 4 Argon、Argon Cyber 与 Carbon 的默认基础价为每百万 Token 输入 4、输出 20、缓存读取 0.2 美元。精确档位自定义价优先，未配置时档位别名回退基础型号。Argon 使用隐式缓存，不累加显式缓存存储费用。既有渠道和分组自定义价与倍率保持优先，不依据日期自动改变模型价格。
 
 原生与 Claude 兼容生图响应按上游实际返回的 `inlineData`/`inline_data` 图片 part 数量计费，自定义模型别名也适用。流式响应按单个 payload 中观测到的最大图片数记录，避免累积式 SSE 重复计费；未观测到内联图片时才回退到请求模型名或映射后模型名的生图启发式。
 
@@ -97,6 +105,8 @@ Gemini tier、上游配额和按模型 reset 信息作为账号资格与容量�
 显式配置 `provider_type=third_party` 的账号保留本站原有第三方冷却规则（默认 5 分钟）；旧账号仅凭非官方 Base URL 被识别为第三方时，优先使用响应明确给出的重试时间，没有重试时间则遵守全局 429 秒级兜底设置（默认 5 秒，可关闭）。两类第三方都不从 Google 每日配额文案推断午夜恢复，官方 AI Studio 与 Vertex 各自规则不变。
 
 显式开启 mixed scheduling 的 Antigravity 账号可以加入 Gemini 分组候选，但仍需满足目标分组、模型、endpoint、额度、并发和凭据约束。普通 Gemini 请求保持 Gemini 协议和计费归属；专用 Antigravity 路由不混入 Gemini 账号。
+
+简易模式开启 `simple_mode.group_isolation` 后，Gemini 强制平台路由在目标分组为空时不会转查未分组账号，也不会复用其它分组的旧粘性绑定。智能路由选定分组后始终应用相同限制，即使简易模式仍使用共享池。
 
 ## 错误与诊断
 

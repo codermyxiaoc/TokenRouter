@@ -620,7 +620,7 @@ func TestAPIKeyAuthSetsGroupContext(t *testing.T) {
 	req.Header.Set("x-api-key", apiKey.Key)
 	router.ServeHTTP(w, req)
 
-	require.Equal(t, http.StatusOK, w.Code)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 }
 
 func TestAPIKeyAuthRejectsExclusiveGroupWhenUserNoLongerAllowed(t *testing.T) {
@@ -2423,7 +2423,9 @@ func TestAPIKeyAuthDefersZeroBalanceForIdempotentVideoCreate(t *testing.T) {
 	cfg := &config.Config{RunMode: config.RunModeStandard}
 	router := gin.New()
 	router.Use(gin.HandlerFunc(NewAPIKeyAuthMiddleware(service.NewAPIKeyService(apiKeyRepo, nil, nil, nil, nil, nil, cfg), nil, cfg)))
-	router.POST("/v1/videos", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"deferred": c.GetBool(ContextKeyVideoBalanceDeferred)}) })
+	router.POST("/v1/videos", func(c *gin.Context) {
+		c.JSON(http.StatusOK, gin.H{"deferred": c.GetBool(ContextKeyVideoBalanceDeferred)})
+	})
 	send := func(idempotencyKey string) *httptest.ResponseRecorder {
 		w := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodPost, "/v1/videos", strings.NewReader(`{"model":"video-model"}`))

@@ -56,7 +56,7 @@ func (s *VideoUpstreamService) OpenContent(ctx context.Context, account *Account
 		}
 		videoProfileAuthHeader(spec, request.Header, token)
 	}
-	account.ApplyHeaderOverrides(request.Header)
+	account.ApplyHeaderOverrides(request.Context(), request.Header)
 	request.Header.Set("Accept", "video/*, application/octet-stream")
 	request.Header.Del("Range")
 	if byteRange != "" {

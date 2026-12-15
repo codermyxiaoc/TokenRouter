@@ -108,6 +108,11 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	if err := jsonutil.ValidateRoutingModel(body); err != nil {
 		return nil, err
 	}
+	prepared63, prepare63Err := prepareGPT63HTTP(ctx, c, account, body, defaultMappedModel, false)
+	if prepare63Err != nil {
+		return nil, prepare63Err
+	}
+	body = prepared63
 
 	rememberOpenCodeInboundBody(c, body)
 	beginUpstreamResponseModelObservation(c)

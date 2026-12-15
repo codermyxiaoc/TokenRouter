@@ -13,6 +13,8 @@ import (
 	"github.com/TokenFlux/TokenRouter/internal/pkg/antigravity"
 	"github.com/TokenFlux/TokenRouter/internal/pkg/apicompat"
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
 
 type antigravityCompatProtocol uint8
@@ -79,7 +81,7 @@ func (s *AntigravityGatewayService) ForwardAsChatCompletions(
 	if err != nil {
 		return nil, s.writeAntigravityCompatError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 	}
-	claudeRequest, err := apicompat.ResponsesToAnthropicRequest(responsesRequest)
+	claudeRequest, err := convertAntigravityCompatResponsesToAnthropic(responsesRequest)
 	if err != nil {
 		return nil, s.writeAntigravityCompatError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 	}
@@ -128,7 +130,7 @@ func (s *AntigravityGatewayService) ForwardAsResponses(
 		return nil, s.writeAntigravityCompatError(c, http.StatusBadRequest, "invalid_request_error", "model is required")
 	}
 
-	claudeRequest, err := apicompat.ResponsesToAnthropicRequest(&request)
+	claudeRequest, err := convertAntigravityCompatResponsesToAnthropic(&request)
 	if err != nil {
 		return nil, s.writeAntigravityCompatError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 	}
@@ -149,6 +151,52 @@ func (s *AntigravityGatewayService) ForwardAsResponses(
 		reasoningEffort:   ExtractResponsesReasoningEffortFromBody(body),
 		clientToolMapping: clientToolMapping,
 	})
+}
+
+// Chat 和 Responses 共用此入口。通用转换会把系统块拼在一起，因此逐块识别身份开场句，
+// 只改写指令和系统角色文本，保留普通消息、工具定义及参数原文。
+// @project-doc docs/interfaces/antigravity_upstream.md#antigravity_protocol_dispatch
+func convertAntigravityCompatResponsesToAnthropic(request *apicompat.ResponsesRequest) (*apicompat.AnthropicRequest, error) {
+	normalized := *request
+	normalized.Instructions = antigravity.NeutralizeSystemIdentity(request.Instructions)
+	normalizeText := func(path string, value gjson.Result) error {
+		if value.Type != gjson.String {
+			return nil
+		}
+		text := antigravity.NeutralizeSystemIdentity(value.String())
+		if text == value.String() {
+			return nil
+		}
+		var err error
+		normalized.Input, err = sjson.SetBytes(normalized.Input, path, text)
+		return err
+	}
+	for i, item := range gjson.ParseBytes(request.Input).Array() {
+		role := item.Get("role").String()
+		if role != "system" && role != "developer" {
+			continue
+		}
+		content := item.Get("content")
+		path := fmt.Sprintf("%d.content", i)
+		if content.Type == gjson.String {
+			if err := normalizeText(path, content); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if !content.IsArray() {
+			continue
+		}
+		for j, part := range content.Array() {
+			switch part.Get("type").String() {
+			case "text", "input_text", "output_text":
+				if err := normalizeText(fmt.Sprintf("%s.%d.text", path, j), part.Get("text")); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+	return apicompat.ResponsesToAnthropicRequest(&normalized)
 }
 
 func (s *AntigravityGatewayService) validateAntigravityCompatAccount(c *gin.Context, account *Account) error {
@@ -301,7 +349,11 @@ func (s *AntigravityGatewayService) buildAntigravityCompatGeminiBody(
 		}
 		body = ensureGeminiFunctionCallThoughtSignatures(body)
 		// 与 Gemini 兼容入口一致，按 output_config.effort / thinking 写入 thinkingConfig。
-		body = applyGeminiCompatThinkingConfig(body, claudeBody, mappedModel, claudeRequest != nil && claudeRequest.Stream)
+		includeThoughts := claudeRequest != nil && claudeRequest.Stream
+		if s.settingService != nil && s.settingService.cfg != nil && s.settingService.cfg.Gateway.AntigravityGeminiOmitIncludeThoughts {
+			includeThoughts = false
+		}
+		body = applyGeminiCompatThinkingConfig(body, claudeBody, mappedModel, includeThoughts)
 		body, err = injectIdentityPatchToGeminiRequest(body)
 		if err != nil {
 			return nil, err
@@ -400,10 +452,7 @@ func (s *AntigravityGatewayService) handleAntigravityCompatTransportError(c *gin
 	}
 
 	if switchErr, ok := IsAntigravityAccountSwitchError(err); ok {
-		return &UpstreamFailoverError{
-			StatusCode:        http.StatusServiceUnavailable,
-			ForceCacheBilling: switchErr.IsStickySession,
-		}
+		return switchErr.failoverError()
 	}
 	if c.Request.Context().Err() != nil {
 		return s.writeAntigravityCompatError(c, http.StatusBadGateway, "client_disconnected", "Client disconnected before upstream response")

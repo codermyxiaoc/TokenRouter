@@ -147,8 +147,20 @@ func AnthropicToResponsesResponse(resp *AnthropicResponse) *ResponsesResponse {
 			CachedTokens: resp.Usage.CacheReadInputTokens,
 		}
 	}
+	if details := resp.Usage.OutputTokensDetails; details != nil {
+		out.Usage.OutputTokensDetails = responsesReasoningTokensDetails(details.ThinkingTokens, resp.Usage.OutputTokens)
+	}
 
 	return out
+}
+
+// 把思考用量放入输出明细，不重复计入总量。
+func responsesReasoningTokensDetails(thinkingTokens, outputTokens int) *ResponsesOutputTokensDetails {
+	reasoningTokens := min(max(thinkingTokens, 0), max(outputTokens, 0))
+	if reasoningTokens == 0 {
+		return nil
+	}
+	return &ResponsesOutputTokensDetails{ReasoningTokens: reasoningTokens}
 }
 
 // anthropicStopReasonToResponsesStatus maps Anthropic stop_reason to Responses status.
@@ -196,9 +208,11 @@ type AnthropicEventToResponsesState struct {
 	CurrentName   string
 
 	// 当前打开输出项的完整内容，在关闭时写入 Outputs。
-	CurrentContent []ResponsesContentPart // message
-	CurrentArgs    string                 // function_call
-	CurrentSummary string                 // reasoning
+	CurrentContent     []ResponsesContentPart // message
+	CurrentAnnotations []ResponsesAnnotation
+	textPartOpen       bool
+	CurrentArgs        string // function_call
+	CurrentSummary     string // reasoning
 
 	// 累积所有已关闭输出项，供终止事件返回完整结果。
 	Outputs []ResponsesOutput
@@ -207,6 +221,7 @@ type AnthropicEventToResponsesState struct {
 	// Anthropic 语义（不含缓存 token）；输出 OpenAI Responses usage 时再补回。
 	InputTokens              int
 	OutputTokens             int
+	ReasoningTokens          int // output_tokens_details.thinking_tokens; a reported value (even 0) replaces the previous one
 	CacheReadInputTokens     int
 	CacheCreationInputTokens int
 	CacheCreation            AnthropicCacheCreation
@@ -271,6 +286,136 @@ func AnthropicEventToResponsesEvents(
 	}
 }
 
+// AppendTextAnnotations 在当前或最近的助手文本上附加网址引用并发出流式引用事件。
+func (state *AnthropicEventToResponsesState) AppendTextAnnotations(annotations []ResponsesAnnotation) []ResponsesStreamEvent {
+	if state == nil || len(annotations) == 0 {
+		return nil
+	}
+
+	var events []ResponsesStreamEvent
+	if state.CurrentItemType == "message" && state.textPartOpen {
+		baseIdx := len(state.CurrentAnnotations)
+		for i, ann := range annotations {
+			annCopy := ann
+			state.CurrentAnnotations = append(state.CurrentAnnotations, annCopy)
+			events = append(events, makeResponsesEvent(state, "response.output_text.annotation.added", &ResponsesStreamEvent{
+				OutputIndex:     state.OutputIndex,
+				ContentIndex:    state.ContentIndex,
+				ItemID:          state.CurrentItemID,
+				AnnotationIndex: baseIdx + i,
+				Annotation:      &annCopy,
+			}))
+		}
+		return events
+	}
+
+	if state.CurrentItemType == "message" {
+		for j := len(state.CurrentContent) - 1; j >= 0; j-- {
+			if state.CurrentContent[j].Type != "output_text" {
+				continue
+			}
+			baseIdx := len(state.CurrentContent[j].Annotations)
+			state.CurrentContent[j].Annotations = append(state.CurrentContent[j].Annotations, annotations...)
+			for i, ann := range annotations {
+				annCopy := ann
+				events = append(events, makeResponsesEvent(state, "response.output_text.annotation.added", &ResponsesStreamEvent{
+					OutputIndex:     state.OutputIndex,
+					ContentIndex:    j,
+					ItemID:          state.CurrentItemID,
+					AnnotationIndex: baseIdx + i,
+					Annotation:      &annCopy,
+				}))
+			}
+			return events
+		}
+	}
+
+	// 文本已关闭时回填最近一条助手消息，同时让终止帧与增量事件都包含引用。
+	targetOutputIdx := -1
+	targetContentIdx := -1
+	targetItemID := ""
+	baseIdx := 0
+	for i := len(state.Outputs) - 1; i >= 0; i-- {
+		if state.Outputs[i].Type != "message" {
+			continue
+		}
+		for j := len(state.Outputs[i].Content) - 1; j >= 0; j-- {
+			if state.Outputs[i].Content[j].Type == "output_text" {
+				targetOutputIdx = i
+				targetContentIdx = j
+				targetItemID = state.Outputs[i].ID
+				baseIdx = len(state.Outputs[i].Content[j].Annotations)
+				state.Outputs[i].Content[j].Annotations = append(state.Outputs[i].Content[j].Annotations, annotations...)
+				break
+			}
+		}
+		if targetOutputIdx >= 0 {
+			break
+		}
+	}
+	if targetOutputIdx < 0 {
+		// 没有可关联的助手文本时不产生孤立的引用事件。
+		return nil
+	}
+	for i, ann := range annotations {
+		annCopy := ann
+		events = append(events, makeResponsesEvent(state, "response.output_text.annotation.added", &ResponsesStreamEvent{
+			OutputIndex:     targetOutputIdx,
+			ContentIndex:    targetContentIdx,
+			ItemID:          targetItemID,
+			AnnotationIndex: baseIdx + i,
+			Annotation:      &annCopy,
+		}))
+	}
+	return events
+}
+
+// EmitWebSearchCall 关闭当前输出项，发出搜索生命周期事件，并记录已完成的搜索项。
+func (state *AnthropicEventToResponsesState) EmitWebSearchCall(item ResponsesOutput) []ResponsesStreamEvent {
+	if state == nil {
+		return nil
+	}
+	var events []ResponsesStreamEvent
+	events = append(events, closeCurrentResponsesItem(state)...)
+
+	if item.Type == "" {
+		item.Type = "web_search_call"
+	}
+	if item.ID == "" {
+		item.ID = generateItemID()
+	}
+	item.Status = "completed"
+	outputIdx := state.OutputIndex
+
+	inProgressItem := item
+	inProgressItem.Status = "in_progress"
+	events = append(events, makeResponsesEvent(state, "response.output_item.added", &ResponsesStreamEvent{
+		OutputIndex: outputIdx,
+		Item:        &inProgressItem,
+	}))
+	events = append(events, makeResponsesEvent(state, "response.web_search_call.in_progress", &ResponsesStreamEvent{
+		OutputIndex: outputIdx,
+		ItemID:      item.ID,
+	}))
+	events = append(events, makeResponsesEvent(state, "response.web_search_call.searching", &ResponsesStreamEvent{
+		OutputIndex: outputIdx,
+		ItemID:      item.ID,
+	}))
+	events = append(events, makeResponsesEvent(state, "response.web_search_call.completed", &ResponsesStreamEvent{
+		OutputIndex: outputIdx,
+		ItemID:      item.ID,
+	}))
+	doneItem := item
+	events = append(events, makeResponsesEvent(state, "response.output_item.done", &ResponsesStreamEvent{
+		OutputIndex: outputIdx,
+		Item:        &doneItem,
+	}))
+
+	state.Outputs = append(state.Outputs, item)
+	state.OutputIndex++
+	return events
+}
+
 // FinalizeAnthropicResponsesStream emits synthetic termination events if the
 // stream ended without a proper message_stop.
 func FinalizeAnthropicResponsesStream(state *AnthropicEventToResponsesState) []ResponsesStreamEvent {
@@ -312,6 +457,9 @@ func anthToResHandleMessageStart(evt *AnthropicStreamEvent, state *AnthropicEven
 		}
 		if evt.Message.Usage.CacheReadInputTokens > 0 {
 			state.CacheReadInputTokens = evt.Message.Usage.CacheReadInputTokens
+		}
+		if details := evt.Message.Usage.OutputTokensDetails; details != nil {
+			state.ReasoningTokens = details.ThinkingTokens
 		}
 		state.mergeCacheCreationUsage(evt.Message.Usage)
 	}
@@ -390,6 +538,8 @@ func anthToResHandleContentBlockStart(evt *AnthropicStreamEvent, state *Anthropi
 			Part:         &ResponsesContentPart{Type: "output_text", Text: ""},
 		}))
 		state.TextAccum = ""
+		state.CurrentAnnotations = nil
+		state.textPartOpen = true
 
 	case "tool_use":
 		// Close previous item if any
@@ -508,8 +658,16 @@ func anthToResHandleContentBlockStop(evt *AnthropicStreamEvent, state *Anthropic
 		// message 输出项保持打开，以便继续接收后续文本块。
 		text := state.TextAccum
 		state.TextAccum = ""
+		annotations := state.CurrentAnnotations
+		state.CurrentAnnotations = nil
+		state.textPartOpen = false
 		contentIndex := state.ContentIndex
-		state.CurrentContent = append(state.CurrentContent, ResponsesContentPart{Type: "output_text", Text: text})
+		part := ResponsesContentPart{
+			Type:        "output_text",
+			Text:        text,
+			Annotations: annotations,
+		}
+		state.CurrentContent = append(state.CurrentContent, part)
 		// 关掉一个 part 就推进 content_index：上面那句注释说的「item 保持打开，
 		// 因为后面可能还有块」正是这里的触发条件。不推进的话，同一 item 里第二个
 		// text 块会再发一次 content_part.added(content_index=0)，与第一个 part 撞在
@@ -528,7 +686,7 @@ func anthToResHandleContentBlockStop(evt *AnthropicStreamEvent, state *Anthropic
 				OutputIndex:  state.OutputIndex,
 				ContentIndex: contentIndex,
 				ItemID:       state.CurrentItemID,
-				Part:         &ResponsesContentPart{Type: "output_text", Text: text},
+				Part:         &part,
 			}),
 		}
 	}
@@ -546,6 +704,9 @@ func anthToResHandleMessageDelta(evt *AnthropicStreamEvent, state *AnthropicEven
 		}
 		if evt.Usage.CacheReadInputTokens > 0 {
 			state.CacheReadInputTokens = evt.Usage.CacheReadInputTokens
+		}
+		if details := evt.Usage.OutputTokensDetails; details != nil {
+			state.ReasoningTokens = details.ThinkingTokens
 		}
 		state.mergeCacheCreationUsage(*evt.Usage)
 	}
@@ -618,6 +779,8 @@ func closeCurrentResponsesItem(state *AnthropicEventToResponsesState) []Response
 	state.CurrentCallID = ""
 	state.CurrentName = ""
 	state.CurrentContent = nil
+	state.CurrentAnnotations = nil
+	state.textPartOpen = false
 	state.CurrentArgs = ""
 	state.CurrentSummary = ""
 	state.CurrentThinking = AnthropicContentBlock{}
@@ -670,6 +833,7 @@ func makeResponsesCompletedEvent(
 			CachedTokens: state.CacheReadInputTokens,
 		}
 	}
+	usage.OutputTokensDetails = responsesReasoningTokensDetails(state.ReasoningTokens, state.OutputTokens)
 
 	eventType := "response.completed"
 	if status == "incomplete" {

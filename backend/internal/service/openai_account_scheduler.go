@@ -343,7 +343,7 @@ func (s *defaultOpenAIAccountScheduler) Select(
 		}
 		if selection != nil && selection.Account != nil {
 			compatible, _ := s.isAccountRequestCompatibleReason(ctx, selection.Account, req)
-			groupCompatible := (!isSmartRoutingScoped(ctx) && !hasOpenAIAccountGroupMetadata(selection.Account)) || s.service.openAIAccountMatchesSchedulingGroup(ctx, selection.Account, req.GroupID)
+			groupCompatible := (!isSmartRoutingScoped(ctx) && !s.service.cfg.SimpleModeGroupIsolationEnabled() && !hasOpenAIAccountGroupMetadata(selection.Account)) || s.service.openAIAccountMatchesSchedulingGroup(ctx, selection.Account, req.GroupID)
 			if !groupCompatible || !compatible || !s.isAccountTransportCompatible(selection.Account, req.RequiredTransport) {
 				if selection.ReleaseFunc != nil {
 					selection.ReleaseFunc()
@@ -472,7 +472,7 @@ func (s *defaultOpenAIAccountScheduler) selectBySessionHash(
 		return nil, false, nil
 	}
 	account = s.service.recheckSelectedOpenAIAccountFromDB(ctx, account, req.GroupID, req.Platform, req.routingModel(), req.RequireCompact, req.RequiredCapability)
-	if account == nil || ((isSmartRoutingScoped(ctx) || hasOpenAIAccountGroupMetadata(account)) && !s.service.openAIAccountMatchesSchedulingGroup(ctx, account, req.GroupID)) || !s.isAccountTransportCompatible(account, req.RequiredTransport) {
+	if account == nil || ((isSmartRoutingScoped(ctx) || s.service.cfg.SimpleModeGroupIsolationEnabled() || hasOpenAIAccountGroupMetadata(account)) && !s.service.openAIAccountMatchesSchedulingGroup(ctx, account, req.GroupID)) || !s.isAccountTransportCompatible(account, req.RequiredTransport) {
 		clearBinding()
 		return nil, false, nil
 	}
@@ -916,6 +916,8 @@ func (s *defaultOpenAIAccountScheduler) consumeOpenAISelectionDBRecheck(budget *
 type openAISelectionFilterStats struct {
 	pool    int
 	reasons map[string]int
+	// 仅在诊断时按模型冷却原因分类。
+	modelRateLimitReasons map[string]int
 }
 
 func (s *openAISelectionFilterStats) exclude(reason string) {
@@ -923,6 +925,20 @@ func (s *openAISelectionFilterStats) exclude(reason string) {
 		s.reasons = make(map[string]int, 4)
 	}
 	s.reasons[reason]++
+}
+
+// 冷却原因仅用于统计，不参与选路。
+func (s *openAISelectionFilterStats) excludeModelRateLimited(ctx context.Context, account *Account, requestedModel string) {
+	reason := modelRateLimitDiagnosticOtherReason
+	if account != nil {
+		if diagnostic, ok := account.activeModelRateLimitDiagnostic(ctx, requestedModel); ok {
+			reason = diagnostic.Reason
+		}
+	}
+	if s.modelRateLimitReasons == nil {
+		s.modelRateLimitReasons = make(map[string]int, 4)
+	}
+	s.modelRateLimitReasons[reason]++
 }
 
 // summary 生成顺序稳定的排除统计，便于日志聚合和问题定位。
@@ -943,6 +959,11 @@ func (s openAISelectionFilterStats) summary(extra string) string {
 			_, _ = b.WriteString("=")
 			_, _ = b.WriteString(strconv.Itoa(s.reasons[reason]))
 		}
+	}
+	// 保留原聚合字段，便于处理器识别。
+	if reasons := formatSelectionFailureReasonCounts(s.modelRateLimitReasons); reasons != "" {
+		_, _ = b.WriteString(", model_rate_limited_reasons=")
+		_, _ = b.WriteString(reasons)
 	}
 	if extra != "" {
 		_, _ = b.WriteString(", ")
@@ -1016,6 +1037,9 @@ func (s *defaultOpenAIAccountScheduler) selectByLoadBalance(
 		}
 		if compatible, reason := s.isAccountRequestCompatibleReason(ctx, account, req); !compatible {
 			filterStats.exclude(reason)
+			if reason == "model_rate_limited" {
+				filterStats.excludeModelRateLimited(ctx, account, req.routingModel())
+			}
 			continue
 		}
 		if !s.isAccountTransportCompatible(account, req.RequiredTransport) {
@@ -2000,7 +2024,7 @@ func (s *OpenAIGatewayService) selectLegacyAccountByPreviousResponse(ctx context
 	}
 	scheduler := &defaultOpenAIAccountScheduler{service: s, stats: newOpenAIAccountRuntimeStats()}
 	compatible, _ := scheduler.isAccountRequestCompatibleReason(ctx, selection.Account, req)
-	groupCompatible := (!isSmartRoutingScoped(ctx) && !hasOpenAIAccountGroupMetadata(selection.Account)) || s.openAIAccountMatchesSchedulingGroup(ctx, selection.Account, req.GroupID)
+	groupCompatible := (!isSmartRoutingScoped(ctx) && !s.cfg.SimpleModeGroupIsolationEnabled() && !hasOpenAIAccountGroupMetadata(selection.Account)) || s.openAIAccountMatchesSchedulingGroup(ctx, selection.Account, req.GroupID)
 	if !groupCompatible || !compatible || !scheduler.isAccountTransportCompatible(selection.Account, req.RequiredTransport) {
 		if selection.ReleaseFunc != nil {
 			selection.ReleaseFunc()

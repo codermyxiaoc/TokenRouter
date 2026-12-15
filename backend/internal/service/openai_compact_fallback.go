@@ -263,6 +263,13 @@ func (s *OpenAIGatewayService) prepareOpenAICompactFallbackRetry(
 	if strings.EqualFold(strings.TrimSpace(gjson.GetBytes(retryBody, "model").String()), currentModel) {
 		return currentBody, "", false
 	}
+	if c != nil && c.Request != nil {
+		normalized, err := prepareGPT63Body(c.Request.Context(), retryBody, fallbackModel)
+		if err != nil {
+			return currentBody, "", false
+		}
+		retryBody = normalized
+	}
 	return retryBody, fallbackModel, true
 }
 

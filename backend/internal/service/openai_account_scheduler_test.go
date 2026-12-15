@@ -1684,7 +1684,7 @@ func TestOpenAIGatewayService_OpenAIAccountSchedulerMetrics_DisabledNoOp(t *test
 	require.Equal(t, OpenAIAccountSchedulerMetricsSnapshot{}, snapshot)
 }
 
-func TestOpenAIGatewayService_SelectAccountWithScheduler_SkipsQuarantinedSharedProxy(t *testing.T) {
+func TestOpenAIGatewayService_SelectAccountWithScheduler_KeepsHealthySharedProxyPeer(t *testing.T) {
 	resetAdvancedSchedulerSettingCacheForTest()
 
 	proxyA := int64(4698)
@@ -1707,7 +1707,7 @@ func TestOpenAIGatewayService_SelectAccountWithScheduler_SkipsQuarantinedSharedP
 			maxEntries:       16,
 		}),
 	}
-	svc.openaiProxyStreamCircuit.recordFailure(proxyA, time.Now())
+	svc.openaiProxyStreamCircuit.recordFailure(openAIProxyStreamCircuitKey{accountID: accounts[0].ID, proxyID: proxyA}, time.Now())
 
 	selection, _, err := svc.SelectAccountWithScheduler(
 		context.Background(), nil, "", "", "gpt-5.6-sol", nil, OpenAIUpstreamTransportAny, false,
@@ -1715,7 +1715,7 @@ func TestOpenAIGatewayService_SelectAccountWithScheduler_SkipsQuarantinedSharedP
 	require.NoError(t, err)
 	require.NotNil(t, selection)
 	require.NotNil(t, selection.Account)
-	require.Equal(t, int64(469803), selection.Account.ID)
+	require.Equal(t, int64(469802), selection.Account.ID)
 }
 
 // 所有可调度账号都位于隔离代理后时，隔离必须降级为偏好而不是清空容量。
@@ -1740,7 +1740,9 @@ func TestOpenAIGatewayService_SelectAccountWithScheduler_FailsOpenWhenAllProxies
 			maxEntries:       16,
 		}),
 	}
-	tripped, _ := svc.openaiProxyStreamCircuit.recordFailure(proxyID, time.Now())
+	key := openAIProxyStreamCircuitKey{accountID: accounts[0].ID, proxyID: proxyID}
+	tripped, _ := svc.openaiProxyStreamCircuit.recordFailure(key, time.Now())
+	svc.openaiProxyStreamCircuit.recordFailure(openAIProxyStreamCircuitKey{accountID: accounts[1].ID, proxyID: proxyID}, time.Now())
 	require.True(t, tripped)
 
 	selection, _, err := svc.SelectAccountWithScheduler(
@@ -1751,7 +1753,7 @@ func TestOpenAIGatewayService_SelectAccountWithScheduler_FailsOpenWhenAllProxies
 	require.NotNil(t, selection.Account)
 	require.NotNil(t, selection.Account.ProxyID)
 	require.Equal(t, proxyID, *selection.Account.ProxyID)
-	require.True(t, svc.openaiProxyStreamCircuit.isBlocked(proxyID, time.Now()),
+	require.True(t, svc.openaiProxyStreamCircuit.isBlocked(key, time.Now()),
 		"fail-open 只影响本次调度，不应清除隔离状态")
 }
 
@@ -1774,7 +1776,7 @@ func TestOpenAIGatewayService_SelectAccountWithSchedulerForRouting_FailsOpenWhen
 			maxEntries:       16,
 		}),
 	}
-	svc.openaiProxyStreamCircuit.recordFailure(proxyID, time.Now())
+	svc.openaiProxyStreamCircuit.recordFailure(openAIProxyStreamCircuitKey{accountID: account.ID, proxyID: proxyID}, time.Now())
 
 	selection, _, err := svc.SelectAccountWithSchedulerForCapabilityAndRoutingModel(
 		context.Background(), nil, "", "", "client-alias", "gpt-5.6-sol", nil,

@@ -75,6 +75,12 @@ func IsExplicitImageGenerationIntent(endpoint string, requestedModel string, bod
 	return openAIImageGenerationIntent(endpoint, requestedModel, body, true, true)
 }
 
+// IsExplicitImageGenerationIntentValidated 对已确认是合法 JSON 的请求只做显式生图意图判断。
+// 调用方必须已校验原始正文，并保证后续改写保持 JSON 合法。
+func IsExplicitImageGenerationIntentValidated(endpoint string, requestedModel string, body []byte) bool {
+	return openAIImageGenerationIntent(endpoint, requestedModel, body, true, false)
+}
+
 // IsImageGenerationIntentForPlatform 按平台区分普通意图与显式生图意图。
 func IsImageGenerationIntentForPlatform(endpoint string, requestedModel string, body []byte, platform string) bool {
 	return openAIImageGenerationIntentForPlatform(endpoint, requestedModel, body, platform, true)
@@ -321,9 +327,10 @@ func openAIRequestBodyHasImageGenerationDeclaration(body []byte) bool {
 	if !openAIBodyMayDeclareImageGeneration(body) || !gjson.ValidBytes(body) {
 		return false
 	}
-	return openAIJSONToolsContainImageGeneration(gjson.GetBytes(body, "tools")) ||
-		openAIJSONInputContainsImageGenTool(gjson.GetBytes(body, "input")) ||
-		openAIJSONToolChoiceSelectsImageGeneration(gjson.GetBytes(body, "tool_choice"))
+	root := parseRawJSONView(body)
+	return openAIJSONToolsContainImageGeneration(root.Get("tools")) ||
+		openAIJSONInputContainsImageGenTool(root.Get("input")) ||
+		openAIJSONToolChoiceSelectsImageGeneration(root.Get("tool_choice"))
 }
 
 func openAIRequestBodyImageGenerationToolNeedsNormalization(body []byte) bool {

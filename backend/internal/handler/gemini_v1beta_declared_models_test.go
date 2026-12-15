@@ -19,13 +19,15 @@ import (
 // geminiDeclaredModelsUpstream 记录模型接口是否透传到上游，上游返回一个账号未声明的模型。
 type geminiDeclaredModelsUpstream struct {
 	service.HTTPUpstream
-	calls int
+	calls     int
+	lastQuery string
 }
 
-func (u *geminiDeclaredModelsUpstream) Do(*http.Request, string, int64, int) (*http.Response, error) {
+func (u *geminiDeclaredModelsUpstream) Do(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
 	u.calls++
+	u.lastQuery = req.URL.RawQuery
 	return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}},
-		Body: io.NopCloser(strings.NewReader(`{"models":[{"name":"models/gemini-upstream-only"}]}`))}, nil
+		Body: io.NopCloser(strings.NewReader(`{"models":[{"name":"models/gemini-upstream-only"}],"nextPageToken":"opaque-token"}`))}, nil
 }
 
 func newGeminiDeclaredModelsHandler(t *testing.T, groupID int64, accounts []service.Account) (*GatewayHandler, *geminiDeclaredModelsUpstream) {
@@ -89,4 +91,15 @@ func TestGeminiV1BetaModelsUnmappedAccountKeepsUpstream(t *testing.T) {
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	require.Contains(t, rec.Body.String(), "gemini-upstream-only")
 	require.Equal(t, 1, upstream.calls)
+
+	// 只将白名单分页参数传给上游，客户端身份与未知参数不能混入。
+	c, rec = geminiDeclaredModelsContext(groupID, "/v1beta/models?pageSize=12&pageToken=a%2Bb%3D&key=client-key&unknown=yes", "")
+	h.GeminiV1BetaListModels(c)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.Equal(t, "pageSize=12&pageToken=a%2Bb%3D", upstream.lastQuery)
+	require.Contains(t, rec.Body.String(), `"nextPageToken":"opaque-token"`)
+	c, rec = geminiDeclaredModelsContext(groupID, "/v1beta/models?pageSize=-1", "")
+	h.GeminiV1BetaListModels(c)
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+	require.Equal(t, 2, upstream.calls)
 }

@@ -62,3 +62,16 @@ func TestUpstreamBillingProbeRejectsInvalidHTTPAccountID(t *testing.T) {
 		require.Equal(t, http.StatusBadRequest, w.Code)
 	}
 }
+
+// 已保存账号不能借用编辑草稿中的地址、代理或密钥发起请求。
+func TestUpstreamGroupPreviewRejectsMixedSources(t *testing.T) {
+	h := &AccountHandler{upstreamBillingProbe: service.NewUpstreamBillingProbeService(nil, nil, nil)}
+	defer h.upstreamBillingProbe.Stop()
+	router := gin.New()
+	router.POST("/preview", h.PreviewUpstreamGroup)
+	for _, body := range []string{`{"account_id":1,"base_url":"https://example.test"}`, `{"account_id":1,"proxy_id":2}`, `{"account_id":1,"api_key":"new"}`, `{"account_id":1,"platform":"openai"}`, `{}`} {
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/preview", strings.NewReader(body)))
+		require.Equal(t, http.StatusBadRequest, rec.Code)
+	}
+}

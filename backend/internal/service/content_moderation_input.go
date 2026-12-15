@@ -418,7 +418,7 @@ func collectContentValue(value gjson.Result, source string, builder *contentMode
 }
 
 func addKnownModerationImages(builder *contentModerationInputBuilder, source string, value gjson.Result) {
-	for _, path := range []string{"image_url.url", "image_url", "url"} {
+	for _, path := range []string{"image_url.url", "image_url", "url", "source.url"} {
 		builder.addImage(source, value.Get(path).String())
 	}
 	for _, fields := range [][2]string{

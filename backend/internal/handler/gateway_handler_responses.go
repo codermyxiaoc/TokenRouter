@@ -171,6 +171,14 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 		APIKeyID:  apiKey.ID,
 	}
 	sessionHash := h.gatewayService.GenerateSessionHash(parsedReq)
+	// 和 Chat 入口共用 Gemini 会话命名空间及换号预算，避免混用其他平台的粘性账号。
+	maxAccountSwitches := h.maxAccountSwitches
+	if effectiveAPIKeyPlatform(c, apiKey) == service.PlatformGemini {
+		maxAccountSwitches = h.maxAccountSwitchesGemini
+		if sessionHash != "" {
+			sessionHash = "gemini:" + sessionHash
+		}
+	}
 	if isolationSessionID := metadataSessionIsolationID(parsedReq.MetadataUserID); isolationSessionID != "" {
 		if err := h.ensureGatewaySessionIsolation(c.Request.Context(), apiKey, subject.UserID, service.SessionIsolationSourceGateway, isolationSessionID); err != nil {
 			if isSessionIsolationConflict(err) {
@@ -183,7 +191,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 	}
 
 	// 3. Account selection + failover loop
-	fs := NewFailoverState(h.maxAccountSwitches, false)
+	fs := NewFailoverState(maxAccountSwitches, false)
 
 	for {
 		if requestCtx.Err() != nil {
@@ -260,6 +268,8 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 				return
 			}
 			setActualUpstreamEndpoint(c, EndpointGeminiModels)
+			// 续接会话绑定经过鉴权的主体和当前密钥，不能只按响应 ID 读取。
+			service.SetOpenAIHTTPResponseOwner(c, subject.UserID, apiKey.ID)
 			result, err = h.geminiCompatService.ForwardAsResponses(requestCtx, c, account, forwardBody, parsedReq)
 		} else if shouldUseAntigravityCompat(account) {
 			if h.antigravityGatewayService == nil {
@@ -388,7 +398,7 @@ func (h *GatewayHandler) responsesErrorResponse(c *gin.Context, status int, code
 // handleResponsesFailoverExhausted writes a failover-exhausted error in Responses format.
 func (h *GatewayHandler) handleResponsesFailoverExhausted(c *gin.Context, lastErr *service.UpstreamFailoverError, streamStarted bool) {
 	if lastErr != nil {
-		copyFailoverRetryAfter(c, lastErr.ResponseHeaders)
+		applyRateLimitRetryAfter(c, lastErr, h.cfg)
 	}
 	statusCode := http.StatusBadGateway
 	if lastErr != nil && lastErr.StatusCode > 0 {

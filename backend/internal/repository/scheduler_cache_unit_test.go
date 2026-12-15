@@ -4,6 +4,7 @@ package repository
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -439,6 +440,68 @@ func TestBuildSchedulerMetadataAccount_KeepsGrokMediaEligibility(t *testing.T) {
 		require.Equal(t, "billing_forbidden", reason)
 		require.NotNil(t, got.Extra["grok_billing_snapshot"])
 	})
+}
+
+func TestBuildSchedulerMetadataAccount_ProjectsGrokSubscriptionTier(t *testing.T) {
+	jwt := func(tier int) string {
+		return "e30." + base64.RawURLEncoding.EncodeToString([]byte(fmt.Sprintf(`{"tier":%d}`, tier))) + ".signature"
+	}
+
+	cases := []struct {
+		name         string
+		platform     string
+		token        string
+		saved        string
+		wantTier     string
+		limitCents   int
+		wantEligible bool
+	}{
+		{"paid_live_jwt", service.PlatformGrok, jwt(7), "free", "supergrok_plus", 100, true},
+		{"paid_live_jwt_without_evidence", service.PlatformGrok, jwt(7), "free", "supergrok_plus", 0, false},
+		{"paid_saved_tier", service.PlatformGrok, "", "supergrok_plus", "supergrok_plus", 100, true},
+		{"live_free_downgrade", service.PlatformGrok, jwt(0), "supergrok_plus", "free", 100, false},
+		{"live_basic_downgrade", service.PlatformGrok, jwt(2), "supergrok_plus", "x_basic", 100, false},
+		{"unclassified_billing", service.PlatformGrok, "", "", "", 0, false},
+		{"malformed_token_fallback", service.PlatformGrok, "invalid", "supergrok_plus", "supergrok_plus", 100, true},
+		{"other_platform_unchanged", service.PlatformOpenAI, jwt(7), "supergrok_plus", "", 100, false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			account := service.Account{
+				Platform: tc.platform,
+				Type:     service.AccountTypeOAuth,
+				Credentials: map[string]any{
+					"access_token":      tc.token,
+					"refresh_token":     "never-copy",
+					"subscription_tier": tc.saved,
+				},
+				Extra: map[string]any{
+					"grok_billing_snapshot": map[string]any{
+						"status_code": 200,
+						// 使用确定的付费额度证明，免费 JWT 仍应覆盖它。缺少证据时保留本地拒绝策略。
+						"monthly_limit_cents": tc.limitCents,
+					},
+				},
+			}
+
+			// 真实调度路径会经过 Redis 序列化，仍应得到与完整账号相同的媒体资格。
+			raw, err := json.Marshal(buildSchedulerMetadataAccount(account))
+			require.NoError(t, err)
+			var meta service.Account
+			require.NoError(t, json.Unmarshal(raw, &meta))
+
+			require.Equal(t, tc.wantTier, meta.GetCredential("subscription_tier"))
+			require.NotContains(t, meta.Credentials, "access_token")
+			require.NotContains(t, meta.Credentials, "refresh_token")
+
+			eligible, _ := meta.GrokMediaGenerationEligibility()
+			fullEligible, _ := account.GrokMediaGenerationEligibility()
+			require.Equal(t, tc.wantEligible, fullEligible)
+			require.Equal(t, fullEligible, eligible)
+			require.Equal(t, tc.saved, account.GetCredential("subscription_tier"), "projection must not mutate original credentials")
+		})
+	}
 }
 
 func TestBuildSchedulerMetadataAccount_KeepsSlimGroupMembership(t *testing.T) {

@@ -615,10 +615,41 @@ func buildChatMessagesFromItems(messages []ChatMessage, rawItems []json.RawMessa
 			pendingReasoning = ""
 			lastTurnReasoning = ""
 		}
-		messages = append(messages, message)
+		if role == "assistant" {
+			messages = appendAssistantMessage(messages, message)
+		} else {
+			messages = append(messages, message)
+		}
+	}
+	return messages, mediaByCallID, nil
+}
+
+// 合并紧随工具调用的助手说明，防止工具结果被重排到说明之前。
+func appendAssistantMessage(messages []ChatMessage, msg ChatMessage) []ChatMessage {
+	if len(messages) == 0 || messages[len(messages)-1].Role != "assistant" {
+		return append(messages, msg)
 	}
 
-	return messages, mediaByCallID, nil
+	prev := &messages[len(messages)-1]
+	if !isBlankChatContent(msg.Content) {
+		if isBlankChatContent(prev.Content) {
+			prev.Content = msg.Content
+		} else {
+			joined, _ := json.Marshal(chatMessageContentText(prev.Content) + "\n\n" + chatMessageContentText(msg.Content))
+			prev.Content = joined
+		}
+	}
+	if len(msg.ToolCalls) > 0 {
+		prev.ToolCalls = append(prev.ToolCalls, msg.ToolCalls...)
+	}
+	if msg.ReasoningContent != "" {
+		if prev.ReasoningContent == "" {
+			prev.ReasoningContent = msg.ReasoningContent
+		} else if prev.ReasoningContent != msg.ReasoningContent {
+			prev.ReasoningContent += "\n\n" + msg.ReasoningContent
+		}
+	}
+	return messages
 }
 
 // agentMessageText 按原顺序拼接任务信封和客户端正文；不解密、不推断密文内容。
@@ -1619,6 +1650,20 @@ func (state *ChatCompletionsToResponsesStreamState) ValidateToolCallArguments() 
 	return nil
 }
 
+// 以序号或调用 ID 关联同一工具的流式分片。
+func chatToolCallSlot(state *ChatCompletionsToResponsesStreamState, toolCall ChatToolCall) int {
+	if toolCall.Index != nil {
+		return *toolCall.Index
+	}
+	last := len(state.ToolCalls) - 1
+	if last >= 0 {
+		if prev := state.ToolCalls[last]; prev != nil && (toolCall.ID == "" || toolCall.ID == prev.ID) {
+			return last
+		}
+	}
+	return len(state.ToolCalls)
+}
+
 func (state *ChatCompletionsToResponsesStreamState) allocOutputIndex() int {
 	idx := state.nextOutputIndex
 	state.nextOutputIndex++
@@ -1679,10 +1724,7 @@ func ChatCompletionsChunkToResponsesEvents(
 			}))
 		}
 		for _, toolCall := range choice.Delta.ToolCalls {
-			idx := 0
-			if toolCall.Index != nil {
-				idx = *toolCall.Index
-			}
+			idx := chatToolCallSlot(state, toolCall)
 			stored, ok := state.ToolCalls[idx]
 			if !ok {
 				// 工具调用开始前需要先关闭仍打开的 reasoning item。
@@ -1776,15 +1818,20 @@ func FinalizeChatCompletionsResponsesStream(state *ChatCompletionsToResponsesStr
 	// function_call_arguments.done 与 output_item.done 后才会认为工具调用完成。
 	events = append(events, closeChatToolItems(state)...)
 
+	// 终止事件名必须与 response.status 一致：被 max_tokens 截断的流以
+	// response.incomplete 收尾（与 Anthropic→Responses 转换器及原生上游一致），
+	// 否则只看事件类型的客户端会把截断当作正常完成。
+	eventType := "response.completed"
 	status := "completed"
 	var incompleteDetails *ResponsesIncompleteDetails
 	if state.FinishReason == "length" {
+		eventType = "response.incomplete"
 		status = "incomplete"
 		incompleteDetails = &ResponsesIncompleteDetails{Reason: "max_output_tokens"}
 	}
 
 	state.CompletedSent = true
-	events = append(events, chatToResponsesEvent(state, "response.completed", &ResponsesStreamEvent{
+	events = append(events, chatToResponsesEvent(state, eventType, &ResponsesStreamEvent{
 		Response: &ResponsesResponse{
 			ID:                state.ResponseID,
 			Object:            "response",

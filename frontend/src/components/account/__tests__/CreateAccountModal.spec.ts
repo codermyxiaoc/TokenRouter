@@ -34,6 +34,9 @@ vi.mock('@/api/admin', () => ({
       importCodexSession: importCodexSessionMock,
       createOpenAICodexPAT: createOpenAICodexPATMock,
     },
+    antigravity: {
+      refreshAntigravityToken: vi.fn().mockResolvedValue({ access_token: 'test-access-token' }),
+    },
     settings: {
       getWebSearchEmulationConfig: vi.fn().mockResolvedValue({ enabled: false, providers: [] }),
       getSettings: vi.fn().mockResolvedValue({}),
@@ -115,7 +118,7 @@ const OAuthAuthorizationFlowStub = defineComponent({
     initialInputMethod: String,
   },
   data: () => ({ inputMethod: 'manual' }),
-  emits: ['import-codex-session', 'import-codex-pat'],
+  emits: ['import-codex-session', 'import-codex-pat', 'validate-refresh-token'],
   template: `
     <div>
       <button data-testid="import-codex-session" @click="$emit('import-codex-session', 'session-json')">session</button>
@@ -258,6 +261,23 @@ describe('CreateAccountModal OpenAI account options', () => {
     await flushPromises()
     expect(createAccountMock).toHaveBeenCalledWith(expect.objectContaining({
       upstream_billing_probe_enabled: true, upstream_billing_rate_sync_enabled: true
+    }))
+    wrapper.unmount()
+  })
+
+  it('enables group text sync independently of cost sync', async () => {
+    const wrapper = mountModal()
+    await selectButtonByText(wrapper, 'OpenAI')
+    await selectButtonByText(wrapper, 'API Key')
+    expect(wrapper.get('[data-testid="upstream-billing-group-sync"]').attributes('aria-checked')).toBe('false')
+    await wrapper.get('[data-testid="upstream-billing-group-sync"]').trigger('click')
+    expect(wrapper.get('[data-testid="upstream-billing-auto-probe"]').attributes('aria-checked')).toBe('true')
+    await wrapper.get('form#create-account-form input[type="text"]').setValue('Upstream')
+    await wrapper.get('form#create-account-form input[type="password"]').setValue('test-api-key')
+    await wrapper.get('form#create-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(createAccountMock).toHaveBeenCalledWith(expect.objectContaining({
+      upstream_billing_probe_enabled: true, upstream_billing_rate_sync_enabled: false, upstream_billing_group_sync_enabled: true
     }))
     wrapper.unmount()
   })

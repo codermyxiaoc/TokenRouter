@@ -304,6 +304,10 @@ func isKnownGrokFreeAccount(account *Account) bool {
 	if jwtTier := xai.SubscriptionTierFromJWT(account.GetCredential("access_token")); jwtTier != "" {
 		return isGrokFreeSubscriptionTier(jwtTier)
 	}
+	// 精简调度投影不保存访问令牌，但已解析出的实时套餐仍优先于历史快照。
+	if account.GrokSubscriptionTierFromJWT {
+		return isGrokFreeSubscriptionTier(account.GetCredential("subscription_tier"))
+	}
 	freeSignal := false
 	paidSignal := false
 	inferredFreeSignal := false

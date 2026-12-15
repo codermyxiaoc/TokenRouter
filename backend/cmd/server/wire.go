@@ -80,6 +80,7 @@ func providePluginHostInfo(buildInfo handler.BuildInfo) service.PluginHostInfo {
 }
 
 func provideCleanup(
+	moderation *service.ContentModerationService,
 	entClient *ent.Client,
 	rdb *redis.Client,
 	opsMetricsCollector *service.OpsMetricsCollector,
@@ -150,6 +151,7 @@ func provideCleanup(
 
 		// 应用层清理步骤可并行执行；持久化刷写服务在基础设施关闭前按顺序停止。
 		parallelSteps := []cleanupStep{
+			{"ContentModeration", func() error { moderation.Stop(); return nil }},
 			{"LegacyVideoRuntime", func() error { legacyVideoTasks.Stop(); return nil }},
 			{"MediaTaskReconciliationRuntime", func() error { mediaTaskReconciliation.Stop(); return nil }},
 			{"VideoTaskService", func() error {

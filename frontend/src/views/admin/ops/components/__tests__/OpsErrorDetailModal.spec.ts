@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import OpsErrorDetailModal from '../OpsErrorDetailModal.vue'
 
 const mocks = vi.hoisted(() => ({
+  copyToClipboard: vi.fn(),
   getRequestErrorDetail: vi.fn(),
   listRequestErrorUpstreamErrors: vi.fn()
 }))
@@ -17,6 +18,10 @@ vi.mock('@/api/admin/ops', () => ({
 
 vi.mock('@/stores', () => ({
   useAppStore: () => ({ showError: vi.fn() })
+}))
+
+vi.mock('@/composables/useClipboard', () => ({
+  useClipboard: () => ({ copyToClipboard: mocks.copyToClipboard })
 }))
 
 vi.mock('vue-i18n', async (importOriginal) => {

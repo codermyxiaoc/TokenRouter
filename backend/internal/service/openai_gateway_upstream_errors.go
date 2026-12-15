@@ -225,7 +225,7 @@ func isOpenAIRequestScopedCapacityShed(upstreamMsg string, upstreamBody []byte) 
 
 const openAIRequestScopedRetryMaxDelay = 8 * time.Second
 
-func openAIRequestScopedRetryDelay(responseHeaders http.Header, responseBody []byte) time.Duration {
+func openAIUpstreamRetryHint(responseHeaders http.Header, responseBody []byte) (time.Duration, bool) {
 	type retryAfterValue struct {
 		raw          string
 		milliseconds bool
@@ -252,19 +252,25 @@ func openAIRequestScopedRetryDelay(responseHeaders http.Header, responseBody []b
 		if !ok || delay <= 0 {
 			continue
 		}
-		if delay > openAIRequestScopedRetryMaxDelay {
-			return openAIRequestScopedRetryMaxDelay
-		}
-		return delay
+		return delay, true
 	}
-	return 0
+	return 0, false
+}
+
+func openAICapacityShedAllowsSameAccountRetry(delay time.Duration) bool {
+	return delay <= openAIRequestScopedRetryMaxDelay
+}
+
+func openAIRequestScopedRetryDelay(headers http.Header, body []byte) time.Duration {
+	delay, _ := openAIUpstreamRetryHint(headers, body)
+	return min(delay, openAIRequestScopedRetryMaxDelay)
 }
 
 func parseOpenAIRequestScopedRetryDelay(raw string) (time.Duration, bool) {
 	if seconds, err := strconv.ParseFloat(raw, 64); err == nil && seconds > 0 && !math.IsInf(seconds, 0) {
 		// 先限制浮点数，再转纳秒整数，避免极大 Retry-After 溢出成负数而立即重试。
-		if seconds >= openAIRequestScopedRetryMaxDelay.Seconds() {
-			return openAIRequestScopedRetryMaxDelay, true
+		if seconds >= time.Duration(math.MaxInt64).Seconds() {
+			return time.Duration(math.MaxInt64), true
 		}
 		return time.Duration(seconds * float64(time.Second)), true
 	}
@@ -279,8 +285,8 @@ func parseOpenAIRequestScopedRetryDelay(raw string) (time.Duration, bool) {
 
 func parseOpenAIRequestScopedRetryDelayMilliseconds(raw string) (time.Duration, bool) {
 	if millis, err := strconv.ParseFloat(raw, 64); err == nil && millis > 0 && !math.IsInf(millis, 0) {
-		if millis >= float64(openAIRequestScopedRetryMaxDelay/time.Millisecond) {
-			return openAIRequestScopedRetryMaxDelay, true
+		if millis >= float64(math.MaxInt64)/float64(time.Millisecond) {
+			return time.Duration(math.MaxInt64), true
 		}
 		return time.Duration(millis * float64(time.Millisecond)), true
 	}
@@ -395,12 +401,18 @@ func newOpenAIUpstreamFailoverError(
 	retryableOnSameAccount bool,
 ) *UpstreamFailoverError {
 	requestScopedCapacity := isOpenAIRequestScopedCapacityShed(upstreamMsg, responseBody)
+	var upstreamRetryAfter time.Duration
+	if requestScopedCapacity {
+		upstreamRetryAfter, _ = openAIUpstreamRetryHint(responseHeaders, responseBody)
+	}
+	capacitySameAccountRetry := requestScopedCapacity && openAICapacityShedAllowsSameAccountRetry(upstreamRetryAfter)
 	failoverErr := &UpstreamFailoverError{
 		StatusCode:             statusCode,
 		ResponseBody:           responseBody,
 		ResponseHeaders:        responseHeaders.Clone(),
-		RetryableOnSameAccount: retryableOnSameAccount || requestScopedCapacity,
+		RetryableOnSameAccount: retryableOnSameAccount || capacitySameAccountRetry,
 		RequestScopedTransient: requestScopedCapacity,
+		UpstreamRetryAfter:     upstreamRetryAfter,
 	}
 	if requestScopedCapacity {
 		failoverErr.SameAccountRetryDelay = openAIRequestScopedRetryDelay(responseHeaders, responseBody)
@@ -455,6 +467,11 @@ func (s *OpenAIGatewayService) newOpenAIAccountFailoverErrorWithClassificationHe
 	retryableOnSameAccount bool,
 ) *UpstreamFailoverError {
 	oauth429Retry := s.shouldRetryOpenAIOAuth429OnSameAccountWithResponse(account, statusCode, shouldDisable, classificationHeaders, responseBody)
+	if oauth429Retry && isOpenAIRequestScopedCapacityShed(upstreamMsg, responseBody) {
+		if upstreamRetryAfter, ok := openAIUpstreamRetryHint(responseHeaders, responseBody); ok && !openAICapacityShedAllowsSameAccountRetry(upstreamRetryAfter) {
+			oauth429Retry = false
+		}
+	}
 	failoverErr := newOpenAIUpstreamFailoverError(
 		statusCode,
 		responseHeaders,
@@ -832,6 +849,18 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 		return nil, fmt.Errorf("upstream error: %d (passthrough rule matched) message=%s", resp.StatusCode, upstreamMsg)
 	}
 
+	// xAI 使用扁平错误正文，单独识别明确的输入过长标记并返回客户端需要的上下文上限。
+	if account != nil && account.Platform == PlatformGrok && !defaultFailover {
+		if exceeded, ok := detectGrokContextLengthExceeded(resp.StatusCode, body); ok {
+			MarkResponseCommitted(c)
+			setOpsUpstreamError(c, resp.StatusCode, exceeded.Message, upstreamDetail)
+			if window := grokContextWindowForClient(resp.Header, exceeded.Window); window > 0 {
+				c.Header(grokContextWindowHeader, strconv.FormatInt(window, 10))
+			}
+			writeOpenAIContextLengthExceededError(c, resp.StatusCode, exceeded.Message)
+			return nil, fmt.Errorf("upstream error: %d context_length_exceeded message=%s", resp.StatusCode, exceeded.Message)
+		}
+	}
 	// 只有既有分类明确判定不可故障转移的 400 才属于确定性请求错误。
 	// 池模式重试状态码、server_is_overloaded 和瞬时处理错误仍保留原有重试或 502 语义。
 	if account != nil && account.Platform == PlatformOpenAI &&
@@ -875,6 +904,9 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 	if isOpenAIContextWindowError(upstreamMsg, body) && upstreamMsg != "" {
 		errMsg = upstreamMsg
 	}
+
+	// 只有明确的上游限流才下发等待时间。
+	SetUpstreamRateLimitRetryAfter(c, resp.StatusCode, resp.Header, body, s.cfg)
 
 	c.JSON(statusCode, gin.H{
 		"error": gin.H{
@@ -1070,6 +1102,7 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 		errType = "api_error"
 	}
 
+	SetUpstreamRateLimitRetryAfter(c, resp.StatusCode, resp.Header, body, s.cfg)
 	writeError(c, resp.StatusCode, errType, upstreamMsg)
 	return nil, fmt.Errorf("upstream error: %d %s", resp.StatusCode, upstreamMsg)
 }

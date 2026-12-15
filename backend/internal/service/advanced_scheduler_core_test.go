@@ -182,7 +182,7 @@ func TestAdvancedSchedulerCoreSelectsNonOpenAIGroupAndMarksResult(t *testing.T) 
 	require.True(t, selection.AdvancedScheduler)
 
 	basicCtx := context.WithValue(context.Background(), ctxkey.Group, &Group{ID: 43, Platform: PlatformGemini, SchedulerType: GroupSchedulerTypeBasic})
-	basicSelection, err := service.newSelectionResult(basicCtx, &Account{ID: 102}, true, func() {}, nil)
+	basicSelection, err := service.newSelectionResult(basicCtx, nil, &Account{ID: 102}, true, func() {}, nil)
 	require.NoError(t, err)
 	require.False(t, basicSelection.AdvancedScheduler)
 }

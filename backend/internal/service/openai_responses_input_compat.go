@@ -45,6 +45,15 @@ func sanitizeOpenAIResponsesOrphanToolOutputs(reqBody map[string]any, input []an
 		}
 
 		callID := strings.TrimSpace(firstNonEmptyString(item["call_id"]))
+		// 独立命名的委派不是丢失上下文的工具结果。
+		if isStandaloneNamedFunctionCallOutput(
+			firstNonEmptyString(item["type"]),
+			callID,
+			firstNonEmptyString(item["name"]),
+		) {
+			normalized = append(normalized, rawItem)
+			continue
+		}
 		_, hasToolCall := toolCallIDs[callID]
 		_, hasReference := referenceIDs[callID]
 		if callID != "" && (hasToolCall || hasReference) {

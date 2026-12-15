@@ -87,9 +87,11 @@ Anthropic 请求策略包括：
 <a id="anthropic_cache_and_output_config"></a>
 ### 缓存断点与消息级输出配置
 
-OAuth 请求保留客户端 system 中的 cache_control 与 TTL；Messages 和 CountTokens 都在最终出站前执行最多四个缓存块的兜底，超限依次移除 tools、messages，最后才移除 system 断点。原有消息缓存重写、TTL 注入和价格口径继续按设置生效。
+Chat Completions 经 Anthropic 协议转发到 Claude API Key 账号时，默认补充顶层 `cache_control: {"type":"ephemeral"}`。显式传入 `false` 或 `null` 可关闭自动补充，已有 `ephemeral` 对象及其 TTL 会保留。该规则同样适用于多协议账号选用原生 Anthropic 端点的 Chat 请求，OAuth、Setup Token、Vertex 和 Bedrock 不自动添加这一断点。
 
-缓存数量收敛后还按 tools、system、messages 的真实顺序校验 TTL：最后一个 1h 断点之前的 5m 或缺省断点提升为 1h，避免伪装自动添加的短断点使用户合法请求变成上游 400；原本合法的顺序保持不变。
+OAuth 请求保留客户端 system 中的 cache_control 与 TTL。Messages 和 CountTokens 都在最终出站前执行最多四个缓存块的兜底。顶层对象也占用一个名额且优先保留，超限依次移除 tools、messages，最后才移除 system 断点。原有消息缓存重写、TTL 注入和价格口径继续按设置生效。
+
+缓存数量收敛后按 tools、system、messages、顶层自动断点的顺序校验 TTL。最后一个 1h 断点之前的 5m 或缺省断点提升为 1h，避免伪装自动添加的短断点使用户合法请求变成上游 400。原本合法的顺序保持不变。
 
 Claude Code 伪装 Messages 仅额外保留客户端显式请求的 structured outputs、mid-conversation-tool-changes 和 inline-tools 三个兼容 beta，仍经过现有禁用集合与模型级过滤。不能把此规则理解为转发任意 beta，也不扩张 Vertex/Bedrock 的白名单。
 
@@ -118,6 +120,8 @@ Messages 和 CountTokens 的 OAuth 出站请求中，`x-anthropic-billing-header
 具体启用条件可能来自全局运行设置、分组/渠道和账号 extra。层级边界见[网关策略控制](../domains/gateway_policy_controls.md)。
 
 ## 配额与调度
+
+Chat Completions 和 Responses 转发到 Anthropic OAuth 或 Setup Token 账号时，在收到上游 2xx 响应后用响应头更新订阅用量窗口。流式和非流式共用这一采样时机，不依赖客户端是否请求用量分片。
 
 账号必须通过状态、分组、模型、endpoint、凭据、限流和并发筛选。粘性会话尽量复用同一账号；账号失效、模型限流或策略变化会丢弃旧绑定并重新选择。等待队列只等待可能恢复的并发/限流条件，不会把永久凭据错误变成无限等待。
 

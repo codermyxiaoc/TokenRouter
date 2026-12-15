@@ -9,9 +9,11 @@ import (
 )
 
 const (
-	legacyOpenAICapabilitiesCredentialKey  = "openai_capabilities"
-	legacyOpenAIResponsesModeExtraKey      = "openai_responses_mode"
-	legacyOpenAIResponsesSupportedExtraKey = "openai_responses_supported"
+	// 仅对显式配置的第三方中转忽略 default 回显。
+	OpenAIIgnoreDefaultServiceTierDowngradeExtraKey = "openai_ignore_default_service_tier_downgrade"
+	legacyOpenAICapabilitiesCredentialKey           = "openai_capabilities"
+	legacyOpenAIResponsesModeExtraKey               = "openai_responses_mode"
+	legacyOpenAIResponsesSupportedExtraKey          = "openai_responses_supported"
 )
 
 func isOpenAIAPIKeyAccount(account *Account) bool {
@@ -31,6 +33,7 @@ func hasOpenAIConfigurationPatch(credentials, extra map[string]any) bool {
 		return false
 	}
 	for _, key := range []string{
+		OpenAIIgnoreDefaultServiceTierDowngradeExtraKey,
 		openai_compat.ExtraKeyTextRouteMode,
 		openai_compat.ExtraKeyResponsesProbeStatus,
 		openai_compat.ExtraKeyResponsesContinuationSupported,
@@ -46,6 +49,11 @@ func hasOpenAIConfigurationPatch(credentials, extra map[string]any) bool {
 
 // normalizeOpenAIAPIKeyConfiguration 将完整账号配置规范化为唯一的新持久化形状。
 func normalizeOpenAIAPIKeyConfiguration(account *Account) error {
+	if account != nil {
+		if err := validateTierOverride(account, account.Extra); err != nil {
+			return err
+		}
+	}
 	if !isOpenAIAPIKeyAccount(account) {
 		return nil
 	}
@@ -271,5 +279,21 @@ func normalizeOpenAIResponsesContinuationSupported(extra map[string]any, applyDe
 		)
 	}
 	extra[openai_compat.ExtraKeyResponsesContinuationSupported] = supported
+	return nil
+}
+
+// 仅自定义 HTTP(S) 中转可忽略无权威性的 default 回显，官方地址禁止开启。
+func validateTierOverride(account *Account, extra map[string]any) error {
+	raw, present := extra[OpenAIIgnoreDefaultServiceTierDowngradeExtraKey]
+	if !present || account.Platform != PlatformOpenAI {
+		return nil
+	}
+	enabled, ok := raw.(bool)
+	if !ok || !isOpenAIAPIKeyAccount(account) {
+		return infraerrors.BadRequest("OPENAI_TIER_OVERRIDE_INVALID", "a boolean service tier override requires an OpenAI API-key account")
+	}
+	if enabled && !isCustomOpenAITierEndpoint(account.GetCredential("base_url")) {
+		return infraerrors.BadRequest("OPENAI_TIER_CUSTOM_ENDPOINT_REQUIRED", "ignoring default service_tier downgrade requires a custom HTTP(S) base URL")
+	}
 	return nil
 }

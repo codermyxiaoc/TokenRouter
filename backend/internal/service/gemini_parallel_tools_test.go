@@ -71,7 +71,7 @@ func TestGeminiParallelToolStreams(t *testing.T) {
 				var result *geminiStreamResult
 				var err error
 				if protocol == "chat" {
-					result, err = svc.handleOpenAICompatStreamingResponseFromGemini(c, resp, time.Now(), "gemini-test", false, true, geminiOpenAICompatChatCompletions, apicompat.ResponsesClientToolMapping{})
+					result, err = svc.handleOpenAICompatStreamingResponseFromGemini(c, resp, time.Now(), "gemini-test", false, true, geminiOpenAICompatChatCompletions, apicompat.ResponsesClientToolMapping{}, nil)
 				} else {
 					result, err = svc.handleStreamingResponse(c, resp, time.Now(), "gemini-test")
 				}

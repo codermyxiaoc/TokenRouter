@@ -10,6 +10,7 @@ export type CcSwitchClientType = 'claude' | 'gemini'
 // 导入弹窗确认后提供完整选择；旧深链接调用仍可省略新增字段。
 export interface CcSwitchImportSelection {
   app: CcSwitchApp
+  codexTransport?: 'http' | 'websocket'
   providerName: string
   model: string
   haikuModel?: string
@@ -28,6 +29,7 @@ export interface CcSwitchImportDeeplinkInput {
   platform?: GroupPlatform | null
   // 显式选择优先于平台推导；调用方负责专用路由或智能路由的入口选择。
   app?: CcSwitchApp
+  codexTransport?: CcSwitchImportSelection['codexTransport']
   clientType?: CcSwitchClientType
   providerName: string
   apiKey: string
@@ -161,6 +163,24 @@ export function buildCcSwitchImportDeeplink(input: CcSwitchImportDeeplinkInput):
   const model = input.model === undefined ? config.model : input.model.trim()
   if (model) {
     entries.splice(2, 0, ['model', model])
+  }
+
+  // 只在明确选择 Codex 传输时导出嵌入配置，旧调用和其他应用不受影响。
+  if (config.app === 'codex' && input.codexTransport && model) {
+    const content = [
+      'model_provider = "tokenrouter"',
+      'model = ' + JSON.stringify(model),
+      '',
+      '[model_providers.tokenrouter]',
+      'name = ' + JSON.stringify(input.providerName),
+      'base_url = ' + JSON.stringify(config.endpoint),
+      'wire_api = "responses"',
+      'supports_websockets = ' + String(input.codexTransport === 'websocket'),
+      'requires_openai_auth = false',
+      'experimental_bearer_token = ' + JSON.stringify(input.apiKey),
+      'http_headers = { "x-openai-actor-authorization" = "local-image-extension" }'
+    ].join('\n')
+    entries.push(['config', encodeBase64Utf8(JSON.stringify({ config: content }))])
   }
 
   // 官方 v1/import 仅在 Claude 配置中消费这三个模型参数。

@@ -319,6 +319,8 @@ export default {
     ipRestrictionEnabled: 'IP restriction enabled',
     ccSwitchNotInstalled: 'CC-Switch is not installed or the protocol handler is not registered. Please install CC-Switch first or manually copy the API key.',
     ccsImport: {
+      codexTransport: 'Codex transport',
+      webSocketHint: 'WebSocket requires support on the gateway and any reverse proxy.',
       title: 'Import to CC Switch',
       app: 'App',
       name: 'Name',
@@ -554,6 +556,7 @@ export default {
     original: 'Original',
     billed: 'Billed',
     noRecords: 'No usage records found. Try adjusting your filters.',
+    statsUnavailable: 'Usage statistics unavailable',
     failedToLoad: 'Failed to load usage logs',
     noDataToExport: 'No data to export',
     exportSuccess: 'Usage data exported successfully',

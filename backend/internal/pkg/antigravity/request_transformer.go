@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/TokenFlux/TokenRouter/internal/pkg/gemini"
 	"github.com/google/uuid"
 )
 
@@ -108,7 +109,7 @@ func TransformClaudeToGeminiWithOptions(claudeReq *ClaudeRequest, projectID, map
 	allowDummyThought := strings.HasPrefix(targetModel, "gemini-")
 
 	// 1. 构建 contents
-	contents, messageSystemParts, strippedThinking, err := buildContents(claudeReq.Messages, toolIDToName, isThinkingEnabled, allowDummyThought)
+	contents, messageSystemParts, strippedThinking, err := buildContents(claudeReq.Messages, toolIDToName, isThinkingEnabled, allowDummyThought, gemini.SupportsMultimodalFunctionResponses(targetModel))
 	if err != nil {
 		return nil, fmt.Errorf("build contents: %w", err)
 	}
@@ -293,14 +294,20 @@ func filterOpenCodePrompt(text string) string {
 }
 
 var claudeIdentityOpeners = []*regexp.Regexp{
+	regexp.MustCompile(`(?i)^[ \t\r\n]*You are Codex, a coding agent\.`),
 	regexp.MustCompile(`(?i)^[ \t\r\n]*You are a Claude agent, built on Anthropic'?s Claude Agent SDK\.?`),
 	regexp.MustCompile(`(?i)^[ \t\r\n]*You are Claude Code, Anthropic'?s official CLI for Claude\.?`),
+}
+
+// NeutralizeSystemIdentity 在合并系统文本块前清理计费归属行和固定的客户端身份开场句。
+func NeutralizeSystemIdentity(text string) string {
+	return neutralizeClaudeIdentity(stripClaudeAttribution(text))
 }
 
 // 只改写 system 起始的固定 SDK 身份句，不触碰正文中的厂商名称或用户指令。
 func neutralizeClaudeIdentity(text string) string {
 	for _, pattern := range claudeIdentityOpeners {
-		if loc := pattern.FindStringIndex(text); loc != nil {
+		if loc := pattern.FindStringIndex(text); loc != nil && (loc[1] == len(text) || strings.ContainsAny(text[loc[1]:loc[1]+1], " \t\r\n")) {
 			return "You are an AI agent." + text[loc[1]:]
 		}
 	}
@@ -338,7 +345,7 @@ func buildSystemInstruction(system json.RawMessage, modelName string, opts Trans
 		// 尝试解析为字符串
 		var sysStr string
 		if err := json.Unmarshal(system, &sysStr); err == nil {
-			sysStr = neutralizeClaudeIdentity(stripClaudeAttribution(sysStr))
+			sysStr = NeutralizeSystemIdentity(sysStr)
 			if strings.TrimSpace(sysStr) != "" {
 				if strings.Contains(sysStr, "You are Antigravity") {
 					userHasAntigravityIdentity = true
@@ -354,7 +361,7 @@ func buildSystemInstruction(system json.RawMessage, modelName string, opts Trans
 			var sysBlocks []SystemBlock
 			if err := json.Unmarshal(system, &sysBlocks); err == nil {
 				for _, block := range sysBlocks {
-					block.Text = neutralizeClaudeIdentity(stripClaudeAttribution(block.Text))
+					block.Text = NeutralizeSystemIdentity(block.Text)
 					if block.Type == "text" && strings.TrimSpace(block.Text) != "" {
 						if strings.Contains(block.Text, "You are Antigravity") {
 							userHasAntigravityIdentity = true
@@ -407,9 +414,12 @@ func buildSystemInstruction(system json.RawMessage, modelName string, opts Trans
 }
 
 // buildContents 构建 contents
-func buildContents(messages []ClaudeMessage, toolIDToName map[string]string, isThinkingEnabled, allowDummyThought bool) ([]GeminiContent, []GeminiPart, bool, error) {
+func buildContents(messages []ClaudeMessage, toolIDToName map[string]string, isThinkingEnabled, allowDummyThought, multimodalToolResults bool) ([]GeminiContent, []GeminiPart, bool, error) {
 	var contents []GeminiContent
 	var systemParts []GeminiPart
+	// 已开始对话的系统提示留在原轮次，工具调用与结果中间的提示延至结果之后。
+	var pendingNotices []GeminiPart
+	seenModel := false
 	strippedThinking := false
 
 	for i, msg := range messages {
@@ -418,7 +428,7 @@ func buildContents(messages []ClaudeMessage, toolIDToName map[string]string, isT
 			role = "model"
 		}
 
-		parts, strippedThisMsg, err := buildParts(msg.Content, toolIDToName, allowDummyThought)
+		parts, strippedThisMsg, err := buildParts(msg.Content, toolIDToName, allowDummyThought, multimodalToolResults)
 		if err != nil {
 			return nil, nil, false, fmt.Errorf("build parts for message %d: %w", i, err)
 		}
@@ -428,8 +438,29 @@ func buildContents(messages []ClaudeMessage, toolIDToName map[string]string, isT
 
 		// Claude Code 可能把 system prompt 放进 messages，需并入 Gemini systemInstruction。
 		if role == "system" {
-			systemParts = append(systemParts, parts...)
+			parts = trimSystemTextParts(parts)
+			if !seenModel {
+				systemParts = append(systemParts, parts...)
+				continue
+			}
+			notice := systemReminderParts(parts)
+			if n := len(contents); n > 0 && contents[n-1].Role == "user" && len(pendingNotices) == 0 {
+				contents[n-1].Parts = append(contents[n-1].Parts, notice...)
+			} else {
+				pendingNotices = append(pendingNotices, notice...)
+			}
 			continue
+		}
+
+		if role == "model" {
+			seenModel = true
+			if len(pendingNotices) > 0 {
+				contents = append(contents, GeminiContent{Role: "user", Parts: pendingNotices})
+				pendingNotices = nil
+			}
+		} else if len(pendingNotices) > 0 {
+			parts = append(parts, pendingNotices...)
+			pendingNotices = nil
 		}
 
 		// 只有 Gemini 模型支持 dummy thinking block workaround
@@ -462,8 +493,42 @@ func buildContents(messages []ClaudeMessage, toolIDToName map[string]string, isT
 			Parts: parts,
 		})
 	}
+	if len(pendingNotices) > 0 {
+		contents = append(contents, GeminiContent{Role: "user", Parts: pendingNotices})
+	}
 
 	return contents, systemParts, strippedThinking, nil
+}
+
+// trimSystemTextParts 统一处理历史消息的字符串与最新消息的缓存文本块，避免格式变化造成缓存失效。
+func trimSystemTextParts(parts []GeminiPart) []GeminiPart {
+	out := parts[:0]
+	for _, p := range parts {
+		if isPlainTextPart(p) {
+			p.Text = strings.TrimSpace(p.Text)
+			if p.Text == "" {
+				continue
+			}
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+// systemReminderParts 按客户端约定在用户轮次中标注系统通知。
+func systemReminderParts(parts []GeminiPart) []GeminiPart {
+	out := make([]GeminiPart, 0, len(parts))
+	for _, p := range parts {
+		if isPlainTextPart(p) {
+			p.Text = "<system-reminder>\n" + p.Text + "\n</system-reminder>"
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+func isPlainTextPart(p GeminiPart) bool {
+	return !p.Thought && p.InlineData == nil && p.FunctionCall == nil && p.FunctionResponse == nil
 }
 
 // DummyThoughtSignature 用于跳过 Gemini 3 thought_signature 验证
@@ -473,7 +538,7 @@ const DummyThoughtSignature = "skip_thought_signature_validator"
 
 // buildParts 构建消息的 parts
 // allowDummyThought: 只有 Gemini 模型支持 dummy thought signature
-func buildParts(content json.RawMessage, toolIDToName map[string]string, allowDummyThought bool) ([]GeminiPart, bool, error) {
+func buildParts(content json.RawMessage, toolIDToName map[string]string, allowDummyThought, multimodalToolResults bool) ([]GeminiPart, bool, error) {
 	var parts []GeminiPart
 	strippedThinking := false
 
@@ -495,6 +560,7 @@ func buildParts(content json.RawMessage, toolIDToName map[string]string, allowDu
 	// 并行工具结果携带的图片统一放到所有 functionResponse 之后，
 	// 否则图片会打断连续的 functionResponse 序列，上游返回 400。
 	var toolMediaParts []GeminiPart
+	var toolResults []GeminiPart
 	for _, block := range blocks {
 		switch block.Type {
 		case "text":
@@ -572,21 +638,27 @@ func buildParts(content json.RawMessage, toolIDToName map[string]string, allowDu
 			// 解析 content
 			resultContent := parseToolResultContent(block.Content, block.IsError)
 
-			parts = append(parts, GeminiPart{
-				FunctionResponse: &GeminiFunctionResponse{
-					Name: funcName,
-					Response: map[string]any{
-						"result": resultContent,
-					},
-					ID: block.ToolUseID,
-				},
-			})
-			toolMediaParts = append(toolMediaParts, extractToolResultInlineParts(block.Content)...)
+			// Gemini 3 及更新型号支持在工具结果内附加媒体，旧型号仍把媒体放在整批结果之后。
+			response := &GeminiFunctionResponse{
+				Name:     funcName,
+				Response: map[string]any{"result": resultContent},
+				ID:       block.ToolUseID,
+			}
+			media := extractToolResultInlineParts(block.Content)
+			if multimodalToolResults {
+				for _, part := range media {
+					response.Parts = append(response.Parts, GeminiFunctionResponsePart{InlineData: part.InlineData})
+				}
+			} else {
+				toolMediaParts = append(toolMediaParts, media...)
+			}
+			toolResults = append(toolResults, GeminiPart{FunctionResponse: response})
 		}
 	}
 	parts = append(parts, toolMediaParts...)
 
-	return parts, strippedThinking, nil
+	// 同批并行工具结果连续输出，避免代理插入的通知拆散它们。
+	return append(toolResults, parts...), strippedThinking, nil
 }
 
 // parseToolResultContent 解析 tool_result 的 content

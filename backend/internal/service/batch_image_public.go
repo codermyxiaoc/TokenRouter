@@ -1085,7 +1085,18 @@ func (s *BatchImagePublicService) listCandidateAccounts(ctx context.Context, gro
 	if groupID != nil && *groupID > 0 {
 		return s.AccountRepo.ListSchedulableByGroupIDAndPlatform(ctx, *groupID, platform)
 	}
-	return s.AccountRepo.ListSchedulableByPlatform(ctx, platform)
+	accounts, err := s.AccountRepo.ListSchedulableByPlatform(ctx, platform)
+	if err != nil || !s.Config.SimpleModeGroupIsolationEnabled() {
+		return accounts, err
+	}
+	// 未绑定密钥只能使用未分组账号，不在原切片上改写共享快照。
+	ungrouped := make([]Account, 0, len(accounts))
+	for i := range accounts {
+		if openAIStickyAccountMatchesGroup(&accounts[i], nil) {
+			ungrouped = append(ungrouped, accounts[i])
+		}
+	}
+	return ungrouped, nil
 }
 
 func (s *BatchImagePublicService) ensureGroupAllowsBatchImage(ctx context.Context, groupID *int64) error {

@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"net/http"
+	"time"
 
 	"github.com/TokenFlux/TokenRouter/internal/pkg/logger"
 	"github.com/gin-gonic/gin"
@@ -13,14 +14,36 @@ import (
 const antigravityBare429CooledAccountKey = "antigravity_bare429_cooled_account_id"
 
 // 不含限流原因和重置时间的 429 可能由同一请求触发。
-func isBareAntigravity429(statusCode int, body []byte) bool {
+func isBareAntigravity429(statusCode int, headers http.Header, body []byte) bool {
 	if statusCode != http.StatusTooManyRequests {
 		return false
 	}
 	if gjson.GetBytes(body, "error.details").Exists() {
 		return false
 	}
-	return ParseGeminiRateLimitResetTime(body) == nil
+	return ParseGeminiRateLimitResetTime(body) == nil && antigravity429RetryAt(statusCode, headers, nil).IsZero()
+}
+
+// antigravity429RetryAt 使用 Retry-After 与响应正文中较晚的重置时间，缺少有效头时沿用正文重试规则。
+func antigravity429RetryAt(statusCode int, headers http.Header, body []byte) time.Time {
+	if statusCode != http.StatusTooManyRequests {
+		return time.Time{}
+	}
+	now := time.Now()
+	retryAt := parseRetryAfterResetTime(headers, now)
+	if retryAt == nil || !retryAt.After(now) {
+		return time.Time{}
+	}
+	if bodyReset := ParseGeminiRateLimitResetTime(body); bodyReset != nil {
+		if bodyDeadline := time.Unix(*bodyReset, 0); bodyDeadline.After(*retryAt) {
+			return bodyDeadline
+		}
+	}
+	// 模型冷却按秒保存，向上取整避免实际等待不足。
+	if retryAt.Nanosecond() != 0 {
+		return retryAt.Truncate(time.Second).Add(time.Second)
+	}
+	return *retryAt
 }
 
 // 每个请求只冷却首个返回无详情 429 的账号，其余账号仍可服务其他请求。
@@ -44,7 +67,7 @@ func (s *AntigravityGatewayService) handleUpstreamErrorAfterRetryLoop(
 	requestedModel string,
 	groupID int64, sessionHash string, isStickySession bool,
 ) *handleModelRateLimitResult {
-	if isBareAntigravity429(statusCode, body) && !claimBare429Cooldown(c, account.ID) {
+	if isBareAntigravity429(statusCode, headers, body) && !claimBare429Cooldown(c, account.ID) {
 		logger.LegacyPrintf("service.antigravity_gateway", "%s status=%d bare_429_cooldown_skipped account=%d (after retry loop)", prefix, statusCode, account.ID)
 		return nil
 	}

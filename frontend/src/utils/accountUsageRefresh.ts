@@ -72,13 +72,14 @@ export const buildGrokUsageRefreshKey = (account: Pick<Account, 'platform' | 'ex
 }
 
 // 只跟踪页面实际展示的用量字段，运行状态等无关变化不重复发起查询。
-export const buildAccountUsageRefreshKey = (account: Pick<Account, 'id' | 'platform' | 'type' | 'updated_at' | 'last_used_at' | 'rate_limit_reset_at' | 'quota_auto_paused' | 'session_window_start' | 'session_window_end' | 'session_window_status' | 'extra'>): string => {
+export const buildAccountUsageRefreshKey = (account: Pick<Account, 'id' | 'platform' | 'type' | 'updated_at' | 'last_used_at' | 'rate_limit_reset_at' | 'quota_auto_paused' | 'session_window_start' | 'session_window_end' | 'session_window_status' | 'credentials' | 'extra'>): string => {
   if (account.platform === 'openai') return buildOpenAIUsageRefreshKey(account)
 
   const isClaude = account.platform === 'anthropic' && (account.type === 'oauth' || account.type === 'setup-token')
   if (!isClaude && account.platform !== 'gemini') return ''
 
   const extra = account.extra ?? {}
+  const credentials = account.credentials ?? {}
   return serializeSnapshotRefreshValue([
     account.id,
     account.platform,
@@ -94,6 +95,12 @@ export const buildAccountUsageRefreshKey = (account: Pick<Account, 'id' | 'platf
       extra.passive_usage_7d_reset ?? null,
       extra.passive_usage_7d_oi_utilization ?? null,
       extra.passive_usage_7d_oi_reset ?? null
-    ] : [])
+    ] : [
+      // Gemini 配额由授权模式与等级共同决定，旧账号还会根据项目 ID 识别授权模式。
+      credentials.oauth_type ?? null,
+      credentials.project_id ?? null,
+      credentials.tier_id ?? null,
+      credentials.base_url ?? null
+    ])
   ])
 }

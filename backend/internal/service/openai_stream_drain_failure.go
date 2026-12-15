@@ -12,7 +12,7 @@ import (
 // 已确认的显式流失败须落入 Ops；正常连接与断连排水均由流函数退出时调用一次。
 // 仅补充失败归属和流失败标记，不重新执行账号健康副作用或用量结算。
 // @project-doc docs/operations/ops_monitoring_and_alerting.md#ops_signal_pipeline
-func (s *OpenAIGatewayService) recordOpenAIStreamDrainFailure(c *gin.Context, account *Account, passthrough bool, requestID string, payload []byte, message string) {
+func (s *OpenAIGatewayService) recordOpenAIStreamDrainFailure(c *gin.Context, account *Account, passthrough bool, requestID string, payload []byte, message string, afterOutput bool) {
 	if len(payload) == 0 {
 		return
 	}
@@ -20,7 +20,11 @@ func (s *OpenAIGatewayService) recordOpenAIStreamDrainFailure(c *gin.Context, ac
 	if hit, _, _ := detectOpenAICyberPolicy(payload); hit {
 		return
 	}
-	message = s.recordOpenAIStreamUpstreamError(c, account, passthrough, requestID, "stream_error", payload, message)
+	kind := "stream_error"
+	if afterOutput {
+		kind = openAIStreamFailedAfterOutputKind
+	}
+	message = s.recordOpenAIStreamUpstreamError(c, account, passthrough, requestID, kind, payload, message)
 	status := openAIStreamFailureStatus(payload, message)
 	MarkOpsStreamFailure(c, "upstream_error", "", message, status)
 }

@@ -648,11 +648,18 @@ func (s *CRSSyncService) SyncFromCRS(ctx context.Context, input SyncFromCRSInput
 		if existing != nil {
 			existingExtra = existing.Extra
 		}
-		extra = mergeMap(existingExtra, extra)
-		DiscardDeprecatedAccountExtra(extra)
+		extra, err = mergeCRSOpenAIExtra(existingExtra, extra)
+		if err != nil {
+			item.Action = "failed"
+			item.Error = err.Error()
+			result.Failed++
+			result.Items = append(result.Items, item)
+			continue
+		}
 		if existing != nil {
 			credentials = mergeMap(existing.Credentials, credentials)
 		}
+		delete(extra, OpenAIIgnoreDefaultServiceTierDowngradeExtraKey)
 		reconcileCRSOllamaCloudUsageExtra(existing, PlatformOpenAI, AccountTypeOAuth, credentials, extra)
 
 		if existing == nil {
@@ -793,10 +800,23 @@ func (s *CRSSyncService) SyncFromCRS(ctx context.Context, input SyncFromCRSInput
 		if existing != nil {
 			existingExtra = existing.Extra
 		}
-		extra = mergeMap(existingExtra, extra)
-		DiscardDeprecatedAccountExtra(extra)
+		_, explicitTier := extra[OpenAIIgnoreDefaultServiceTierDowngradeExtraKey]
+		extra, err = mergeCRSOpenAIExtra(existingExtra, extra)
+		if err != nil {
+			item.Action = "failed"
+			item.Error = err.Error()
+			result.Failed++
+			result.Items = append(result.Items, item)
+			continue
+		}
 		if existing != nil {
 			credentials = mergeMap(existing.Credentials, credentials)
+		}
+		// 仅接受显式开启的自定义中转。更换地址且未明确指定时清除旧配置。
+		baseURL, _ := credentials["base_url"].(string)
+		if extra[OpenAIIgnoreDefaultServiceTierDowngradeExtraKey] != true || !isCustomOpenAITierEndpoint(baseURL) ||
+			(!explicitTier && existing != nil && existing.GetCredential("base_url") != baseURL) {
+			delete(extra, OpenAIIgnoreDefaultServiceTierDowngradeExtraKey)
 		}
 		reconcileCRSOllamaCloudUsageExtra(existing, PlatformOpenAI, AccountTypeAPIKey, credentials, extra)
 
@@ -1129,6 +1149,18 @@ func (s *CRSSyncService) SyncFromCRS(ctx context.Context, input SyncFromCRSInput
 	}
 
 	return result, nil
+}
+
+// CRS 的两类 OpenAI 账号都要先校验传入类型，再按凭据种类和地址决定是否保留计费例外。
+func mergeCRSOpenAIExtra(existing, updates map[string]any) (map[string]any, error) {
+	extra := mergeMap(existing, updates)
+	DiscardDeprecatedAccountExtra(extra)
+	if raw, present := extra[OpenAIIgnoreDefaultServiceTierDowngradeExtraKey]; present {
+		if _, ok := raw.(bool); !ok {
+			return nil, fmt.Errorf("%s must be a boolean", OpenAIIgnoreDefaultServiceTierDowngradeExtraKey)
+		}
+	}
+	return extra, nil
 }
 
 func mergeMap(existing map[string]any, updates map[string]any) map[string]any {

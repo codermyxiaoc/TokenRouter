@@ -17,6 +17,8 @@ import (
 type openAIImagesForceResponsesContextKey struct{}
 
 // 原生端点明确不可用后的单次旧协议回退；旧 Responses 测试也用此标记隔离两条通道。
+type openAIImagesForceUnifiedGenerationsContextKey struct{}
+
 func withOpenAIImagesForceResponses(ctx context.Context) context.Context {
 	return context.WithValue(ctx, openAIImagesForceResponsesContextKey{}, true)
 }
@@ -29,12 +31,32 @@ func isOpenAIImagesForceResponses(ctx context.Context) bool {
 	return forced
 }
 
+// 仅用于已明确拒绝编辑端点的兼容回退。
+func withOpenAIImagesForceUnifiedGenerations(ctx context.Context) context.Context {
+	return context.WithValue(ctx, openAIImagesForceUnifiedGenerationsContextKey{}, true)
+}
+
+func isOpenAIImagesForceUnifiedGenerations(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	forced, _ := ctx.Value(openAIImagesForceUnifiedGenerationsContextKey{}).(bool)
+	return forced
+}
+
+func isGPTImage26Model(model string) bool {
+	normalized := strings.ToLower(strings.TrimSpace(model))
+	return normalized == "gpt-image-2.6" || strings.HasPrefix(normalized, "gpt-image-2.6-")
+}
+
 // @project-doc docs/interfaces/openai_upstream.md#codex_native_images
-// 显式列出已接入的模型，不把未来模型或未知快照自动送到直调端点。
+// 2.6 系列及显式列出的旧型号使用直调端点。
 func usesCodexDirectImages(model string) bool {
+	if isGPTImage26Model(model) {
+		return true
+	}
 	switch strings.TrimSpace(model) {
 	case "gpt-image-1.5", "gpt-image-2",
-		"gpt-image-2.6-flare", "gpt-image-2.6-sunburst",
 		"gpt-image-2.5-flare", "gpt-image-2.5-sunburst",
 		"gpt-image-2.5-flare-2026-09-08", "gpt-image-2.5-sunburst-2026-09-08":
 		return true
@@ -46,16 +68,15 @@ func usesCodexDirectImages(model string) bool {
 // requiresCodexDirectImages 标记只能走原生 Images 端点的模型：Responses 桥接会把
 // image_generation 绑定到内部模型，无法保留所请求的 2.6 模型，因此不回退。
 func requiresCodexDirectImages(model string) bool {
-	switch strings.TrimSpace(model) {
-	case "gpt-image-2.6-flare", "gpt-image-2.6-sunburst":
-		return true
-	default:
-		return false
-	}
+	return isGPTImage26Model(model)
 }
 
 // 正式转发与后台测试共用同一份端点选择和请求构造。
 func buildOpenAIImagesOAuthPayload(parsed *OpenAIImagesRequest, model string) ([]byte, string, error) {
+	return buildOpenAIImagesOAuthPayloadForContext(context.Background(), parsed, model)
+}
+
+func buildOpenAIImagesOAuthPayloadForContext(ctx context.Context, parsed *OpenAIImagesRequest, model string) ([]byte, string, error) {
 	if parsed == nil {
 		return nil, "", fmt.Errorf("parsed images request is required")
 	}
@@ -113,8 +134,10 @@ func buildOpenAIImagesOAuthPayload(parsed *OpenAIImagesRequest, model string) ([
 	}
 
 	endpoint := "/images/generations"
-	if parsed.IsEdits() {
+	if parsed.IsEdits() && !isOpenAIImagesForceUnifiedGenerations(ctx) {
 		endpoint = "/images/edits"
+	}
+	if parsed.IsEdits() || parsed.HasImageInputs() {
 		images := make([]map[string]string, 0, len(parsed.InputImageURLs)+len(parsed.Uploads))
 		for _, imageURL := range parsed.InputImageURLs {
 			if imageURL = strings.TrimSpace(imageURL); imageURL != "" {

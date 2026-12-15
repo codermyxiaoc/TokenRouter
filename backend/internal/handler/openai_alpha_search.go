@@ -192,7 +192,9 @@ func (h *OpenAIGatewayHandler) AlphaSearch(c *gin.Context) {
 			return
 		}
 
-		h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, requestedModel, false, result), false, nil, err)
+		if failoverErr.Reason != service.OpenAIAlphaSearchRejectedReason {
+			h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, requestedModel, false, result), false, nil, err)
+		}
 		if c.Writer.Size() != writerSizeBeforeForward {
 			h.handleFailoverExhausted(c, failoverErr, true)
 			return
@@ -209,13 +211,15 @@ func (h *OpenAIGatewayHandler) AlphaSearch(c *gin.Context) {
 			if sameAccountRetryAllowed(failoverErr, sameAccountRetryCount[account.ID], retryLimit) {
 				sameAccountRetryCount[account.ID]++
 				retryDelay := sameAccountRetryDelayFor(failoverErr, sameAccountRetryCount[account.ID])
-				reqLog.Warn("openai_alpha_search.same_account_retry",
+				retryFields := appendUpstreamRetryAfterField([]zap.Field{
 					zap.Int64("account_id", account.ID),
 					zap.Int("upstream_status", failoverErr.StatusCode),
-					zap.Int("retry_limit", retryLimit),
+					zap.Int("retry_limit", sameAccountRetryLogLimit(failoverErr, retryLimit)),
 					zap.Int("retry_count", sameAccountRetryCount[account.ID]),
 					zap.Duration("retry_delay", retryDelay),
-				)
+					zap.Duration("retry_budget_remaining", sameAccountRetryBudgetRemaining(failoverErr)),
+				}, failoverErr)
+				reqLog.Warn("openai_alpha_search.same_account_retry", retryFields...)
 				select {
 				case <-c.Request.Context().Done():
 					return
@@ -236,12 +240,13 @@ func (h *OpenAIGatewayHandler) AlphaSearch(c *gin.Context) {
 			h.handleFailoverExhausted(c, failoverErr, false)
 			return
 		}
-		reqLog.Warn("openai_alpha_search.upstream_failover_switching",
+		switchFields := appendUpstreamRetryAfterField([]zap.Field{
 			zap.Int64("account_id", account.ID),
 			zap.Int("upstream_status", failoverErr.StatusCode),
 			zap.Int("switch_count", switchCount),
 			zap.Int("max_switches", maxAccountSwitches),
-		)
+		}, failoverErr)
+		reqLog.Warn("openai_alpha_search.upstream_failover_switching", switchFields...)
 	}
 }
 

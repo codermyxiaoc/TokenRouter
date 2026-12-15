@@ -6,7 +6,7 @@
 
 - [账号与凭据](#账号与凭据)：修改 OAuth 导入、刷新或账号资格时读取。
 - [专用端点](#专用端点)：修改强制平台路由时读取。
-- [协议适配](#协议适配)：修改 Claude/Gemini/OpenAI 转换时读取。
+- [协议适配](#antigravity_protocol_dispatch)：修改 Claude/Gemini/OpenAI 转换时读取。
 - [混合调度](#混合调度)：修改与 Anthropic/Gemini 分组共用账号时读取。
 - [模型与额度](#模型与额度)：修改可见模型、配额或价格归属时读取。
 - [失败与恢复](#失败与恢复)：修改限流、重试、切换或凭据错误时读取。
@@ -44,6 +44,7 @@ Claude Code 可把 base URL 指向部署地址的 `/antigravity`，认证值仍�
 
 专用路由仍执行请求体限制、client request ID、Ops error logger、endpoint 归一化、分组和订阅/余额准入。强制平台只限制候选账号，不能绕过 Key、团队、分组或模型权限。
 
+<a id="antigravity_protocol_dispatch"></a>
 ## 协议适配
 
 Antigravity 分组支持 Messages、Responses、Chat 和 Gemini GenerateContent，新建时默认启用 Messages 与 Gemini GenerateContent；四项都可关闭，迁移前已有分组启用四项。通用入口和 `/antigravity/*` 别名都按最终分组执行对应协议门禁；Gemini 模型列表 GET 不受生成协议开关影响。
@@ -51,6 +52,10 @@ Antigravity 分组支持 Messages、Responses、Chat 和 Gemini GenerateContent�
 Anthropic Messages 经过 Antigravity request transformer 生成上游 Gemini/内部请求形状，响应和 SSE 再恢复为 Anthropic 协议。工具定义、tool choice、thinking、缓存断点、图片输入、token 用量和停止原因都需要双向转换；schema cleaner 会移除上游不接受的 JSON Schema 表达。
 
 转换 system 指令时，字符串或文本块开头的 `x-anthropic-billing-header:` 元数据行会被移除，后续真实指令继续保留；正文中间的同名文本不作为元数据清理。该规则只作用于 Antigravity 转换，原生 Anthropic 的计费指纹同步仍遵守其独立契约。
+
+Antigravity 只规范化系统文本块开头固定的 Claude Agent SDK、Claude Code 或无版本号的 `You are Codex, a coding agent.` 身份句。Chat 与 Responses 在合并 `instructions`、`system` 和 `developer` 文本之前逐块处理，后续指令、用户正文及工具描述不受影响。
+
+Claude Messages 转换会把首次模型回复前的 `system` 消息合入 `systemInstruction`。后续系统通知以 `<system-reminder>` 留在所在用户轮次，出现在工具调用与结果之间的通知等到结果之后再追加，末尾未配对的通知另起用户轮次。这样新增通知不会改写历史前缀。同一消息中的并行工具结果连续排列，目标为 Gemini 3 及以上时，工具返回的 base64 媒体附在对应 `functionResponse.parts` 内，其它目标把媒体放在整批结果之后。转换器仅在分组开启 `mcp_xml_inject` 且存在 MCP 工具时附加 XML 调用说明。
 
 通用 OpenAI Chat Completions 和 Responses 在选到原生 Antigravity OAuth 账号时走兼容适配器：
 
@@ -67,11 +72,11 @@ Chat Completions / Responses
 
 Gemini 原生请求的结构化输出：Antigravity 上游接受 `generationConfig.responseJsonSchema`（含 snake_case 写法）但静默忽略，只有 `responseSchema` 生效；@ai-sdk/google 等客户端只发送前者。清理请求时把它改写为经过 Schema 清洗的 `responseSchema`，已有 `responseSchema` 时以其为准，未携带任何 Schema 的请求原样转发。
 
-工具结果中的 base64 图片/文档保留为函数响应之后的多模态 parts。Gemini 非流聚合保留每一类 part，包括 functionCall 和 thoughtSignature；末尾空文本不能覆盖已有工具调用或签名。函数后续轮次补齐所需签名时仍保留函数响应中的图片。
+Chat 和 Responses 映射到 Gemini 的流式请求默认按思考配置请求摘要。将 `gateway.antigravity_gemini_omit_include_thoughts` 设为 `true` 后省略 `includeThoughts`，由上游决定是否提供摘要，不改变模型档位。Gemini 非流聚合保留每一类 part，包括 functionCall 和 thoughtSignature，末尾空文本不能覆盖已有工具调用或签名。函数后续轮次补齐所需签名时仍保留函数响应中的图片。
 
 每次 failover attempt 都必须从原始请求重新转换，并刷新工具名回程映射。流开始后遵守共同不可切换边界。Gemini v1beta 专用入口保持 Google 错误/流形状，不经过 OpenAI envelope。
 
-Gemini 原生 SSE 转发会拆开上游包装并重新写出 data 帧分隔，因此不再重复转发上游空分隔行；LF 和 CRLF 输入都只生成一次帧分隔。普通客户端仍可收到网关的空闲注释心跳；`User-Agent` 或 `X-Goog-Api-Client` 识别为 `google-genai-sdk` 且使用 `gl-go` 或 `gl-python` 时，网关关闭本地产生的注释心跳，并过滤上游注释行，避免这类 SDK 将 `:` 判定为非法流块。该兼容处理不改写正常 data 事件，也不改变普通客户端的注释转发。
+Gemini 原生 SSE 转发会拆开上游包装并重新写出 data 帧分隔，LF 和 CRLF 输入都只生成一次帧分隔。网关从 `User-Agent` 或 `X-Goog-Api-Client` 识别 `google-genai-sdk`，对 Go、Python 和低于 1.32.0 的 Node.js SDK 关闭本地注释心跳并过滤上游注释行。新版或无法判断版本的 Node.js SDK 和普通客户端保持原有心跳行为。该兼容处理不改写正常 data 事件。
 
 兼容层把 Chat 请求中的正数 `max_completion_tokens`（缺省时使用 `max_tokens`）在转换为 Anthropic 请求前封顶为 64000；零、负数或缺省值不会覆盖转换器已有的默认上限，避免超大客户端参数被上游拒绝。
 
@@ -88,13 +93,17 @@ Antigravity 账号 `extra.mixed_scheduling` 为布尔 `true` 时，可以作为 
 
 账号的混合调度状态或分组关系变化后要重建原生平台和 Antigravity 相关调度快照，清理旧粘性状态。Anthropic 与 Antigravity Claude 不能在同一显式会话里无约束切换；会话隔离、粘性和缓存计费规则用于防止上下文跨账号语义漂移。
 
-Gemini 混合分组的账号目录纳入开启混合调度的 Antigravity 账号，但只展示其 Gemini 模型，不混入 Claude 模型。Antigravity 系统提示只规范化开头固定的 Claude Agent SDK/Claude Code 身份句，不重写用户正文；tuple schema 的 `prefixItems` 被转换为 Gemini 支持的 `items`，并递归规范化对象属性、联合类型和数组。
+Gemini 混合分组的账号目录纳入开启混合调度的 Antigravity 账号，但只展示其 Gemini 模型，不混入 Claude 模型。tuple schema 的 `prefixItems` 被转换为 Gemini 支持的 `items`，并递归规范化对象属性、联合类型和数组。
 
 客户端函数工具与内置搜索/执行工具混合时，只保留客户端函数，移除不兼容的内置工具；纯搜索请求仍保留搜索能力。兼容入口不因已经移除的搜索工具再切换搜索 fallback 模型。本次工具清理步骤保留收到的未知字段和数字精度；没有混合冲突时该步骤原样返回。这不是整条原生转换链均不重新编码的承诺。
 
 ## 模型与额度
 
 账号配额读取与实际转发使用相同的生产或 daily 端点，并遵循同一环境变量覆盖。一次请求连续从多个账号收到缺少原因和重置时间的 429 时，仅第一个账号进入冷却。含明确限流详情的响应仍按账号处理。
+
+Compose 的默认、local、standalone 和 dev 变体都透传 `GATEWAY_ANTIGRAVITY_FORWARD_BASE_URL` 与 `GATEWAY_ANTIGRAVITY_FALLBACK_COOLDOWN_SECONDS`。前者覆盖上游地址，后者为正数时按秒覆盖无重置时间的 429 兜底冷却。
+
+管理端渠道定价同步在 Anthropic 目录基础上，额外列出价格目录和 Antigravity 默认映射同时收录的 `gemini-*` 型号。此补充只用于 Antigravity 渠道，不会扩大普通 Anthropic 渠道范围。模型配额和汇总窗口的利用率保留小数。
 
 后台批量编辑继续用 `model_mapping` 同时保存 Antigravity 白名单自映射和显式别名。保存合并两个编辑页的内容，不因当前选中的页签丢失另一类规则；精确白名单与同来源的非自映射冲突时拒绝保存，要求管理员先处理冲突。普通账号继续使用独立 `model_whitelist`，不套用该同名限制。
 
@@ -117,12 +126,14 @@ Argon 及 Claude 5.5 high/medium/low 档位加入本地目录。Claude 5.5 档�
 流式计量遇到空 `usageMetadata` 或只有总计的心跳时保留此前的输入、输出与缓存累计值；有明确分项的快照（包括显式零值）按最新值替换，不逐帧累加。
 
 
-- 短 `RetryInfo` 可以在同账号做一次受限等待；长模型限流标记模型/账号并请求调度层切换。
+- 短 `RetryInfo` 可以在同账号做一次受限等待。429 同时提供有效 `Retry-After` 和正文重置时间时取较晚值，重试后按末次限流响应决定冷却。明确 `QUOTA_EXHAUSTED` 且未由积分路径接管时直接冷却并换号，不继续同号退避。签名或预算修正重试遇到换号信号也交给调度层处理。
 - 单账号模式允许有总等待上限的退避重试，多账号模式优先切换；Context 取消立即停止。
 - `MODEL_CAPACITY_EXHAUSTED` 被视为共享模型容量，使用全局去重和有界重试，不能通过快速轮换账号放大上游压力。
 - 粘性会话切换账号时可把普通输入按 cache-read 计费，反映缓存失效；该标志必须进入结算输入。
 - OAuth credential 被刷新后仍遭拒绝时返回要求重新授权并检查 project ID 的脱敏提示，同时把账号标记为可恢复错误。
 - 只有白名单中的安全上游提示可以透传；响应体日志受开关、字节上限和脱敏约束。
+
+配额查询将访问令牌已过期标为 `access_token_expired`，上游 401 标为 `unauthenticated`。判断过期时计入 OAuth 凭据预留的五分钟刷新时间。只有缺少刷新令牌或已有明确刷新授权失效等证据时才提示重新授权，单次 401 不足以判定刷新授权失效。凭据更新后可重新读取配额，403 验证限制和 429 限流单独处理。
 
 Gemini 原生错误响应统一构造 `application/json` 的 code/status/message，移除 details 等内部结构。message 会清理 GCP 项目标识、服务账号邮箱、敏感查询参数等身份信息；原始上游正文只留给受控的内部错误策略与诊断，不直接返回客户端。
 

@@ -14,38 +14,45 @@ import (
 
 // 显式管理员意图与读取时的账号快照分开传递，避免旧表单覆盖后台同步结果。
 type upstreamBillingEditContextKey struct{}
-type upstreamBillingEdit struct {
-	probeEnabled    *bool
-	rateSyncEnabled *bool
-	rateMultiplier  *float64
-}
 
 // UpdateWithAccountBillingSettings 将账号编辑、开关联动与倍率保护放入同一行锁事务。
-func (r *accountRepository) UpdateWithAccountBillingSettings(ctx context.Context, account *service.Account, probeEnabled, rateSyncEnabled *bool, rateMultiplier *float64) error {
-	ctx = context.WithValue(ctx, upstreamBillingEditContextKey{}, upstreamBillingEdit{probeEnabled, rateSyncEnabled, rateMultiplier})
+func (r *accountRepository) UpdateWithAccountBillingSettings(ctx context.Context, account *service.Account, edit service.AccountBillingSettingsUpdate) error {
+	ctx = context.WithValue(ctx, upstreamBillingEditContextKey{}, edit)
 	return r.updateAccount(ctx, account)
 }
 
 // mergeLockedUpstreamBillingSettings 始终以锁定行中的系统状态为准，不信任表单回传快照。
-func mergeLockedUpstreamBillingSettings(ctx context.Context, account *service.Account, extra map[string]any, identityUnchanged bool, probeJSON, syncJSON, snapshotJSON []byte, currentRate float64) error {
-	for _, key := range []string{service.UpstreamBillingProbeEnabledExtraKey, service.UpstreamBillingRateSyncEnabledExtraKey, service.UpstreamBillingProbeExtraKey} {
+func mergeLockedUpstreamBillingSettings(ctx context.Context, account *service.Account, extra map[string]any, identityUnchanged bool, probeJSON, syncJSON, groupJSON, snapshotJSON []byte, currentRate float64, currentName string, currentNotes *string) error {
+	for _, key := range []string{service.UpstreamBillingProbeEnabledExtraKey, service.UpstreamBillingRateSyncEnabledExtraKey, service.UpstreamBillingGroupSyncEnabledExtraKey, service.UpstreamBillingProbeExtraKey} {
 		delete(extra, key)
 	}
-	edit, explicit := ctx.Value(upstreamBillingEditContextKey{}).(upstreamBillingEdit)
+	edit, explicit := ctx.Value(upstreamBillingEditContextKey{}).(service.AccountBillingSettingsUpdate)
 	if !service.IsUpstreamBillingProbeIdentity(account.Platform, account.Type) {
 		return nil
 	}
-	var probeEnabled, syncEnabled bool
+	if explicit {
+		if !edit.SetName {
+			account.Name = currentName
+		}
+		if !edit.SetNotes {
+			account.Notes = currentNotes
+		}
+	}
+	var probeEnabled, syncEnabled, groupEnabled bool
+	_ = json.Unmarshal(groupJSON, &groupEnabled)
+	if edit.GroupSyncEnabled != nil {
+		groupEnabled = *edit.GroupSyncEnabled
+	}
 	_ = json.Unmarshal(probeJSON, &probeEnabled)
 	_ = json.Unmarshal(syncJSON, &syncEnabled)
 	wasSyncEnabled := probeEnabled && syncEnabled
-	if edit.probeEnabled != nil {
-		probeEnabled = *edit.probeEnabled
+	if edit.ProbeEnabled != nil {
+		probeEnabled = *edit.ProbeEnabled
 	}
-	if edit.rateSyncEnabled != nil {
-		syncEnabled = *edit.rateSyncEnabled
+	if edit.RateSyncEnabled != nil {
+		syncEnabled = *edit.RateSyncEnabled
 		if syncEnabled {
-			if edit.probeEnabled != nil && !*edit.probeEnabled {
+			if edit.ProbeEnabled != nil && !*edit.ProbeEnabled {
 				return service.ErrUpstreamBillingProbeAccountInvalid
 			}
 			probeEnabled = true
@@ -53,25 +60,29 @@ func mergeLockedUpstreamBillingSettings(ctx context.Context, account *service.Ac
 	}
 	if !probeEnabled {
 		syncEnabled = false
+		groupEnabled = false
 	}
-	if len(probeJSON) > 0 || edit.probeEnabled != nil || (edit.rateSyncEnabled != nil && *edit.rateSyncEnabled) {
+	if len(probeJSON) > 0 || edit.ProbeEnabled != nil || (edit.RateSyncEnabled != nil && *edit.RateSyncEnabled) {
 		extra[service.UpstreamBillingProbeEnabledExtraKey] = probeEnabled
 	}
-	if len(syncJSON) > 0 || edit.rateSyncEnabled != nil {
+	if len(syncJSON) > 0 || edit.RateSyncEnabled != nil {
 		extra[service.UpstreamBillingRateSyncEnabledExtraKey] = syncEnabled
 	}
-	if identityUnchanged && !(edit.probeEnabled != nil && !*edit.probeEnabled) {
+	if len(groupJSON) > 0 || edit.GroupSyncEnabled != nil {
+		extra[service.UpstreamBillingGroupSyncEnabledExtraKey] = groupEnabled
+	}
+	if identityUnchanged && !(edit.ProbeEnabled != nil && !*edit.ProbeEnabled) {
 		if snapshot, ok, err := decodeAccountExtraJSON(snapshotJSON); err != nil {
 			return err
 		} else if ok {
 			extra[service.UpstreamBillingProbeExtraKey] = snapshot
 		}
 	}
-	if explicit && edit.rateMultiplier != nil {
-		if syncEnabled && *edit.rateMultiplier != currentRate {
+	if explicit && edit.RateMultiplier != nil {
+		if syncEnabled && *edit.RateMultiplier != currentRate {
 			return service.ErrUpstreamBillingRateSyncConflict
 		}
-		account.RateMultiplier = edit.rateMultiplier
+		account.RateMultiplier = edit.RateMultiplier
 	} else if explicit || wasSyncEnabled || syncEnabled {
 		// 未提交手动倍率时，保存其他字段不得将旧读取值写回覆盖已同步的倍率。
 		account.RateMultiplier = &currentRate
@@ -83,6 +94,7 @@ func mergeLockedUpstreamBillingSettings(ctx context.Context, account *service.Ac
 func normalizeUpstreamBillingExtraPatch(updates map[string]any) {
 	if enabled, ok := updates[service.UpstreamBillingProbeEnabledExtraKey].(bool); ok && !enabled {
 		updates[service.UpstreamBillingRateSyncEnabledExtraKey] = false
+		updates[service.UpstreamBillingGroupSyncEnabledExtraKey] = false
 		updates[service.UpstreamBillingProbeExtraKey] = nil
 		return
 	}
@@ -139,6 +151,7 @@ func (r *accountRepository) UpdateUpstreamBillingProbeSnapshot(
 	account *service.Account,
 	snapshot *service.UpstreamBillingProbeSnapshot,
 	rateMultiplier *float64,
+	group service.BillingGroupInfo,
 ) error {
 	if account == nil || snapshot == nil {
 		return service.ErrAccountNilInput
@@ -148,18 +161,19 @@ func (r *accountRepository) UpdateUpstreamBillingProbeSnapshot(
 	}
 	if snapshot.Status != service.UpstreamBillingProbeStatusOK {
 		rateMultiplier = nil
+		group = service.BillingGroupInfo{}
 	}
 	if dbent.TxFromContext(ctx) == nil {
 		tx, err := r.client.Tx(ctx)
 		if errors.Is(err, dbent.ErrTxStarted) {
-			return r.updateUpstreamBillingProbeSnapshotInTx(ctx, account, snapshot, rateMultiplier)
+			return r.updateUpstreamBillingProbeSnapshotInTx(ctx, account, snapshot, rateMultiplier, group)
 		}
 		if err != nil {
 			return err
 		}
 		defer func() { _ = tx.Rollback() }()
 
-		if err := r.updateUpstreamBillingProbeSnapshotInTx(dbent.NewTxContext(ctx, tx), account, snapshot, rateMultiplier); err != nil {
+		if err := r.updateUpstreamBillingProbeSnapshotInTx(dbent.NewTxContext(ctx, tx), account, snapshot, rateMultiplier, group); err != nil {
 			return err
 		}
 		if err := tx.Commit(); err != nil {
@@ -168,7 +182,7 @@ func (r *accountRepository) UpdateUpstreamBillingProbeSnapshot(
 		r.syncSchedulerAccountSnapshot(ctx, account.ID)
 		return nil
 	}
-	return r.updateUpstreamBillingProbeSnapshotInTx(ctx, account, snapshot, rateMultiplier)
+	return r.updateUpstreamBillingProbeSnapshotInTx(ctx, account, snapshot, rateMultiplier, group)
 }
 
 func (r *accountRepository) updateUpstreamBillingProbeSnapshotInTx(
@@ -176,6 +190,7 @@ func (r *accountRepository) updateUpstreamBillingProbeSnapshotInTx(
 	account *service.Account,
 	snapshot *service.UpstreamBillingProbeSnapshot,
 	rateMultiplier *float64,
+	group service.BillingGroupInfo,
 ) error {
 	payload, err := json.Marshal(map[string]any{service.UpstreamBillingProbeExtraKey: snapshot})
 	if err != nil {
@@ -236,7 +251,11 @@ func (r *accountRepository) updateUpstreamBillingProbeSnapshotInTx(
 				THEN $10::numeric
 				ELSE rate_multiplier
 			END,
-			updated_at = NOW()
+			name = CASE WHEN extra @> '{"upstream_billing_group_sync_enabled": true, "upstream_billing_probe_enabled": true}'::jsonb AND name = $15
+                THEN COALESCE(NULLIF($13::text, ''), name) ELSE name END,
+            notes = CASE WHEN extra @> '{"upstream_billing_group_sync_enabled": true, "upstream_billing_probe_enabled": true}'::jsonb AND notes IS NOT DISTINCT FROM $16::text
+                THEN COALESCE(NULLIF($14::text, ''), notes) ELSE notes END,
+            updated_at = NOW()
 		WHERE id = $2
 			AND platform = $3
 			AND type = $4
@@ -250,7 +269,7 @@ func (r *accountRepository) updateUpstreamBillingProbeSnapshotInTx(
 			AND extra -> 'tls_fingerprint_profile_id' IS NOT DISTINCT FROM $12::jsonb -> 'tls_fingerprint_profile_id'
 			AND extra -> 'tls_fingerprint_router_id' IS NOT DISTINCT FROM $12::jsonb -> 'tls_fingerprint_router_id'
 			AND deleted_at IS NULL
-	`, string(payload), account.ID, account.Platform, account.Type, string(credentials), proxyID, string(expectedSnapshotJSON), string(expectedEnabledJSON), string(expectedRateSyncEnabledJSON), rateMultiplier, account.RateMultiplier, string(accountExtra))
+	`, string(payload), account.ID, account.Platform, account.Type, string(credentials), proxyID, string(expectedSnapshotJSON), string(expectedEnabledJSON), string(expectedRateSyncEnabledJSON), rateMultiplier, account.RateMultiplier, string(accountExtra), group.Name, group.Description, account.Name, account.Notes)
 	if err != nil {
 		return err
 	}

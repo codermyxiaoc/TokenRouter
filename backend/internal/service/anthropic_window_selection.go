@@ -5,7 +5,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/TokenFlux/TokenRouter/internal/config"
 	"github.com/TokenFlux/TokenRouter/internal/pkg/ctxkey"
 )
 
@@ -19,7 +18,7 @@ func (s *GatewayService) anthropicWindowAccounts(accounts []Account, platform st
 	if platform != PlatformAnthropic {
 		return nil
 	}
-	ungroupedOnly := groupID == nil && (s.cfg == nil || s.cfg.RunMode != config.RunModeSimple)
+	ungroupedOnly := groupID == nil && !s.cfg.UsesSharedSimpleModePool()
 	var scopes []anthropicWindowAccount
 	for i := range accounts {
 		a := &accounts[i]
@@ -102,7 +101,7 @@ func (s *GatewayService) loadAnthropicWindowSelection(ctx context.Context, group
 	queryGroup := int64(AccountListGroupUngrouped)
 	if group != nil {
 		queryGroup = group.ID
-	} else if s.cfg != nil && s.cfg.RunMode == config.RunModeSimple {
+	} else if s.cfg.UsesSharedSimpleModePool() {
 		queryGroup = 0
 	}
 	accounts, err := s.accountRepo.ListAllWithFilters(ctx, PlatformAnthropic, "", "", "", queryGroup, "")

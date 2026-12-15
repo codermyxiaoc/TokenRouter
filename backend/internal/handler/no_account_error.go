@@ -24,6 +24,8 @@ type noAccountErrorClassification struct {
 	ErrType       string
 	Message       string
 	ModelNotFound bool // true 表示本次应返回 404 model_not_found
+	// 记录所有合格账号中最早可恢复的秒数。
+	RetryAfterSeconds int
 }
 
 var selectionModelRateLimitedPattern = regexp.MustCompile(`(?:model_rate_limited|rate_limited)=(\d+)`)
@@ -60,9 +62,10 @@ func classifySelectionFailureError(err error, fallback noAccountErrorClassificat
 		return fallback
 	}
 	return noAccountErrorClassification{
-		Status:  http.StatusTooManyRequests,
-		ErrType: "rate_limit_error",
-		Message: "All available accounts are currently rate-limited. Please retry later.",
+		Status:            http.StatusTooManyRequests,
+		ErrType:           "rate_limit_error",
+		Message:           "All available accounts are currently rate-limited. Please retry later.",
+		RetryAfterSeconds: fallback.RetryAfterSeconds,
 	}
 }
 
@@ -115,6 +118,7 @@ func classifyNoAccountError(
 			ModelNotFound: true,
 		}
 	}
+	fallback.RetryAfterSeconds = result.RetryAfterSeconds
 	return fallback
 }
 
@@ -132,10 +136,22 @@ func classifyNoAccountErrorFromGin(
 		ctx = c.Request.Context()
 	}
 	classification := classifyNoAccountError(ctx, diag, apiKey, routingModel, displayModel, platform)
+	classification.applyRetryAfter(c)
 	if classification.ModelNotFound {
 		service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalModelConfiguration)
 	}
 	return classification
+}
+
+// 仅在适用的临时失败上返回调度计算的等待时间。
+func (classification noAccountErrorClassification) applyRetryAfter(c *gin.Context) {
+	if c == nil || classification.RetryAfterSeconds <= 0 {
+		return
+	}
+	switch classification.Status {
+	case http.StatusTooManyRequests, http.StatusServiceUnavailable, 529:
+		c.Header("Retry-After", strconv.Itoa(classification.RetryAfterSeconds))
+	}
 }
 
 // classifyOpenAICompatibleNoAccountErrorFromGin 按 API Key 分组平台诊断 OpenAI 兼容请求。

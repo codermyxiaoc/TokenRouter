@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	mathrand "math/rand"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -104,7 +105,7 @@ func (s *GatewayService) SelectAccountForModelWithExclusions(ctx context.Context
 		if err != nil {
 			return nil, err
 		}
-		return s.hydrateSelectedAccount(ctx, account)
+		return s.hydrateSelectedAccount(ctx, groupID, account)
 	}
 
 	// antigravity 分组、强制平台模式或无分组使用单平台选择
@@ -113,7 +114,7 @@ func (s *GatewayService) SelectAccountForModelWithExclusions(ctx context.Context
 	if err != nil {
 		return nil, err
 	}
-	return s.hydrateSelectedAccount(ctx, account)
+	return s.hydrateSelectedAccount(ctx, groupID, account)
 }
 
 // SelectAccountWithLoadAwareness selects account with load-awareness and wait plan.
@@ -224,7 +225,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 					localExcluded[account.ID] = struct{}{}
 					continue
 				}
-				return s.newSelectionResult(ctx, account, true, result.ReleaseFunc, nil)
+				return s.newSelectionResult(ctx, groupID, account, true, result.ReleaseFunc, nil)
 			}
 
 			if !s.checkAndRegisterSession(ctx, account, sessionHash) {
@@ -235,7 +236,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 			if stickyAccountID > 0 && stickyAccountID == account.ID && s.concurrencyService != nil {
 				waitingCount, _ := s.concurrencyService.GetAccountWaitingCount(ctx, account.ID)
 				if waitingCount < cfg.StickySessionMaxWaiting {
-					return s.newSelectionResult(ctx, account, false, nil, &AccountWaitPlan{
+					return s.newSelectionResult(ctx, groupID, account, false, nil, &AccountWaitPlan{
 						AccountID:      account.ID,
 						MaxConcurrency: account.Concurrency,
 						Timeout:        cfg.StickySessionWaitTimeout,
@@ -243,7 +244,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 					})
 				}
 			}
-			return s.newSelectionResult(ctx, account, false, nil, &AccountWaitPlan{
+			return s.newSelectionResult(ctx, groupID, account, false, nil, &AccountWaitPlan{
 				AccountID:      account.ID,
 				MaxConcurrency: account.Concurrency,
 				Timeout:        cfg.FallbackWaitTimeout,
@@ -418,7 +419,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 									if s.debugModelRoutingEnabled() {
 										logger.LegacyPrintf("service.gateway", "[ModelRoutingDebug] routed sticky hit: group_id=%v model=%s session=%s account=%d", derefGroupID(groupID), requestedModel, shortSessionHash(sessionHash), stickyAccountID)
 									}
-									return s.newSelectionResult(ctx, stickyAccount, true, result.ReleaseFunc, nil)
+									return s.newSelectionResult(ctx, groupID, stickyAccount, true, result.ReleaseFunc, nil)
 								}
 							}
 
@@ -433,7 +434,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 										// 必须走 newSelectionResult 以 hydrate 账号凭证：
 										// 调度快照中的账号是精简版（OAuth token 等被剥离），
 										// 直接返回会导致后续转发缺少凭证而鉴权失败。
-										return s.newSelectionResult(ctx, stickyAccount, false, nil, &AccountWaitPlan{
+										return s.newSelectionResult(ctx, groupID, stickyAccount, false, nil, &AccountWaitPlan{
 											AccountID:      stickyAccountID,
 											MaxConcurrency: stickyAccount.Concurrency,
 											Timeout:        cfg.StickySessionWaitTimeout,
@@ -544,7 +545,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 						if s.debugModelRoutingEnabled() {
 							logger.LegacyPrintf("service.gateway", "[ModelRoutingDebug] routed select: group_id=%v model=%s session=%s account=%d", derefGroupID(groupID), requestedModel, shortSessionHash(sessionHash), item.account.ID)
 						}
-						return s.newSelectionResult(ctx, item.account, true, result.ReleaseFunc, nil)
+						return s.newSelectionResult(ctx, groupID, item.account, true, result.ReleaseFunc, nil)
 					}
 				}
 
@@ -555,7 +556,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 					if s.debugModelRoutingEnabled() {
 						logger.LegacyPrintf("service.gateway", "[ModelRoutingDebug] routed wait: group_id=%v model=%s session=%s account=%d", derefGroupID(groupID), requestedModel, shortSessionHash(sessionHash), item.account.ID)
 					}
-					return s.newSelectionResult(ctx, item.account, false, nil, &AccountWaitPlan{
+					return s.newSelectionResult(ctx, groupID, item.account, false, nil, &AccountWaitPlan{
 						AccountID:      item.account.ID,
 						MaxConcurrency: item.account.Concurrency,
 						Timeout:        cfg.StickySessionWaitTimeout,
@@ -628,7 +629,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 							if s.cache != nil {
 								_ = s.cache.RefreshSessionTTL(ctx, derefGroupID(groupID), sessionHash, stickySessionTTL)
 							}
-							return s.newSelectionResult(ctx, account, true, result.ReleaseFunc, nil)
+							return s.newSelectionResult(ctx, groupID, account, true, result.ReleaseFunc, nil)
 						}
 					} else {
 						slog.Debug("sticky.layer1_5_no_routing_slot_busy",
@@ -648,7 +649,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 								"session", shortSessionHash(sessionHash),
 								"result", "wait_plan",
 							)
-							return s.newSelectionResult(ctx, account, false, nil, &AccountWaitPlan{
+							return s.newSelectionResult(ctx, groupID, account, false, nil, &AccountWaitPlan{
 								AccountID:      accountID,
 								MaxConcurrency: account.Concurrency,
 								Timeout:        cfg.StickySessionWaitTimeout,
@@ -823,7 +824,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 					if sessionHash != "" && s.cache != nil {
 						_ = s.cache.SetSessionAccountID(ctx, derefGroupID(groupID), sessionHash, selected.account.ID, stickySessionTTL)
 					}
-					return s.newSelectionResult(ctx, selected.account, true, result.ReleaseFunc, nil)
+					return s.newSelectionResult(ctx, groupID, selected.account, true, result.ReleaseFunc, nil)
 				}
 			}
 
@@ -844,7 +845,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 		if !s.checkAndRegisterSession(ctx, acc, sessionHash) {
 			continue
 		}
-		return s.newSelectionResult(ctx, acc, false, nil, &AccountWaitPlan{
+		return s.newSelectionResult(ctx, groupID, acc, false, nil, &AccountWaitPlan{
 			AccountID:      acc.ID,
 			MaxConcurrency: acc.Concurrency,
 			Timeout:        cfg.FallbackWaitTimeout,
@@ -966,7 +967,7 @@ func (s *GatewayService) tryAcquireByAdvancedScheduler(
 		if sessionHash != "" && s.cache != nil && !shouldPreserveAdvancedSchedulerStickyBinding(ctx) {
 			_ = s.cache.SetSessionAccountID(ctx, derefGroupID(groupID), sessionHash, candidate.account.ID, stickySessionTTL)
 		}
-		selection, selectErr := s.newSelectionResult(ctx, candidate.account, true, result.ReleaseFunc, nil)
+		selection, selectErr := s.newSelectionResult(ctx, groupID, candidate.account, true, result.ReleaseFunc, nil)
 		if selectErr != nil {
 			result.ReleaseFunc()
 			return nil, true, selectErr
@@ -980,7 +981,7 @@ func (s *GatewayService) tryAcquireByAdvancedScheduler(
 		if candidate.account == nil || !s.checkAndRegisterSession(ctx, candidate.account, sessionHash) {
 			continue
 		}
-		selection, selectErr := s.newSelectionResult(ctx, candidate.account, false, nil, &AccountWaitPlan{
+		selection, selectErr := s.newSelectionResult(ctx, groupID, candidate.account, false, nil, &AccountWaitPlan{
 			AccountID:      candidate.account.ID,
 			MaxConcurrency: candidate.account.Concurrency,
 			Timeout:        s.schedulingConfig().FallbackWaitTimeout,
@@ -1034,7 +1035,7 @@ func (s *GatewayService) tryAcquireByLegacyOrder(ctx context.Context, candidates
 			if sessionHash != "" && s.cache != nil {
 				_ = s.cache.SetSessionAccountID(ctx, derefGroupID(groupID), sessionHash, acc.ID, stickySessionTTL)
 			}
-			selection, err := s.newSelectionResult(ctx, acc, true, result.ReleaseFunc, nil)
+			selection, err := s.newSelectionResult(ctx, groupID, acc, true, result.ReleaseFunc, nil)
 			if err != nil {
 				return nil, false, err
 			}
@@ -1227,7 +1228,7 @@ func (s *GatewayService) listSchedulableAccounts(ctx context.Context, groupID *i
 		var err error
 		if groupID != nil {
 			accounts, err = s.accountRepo.ListSchedulableByGroupIDAndPlatforms(ctx, *groupID, platforms)
-		} else if s.cfg != nil && s.cfg.RunMode == config.RunModeSimple {
+		} else if s.cfg.UsesSharedSimpleModePool() {
 			accounts, err = s.accountRepo.ListSchedulableByPlatforms(ctx, platforms)
 		} else {
 			accounts, err = s.accountRepo.ListSchedulableUngroupedByPlatforms(ctx, platforms)
@@ -1267,7 +1268,7 @@ func (s *GatewayService) listSchedulableAccounts(ctx context.Context, groupID *i
 
 	var accounts []Account
 	var err error
-	if s.cfg != nil && s.cfg.RunMode == config.RunModeSimple && !isSmartRoutingScoped(ctx) {
+	if s.cfg.UsesSharedSimpleModePool() && !isSmartRoutingScoped(ctx) {
 		accounts, err = s.accountRepo.ListSchedulableByPlatform(ctx, platform)
 	} else if groupID != nil {
 		accounts, err = s.accountRepo.ListSchedulableByGroupIDAndPlatform(ctx, *groupID, platform)
@@ -1424,6 +1425,9 @@ func (s *GatewayService) groupModelUnsupportedErrorIfApplicable(ctx context.Cont
 // isAccountInGroup checks if the account belongs to the specified group.
 // When groupID is nil, returns true only for ungrouped accounts (no group assignments).
 func (s *GatewayService) isAccountInGroup(account *Account, groupID *int64) bool {
+	if s.cfg.SimpleModeGroupIsolationEnabled() {
+		return openAIStickyAccountMatchesGroup(account, groupID)
+	}
 	if account == nil {
 		return false
 	}
@@ -1825,7 +1829,11 @@ func (s *GatewayService) isAccountBlockedBySchedulingThreshold(ctx context.Conte
 	return s.rateLimitService.ApplyAccountSchedulingThreshold(ctx, account)
 }
 
-func (s *GatewayService) hydrateSelectedAccount(ctx context.Context, account *Account) (*Account, error) {
+func (s *GatewayService) hydrateSelectedAccount(ctx context.Context, groupID *int64, account *Account) (*Account, error) {
+	// 复查最终账号所属分组，避免粘性会话或旧快照越过分组边界。
+	if account != nil && s.schedulerSnapshot == nil && s.cfg.SimpleModeGroupIsolationEnabled() && !openAIStickyAccountMatchesGroup(account, groupID) {
+		return nil, ErrNoAvailableAccounts
+	}
 	if account == nil || s.schedulerSnapshot == nil {
 		return account, nil
 	}
@@ -1836,11 +1844,14 @@ func (s *GatewayService) hydrateSelectedAccount(ctx context.Context, account *Ac
 	if hydrated == nil {
 		return nil, fmt.Errorf("selected gateway account %d not found during hydration", account.ID)
 	}
+	if s.cfg.SimpleModeGroupIsolationEnabled() && !openAIStickyAccountMatchesGroup(hydrated, groupID) {
+		return nil, ErrNoAvailableAccounts
+	}
 	return hydrated, nil
 }
 
-func (s *GatewayService) newSelectionResult(ctx context.Context, account *Account, acquired bool, release func(), waitPlan *AccountWaitPlan) (*AccountSelectionResult, error) {
-	hydrated, err := s.hydrateSelectedAccount(ctx, account)
+func (s *GatewayService) newSelectionResult(ctx context.Context, groupID *int64, account *Account, acquired bool, release func(), waitPlan *AccountWaitPlan) (*AccountSelectionResult, error) {
+	hydrated, err := s.hydrateSelectedAccount(ctx, groupID, account)
 	if err != nil {
 		// release 只在成功结果里返回给调用方；hydrate 失败时这里不释放的话，
 		// 已从 Redis 占用的槽位会一直泄漏到 TTL 到期。
@@ -2681,19 +2692,21 @@ func (s *GatewayService) selectAccountWithMixedScheduling(ctx context.Context, g
 }
 
 type selectionFailureStats struct {
-	Total              int
-	Eligible           int
-	Excluded           int
-	Unschedulable      int
-	PlatformFiltered   int
-	ModelUnsupported   int
-	ModelRateLimited   int
-	SamplePlatformIDs  []int64
-	SampleMappingIDs   []int64
-	SampleRateLimitIDs []string
+	Total                   int
+	Eligible                int
+	Excluded                int
+	Unschedulable           int
+	PlatformFiltered        int
+	ModelUnsupported        int
+	ModelRateLimited        int
+	ModelRateLimitedReasons map[string]int
+	SamplePlatformIDs       []int64
+	SampleMappingIDs        []int64
+	SampleRateLimitIDs      []string
 }
 
 type selectionFailureDiagnosis struct {
+	Reason   string
 	Category string
 	Detail   string
 }
@@ -2711,7 +2724,8 @@ func (s *GatewayService) logDetailedSelectionFailure(
 	stats := s.collectSelectionFailureStats(ctx, accounts, requestedModel, platform, excludedIDs, allowMixedScheduling)
 	logger.LegacyPrintf(
 		"service.gateway",
-		"[SelectAccountDetailed] group_id=%v model=%s platform=%s session=%s total=%d eligible=%d excluded=%d unschedulable=%d platform_filtered=%d model_unsupported=%d model_rate_limited=%d sample_platform_filtered=%v sample_model_unsupported=%v sample_model_rate_limited=%v",
+		"[SelectAccountDetailed] request_id=%s group_id=%v model=%s platform=%s session=%s total=%d eligible=%d excluded=%d unschedulable=%d platform_filtered=%d model_unsupported=%d model_rate_limited=%d model_rate_limited_reasons=%s sample_platform_filtered=%v sample_model_unsupported=%v sample_model_rate_limited=%v",
+		selectionFailureRequestID(ctx),
 		derefGroupID(groupID),
 		requestedModel,
 		platform,
@@ -2723,11 +2737,21 @@ func (s *GatewayService) logDetailedSelectionFailure(
 		stats.PlatformFiltered,
 		stats.ModelUnsupported,
 		stats.ModelRateLimited,
+		formatSelectionFailureReasonCounts(stats.ModelRateLimitedReasons),
 		stats.SamplePlatformIDs,
 		stats.SampleMappingIDs,
 		stats.SampleRateLimitIDs,
 	)
 	return stats
+}
+
+// 提取与请求日志关联的标识。
+func selectionFailureRequestID(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	requestID, _ := ctx.Value(ctxkey.RequestID).(string)
+	return strings.TrimSpace(requestID)
 }
 
 func (s *GatewayService) collectSelectionFailureStats(
@@ -2758,6 +2782,10 @@ func (s *GatewayService) collectSelectionFailureStats(
 			stats.SampleMappingIDs = appendSelectionFailureSampleID(stats.SampleMappingIDs, acc.ID)
 		case "model_rate_limited":
 			stats.ModelRateLimited++
+			if stats.ModelRateLimitedReasons == nil {
+				stats.ModelRateLimitedReasons = make(map[string]int)
+			}
+			stats.ModelRateLimitedReasons[diagnosis.Reason]++
 			routingModel := s.channelMappedModelForAccountLayer(ctx, requestedModel)
 			remaining := acc.GetRateLimitRemainingTimeWithContext(ctx, routingModel).Truncate(time.Second)
 			stats.SampleRateLimitIDs = appendSelectionFailureRateSample(stats.SampleRateLimitIDs, acc.ID, remaining)
@@ -2801,9 +2829,15 @@ func (s *GatewayService) diagnoseSelectionFailure(
 	if !s.isAccountSchedulableForModelSelection(ctx, acc, requestedModel) {
 		routingModel := s.channelMappedModelForAccountLayer(ctx, requestedModel)
 		remaining := acc.GetRateLimitRemainingTimeWithContext(ctx, routingModel).Truncate(time.Second)
+		reason := modelRateLimitDiagnosticOtherReason
+		if diagnostic, ok := acc.activeModelRateLimitDiagnostic(ctx, routingModel); ok {
+			remaining = diagnostic.Remaining.Truncate(time.Second)
+			reason = diagnostic.Reason
+		}
 		return selectionFailureDiagnosis{
 			Category: "model_rate_limited",
-			Detail:   fmt.Sprintf("remaining=%s", remaining),
+			Detail:   fmt.Sprintf("remaining=%s reason=%s", remaining, reason),
+			Reason:   reason,
 		}
 	}
 	return selectionFailureDiagnosis{Category: "eligible"}
@@ -2842,7 +2876,7 @@ func appendSelectionFailureRateSample(samples []string, accountID int64, remaini
 }
 
 func summarizeSelectionFailureStats(stats selectionFailureStats) string {
-	return fmt.Sprintf(
+	summary := fmt.Sprintf(
 		"total=%d eligible=%d excluded=%d unschedulable=%d platform_filtered=%d model_unsupported=%d model_rate_limited=%d",
 		stats.Total,
 		stats.Eligible,
@@ -2852,6 +2886,32 @@ func summarizeSelectionFailureStats(stats selectionFailureStats) string {
 		stats.ModelUnsupported,
 		stats.ModelRateLimited,
 	)
+	// 保留原统计字段，追加原因供运维诊断。
+	if reasons := formatSelectionFailureReasonCounts(stats.ModelRateLimitedReasons); reasons != "" {
+		summary += " model_rate_limited_reasons=" + reasons
+	}
+	return summary
+}
+
+func formatSelectionFailureReasonCounts(counts map[string]int) string {
+	if len(counts) == 0 {
+		return ""
+	}
+	reasons := make([]string, 0, len(counts))
+	for reason := range counts {
+		reasons = append(reasons, reason)
+	}
+	sort.Strings(reasons)
+	var b strings.Builder
+	for i, reason := range reasons {
+		if i > 0 {
+			_ = b.WriteByte(',')
+		}
+		_, _ = b.WriteString(reason)
+		_ = b.WriteByte(':')
+		_, _ = b.WriteString(strconv.Itoa(counts[reason]))
+	}
+	return b.String()
 }
 
 // isModelSupportedByAccountWithContext 根据渠道映射后的模型检查账号支持能力。

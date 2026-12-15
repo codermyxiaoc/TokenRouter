@@ -3,8 +3,7 @@ package service
 import (
 	"context"
 	"strings"
-
-	"github.com/TokenFlux/TokenRouter/internal/config"
+	"time"
 )
 
 // ModelAvailabilityDiagnosis 描述请求模型是否被分组内任一持久可用账号支持。
@@ -18,6 +17,8 @@ type ModelAvailabilityDiagnosis struct {
 	HasModelSupport bool
 	// HasRetiredSubscriptionModel 表示仅订阅上游退役，不影响 API Key 上游与有效替代映射。
 	HasRetiredSubscriptionModel bool
+	// 全部匹配候选均在冷却时，提示最早恢复时间。
+	RetryAfterSeconds int
 }
 
 // ModelAvailabilityDiagnoser 由可诊断模型静态可用性的网关服务实现。
@@ -70,35 +71,67 @@ func (s *GatewayService) DiagnoseModelAvailabilityForPlatform(
 	includeGrouped := false
 	if useMixed {
 		// 保持通用调度器的池范围：混排时显式分组优先；无分组的 simple 模式扫描全部账号。
-		if groupID == nil && s.cfg != nil && s.cfg.RunMode == config.RunModeSimple {
+		if groupID == nil && s.cfg.UsesSharedSimpleModePool() && !isSmartRoutingScoped(ctx) {
 			includeGrouped = true
 		}
-	} else if s.cfg != nil && s.cfg.RunMode == config.RunModeSimple {
+	} else if s.cfg.UsesSharedSimpleModePool() && !isSmartRoutingScoped(ctx) {
 		queryGroupID = nil
 		includeGrouped = true
 	}
 
-	accounts, err := s.accountRepo.ListModelAvailabilityCandidates(ctx, queryGroupID, platforms, includeGrouped)
-	if err != nil {
-		// 查询失败时保守返回 503 分支，避免因为临时查询错误误判为 404。
-		return ModelAvailabilityDiagnosis{HasAccountsInPool: true, HasModelSupport: true}
-	}
-
-	diag := ModelAvailabilityDiagnosis{}
 	routingModel := s.channelMappedModelForGroup(ctx, groupID, requestedModel)
-	for i := range accounts {
-		if useMixed && accounts[i].Platform == PlatformAntigravity && !accounts[i].IsMixedSchedulingEnabled() {
+	return s.modelAvailabilityDiagCache.diagnose(ctx, groupID, platform, routingModel, includeGrouped, func() (ModelAvailabilityDiagnosis, bool) {
+		accounts, err := s.accountRepo.ListModelAvailabilityCandidates(ctx, queryGroupID, platforms, includeGrouped)
+		if err != nil {
+			// 查询失败时保守返回 503 分支，避免因为临时查询错误误判为 404。
+			return ModelAvailabilityDiagnosis{HasAccountsInPool: true, HasModelSupport: true}, false
+		}
+
+		diag := ModelAvailabilityDiagnosis{}
+		var earliestRecovery time.Duration
+		for i := range accounts {
+			if useMixed && accounts[i].Platform == PlatformAntigravity && !accounts[i].IsMixedSchedulingEnabled() {
+				continue
+			}
+			diag.HasAccountsInPool = true
+			if IsRetiredOpenAISubscriptionModel(&accounts[i], resolveAccountUpstreamModel(ctx, &accounts[i], routingModel)) {
+				diag.HasRetiredSubscriptionModel = true
+				continue
+			}
+			if s.isRoutingModelSupportedByAccountWithContext(ctx, &accounts[i], routingModel) {
+				diag.HasModelSupport = true
+				remaining := accountCooldownRemaining(ctx, &accounts[i], routingModel)
+				if remaining <= 0 {
+					return diag, true
+				}
+				if earliestRecovery == 0 || remaining < earliestRecovery {
+					earliestRecovery = remaining
+				}
+			}
+		}
+		diag.RetryAfterSeconds = ceilRetryAfterSeconds(earliestRecovery, DownstreamRetryAfterMaxSeconds(s.cfg))
+		return diag, true
+	})
+}
+
+// 同一账号须等所有相关冷却结束。
+func accountCooldownRemaining(ctx context.Context, account *Account, requestedModel string) time.Duration {
+	if account == nil {
+		return 0
+	}
+	remaining := account.GetModelRateLimitRemainingTimeWithContext(ctx, requestedModel)
+	now := time.Now()
+	for _, until := range []*time.Time{
+		account.RateLimitResetAt,
+		account.OverloadUntil,
+		account.TempUnschedulableUntil,
+	} {
+		if until == nil {
 			continue
 		}
-		diag.HasAccountsInPool = true
-		if IsRetiredOpenAISubscriptionModel(&accounts[i], resolveAccountUpstreamModel(ctx, &accounts[i], routingModel)) {
-			diag.HasRetiredSubscriptionModel = true
-			continue
-		}
-		if s.isRoutingModelSupportedByAccountWithContext(ctx, &accounts[i], routingModel) {
-			diag.HasModelSupport = true
-			return diag
+		if wait := until.Sub(now); wait > remaining {
+			remaining = wait
 		}
 	}
-	return diag
+	return remaining
 }

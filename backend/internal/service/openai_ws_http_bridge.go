@@ -99,13 +99,6 @@ func (s *OpenAIGatewayService) openAIWSHTTPBridgeEnabled() bool {
 }
 
 // openAIWSHTTPBridgeThresholdBytes 返回触发 HTTP bridge 的 payload 阈值。
-func (s *OpenAIGatewayService) openAIWSHTTPBridgeThresholdBytes() int64 {
-	if s == nil || s.cfg == nil || s.cfg.Gateway.OpenAIWS.HTTPBridgeThresholdBytes <= 0 {
-		return openAIWSHTTPBridgeThresholdBytesDefault
-	}
-	return s.cfg.Gateway.OpenAIWS.HTTPBridgeThresholdBytes
-}
-
 // shouldBridgeOpenAIWSHTTP 判断当前 WS 首帧是否应改用 HTTP Responses 上游。
 func (s *OpenAIGatewayService) shouldBridgeOpenAIWSHTTP(account *Account, payloadBytes int, previousResponseID string) bool {
 	if account != nil && account.Platform == PlatformGrok {
@@ -117,7 +110,7 @@ func (s *OpenAIGatewayService) shouldBridgeOpenAIWSHTTP(account *Account, payloa
 	if strings.TrimSpace(previousResponseID) != "" {
 		return false
 	}
-	threshold := s.openAIWSHTTPBridgeThresholdBytes()
+	threshold, _ := s.openAIWSHTTPBridgeThreshold(account)
 	return threshold > 0 && int64(payloadBytes) >= threshold
 }
 
@@ -126,7 +119,10 @@ func (s *OpenAIGatewayService) shouldBridgeOpenAIWSPassthroughFirstMessage(accou
 	if account != nil && account.Platform == PlatformGrok {
 		return true
 	}
-	if !s.openAIWSHTTPBridgeEnabled() || int64(len(payload)) < s.openAIWSHTTPBridgeThresholdBytes() {
+	if !s.openAIWSHTTPBridgeEnabled() {
+		return false
+	}
+	if threshold, _ := s.openAIWSHTTPBridgeThreshold(account); int64(len(payload)) < threshold {
 		return false
 	}
 	if !json.Valid(payload) {
@@ -267,25 +263,42 @@ func prepareOpenAIWSHTTPBridgeBody(account *Account, payload []byte) ([]byte, er
 type openAIWSToolCallReplayCollector struct {
 	items    []json.RawMessage
 	seen     map[string]struct{}
-	allItems []json.RawMessage
-	allSeen  map[string]struct{}
+	all      openAIWSReplayOutput
+	reserve  func(int) bool
+	disabled bool
+	overflow bool
 }
 
 // AddEvent 从上游事件中提取可重放的 function_call 项。
 func (c *openAIWSToolCallReplayCollector) AddEvent(eventType string, message []byte) {
+	if c.disabled || c.overflow {
+		return
+	}
+	forEachOpenAIWSReplayOutputItem(eventType, message, func(item gjson.Result) bool {
+		c.all.addItem(item)
+		if !c.all.overflow {
+			c.addItem(item)
+		}
+		c.overflow = c.overflow || c.all.overflow
+		if c.overflow {
+			c.all = openAIWSReplayOutput{}
+			c.items, c.seen = nil, nil
+		}
+		return !c.overflow
+	})
+}
+
+func forEachOpenAIWSReplayOutputItem(eventType string, message []byte, add func(gjson.Result) bool) {
+	body := openAIWSPayloadStringView(message)
 	switch strings.TrimSpace(eventType) {
 	case "response.output_item.done":
-		item := gjson.GetBytes(message, "item")
-		c.addAllItem(item)
-		c.addItem(item)
+		add(gjson.Get(body, "item"))
 	case "response.completed", "response.done":
-		output := gjson.GetBytes(message, "response.output")
-		if !output.IsArray() {
-			return
-		}
-		for _, item := range output.Array() {
-			c.addAllItem(item)
-			c.addItem(item)
+		output := gjson.Get(body, "response.output")
+		if output.IsArray() {
+			output.ForEach(func(_, item gjson.Result) bool {
+				return add(item)
+			})
 		}
 	}
 }
@@ -299,11 +312,19 @@ func (c *openAIWSToolCallReplayCollector) Items() []json.RawMessage {
 
 // AllItems 返回完整输出项，供账号切换时重建当前回合上下文。
 func (c *openAIWSToolCallReplayCollector) AllItems() []json.RawMessage {
-	return slices.Clone(c.allItems)
+	return slices.Clone(c.all.items)
 }
 
-func (c *openAIWSToolCallReplayCollector) addAllItem(item gjson.Result) {
-	if !item.Exists() || item.Type != gjson.JSON {
+// 保留已完成的输出项供后续轮次回放。
+type openAIWSReplayOutput struct {
+	items    []json.RawMessage
+	seen     map[string]struct{}
+	overflow bool
+	reserve  func(int) bool
+}
+
+func (c *openAIWSReplayOutput) addItem(item gjson.Result) {
+	if c.overflow || !item.Exists() || item.Type != gjson.JSON {
 		return
 	}
 	raw := strings.TrimSpace(item.Raw)
@@ -317,14 +338,21 @@ func (c *openAIWSToolCallReplayCollector) addAllItem(item gjson.Result) {
 	if key == "" {
 		key = raw
 	}
-	if c.allSeen == nil {
-		c.allSeen = make(map[string]struct{})
-	}
-	if _, ok := c.allSeen[key]; ok {
+	if _, ok := c.seen[key]; ok {
 		return
 	}
-	c.allSeen[key] = struct{}{}
-	c.allItems = append(c.allItems, json.RawMessage(raw))
+	if c.reserve != nil && !c.reserve(len(raw)+responsesWSBridgeHistoryItemOverhead+len(key)) {
+		c.overflow = true
+		c.items = nil
+		c.seen = nil
+		return
+	}
+	if c.seen == nil {
+		c.seen = make(map[string]struct{})
+	}
+	// 流式缓冲区可能被复用，保留前先复制。
+	c.seen[strings.Clone(key)] = struct{}{}
+	c.items = append(c.items, json.RawMessage(raw))
 }
 
 func (c *openAIWSToolCallReplayCollector) addItem(item gjson.Result) {
@@ -345,13 +373,17 @@ func (c *openAIWSToolCallReplayCollector) addItem(item gjson.Result) {
 	if key == "" {
 		key = raw
 	}
-	if c.seen == nil {
-		c.seen = make(map[string]struct{})
-	}
 	if _, ok := c.seen[key]; ok {
 		return
 	}
-	c.seen[key] = struct{}{}
+	if c.reserve != nil && !c.reserve(len(raw)+responsesWSBridgeHistoryItemOverhead+len(key)) {
+		c.overflow = true
+		return
+	}
+	if c.seen == nil {
+		c.seen = make(map[string]struct{})
+	}
+	c.seen[strings.Clone(key)] = struct{}{}
 	c.items = append(c.items, json.RawMessage(raw))
 }
 
@@ -454,6 +486,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 	var routingModel, imageBillingModel, imageSizeTier, imageInputSize, grokCacheIdentity string
 	var turn int
 	var writeClientMessage func([]byte) error
+	var replayCollector *openAIWSToolCallReplayCollector
 	var routerMatch []TLSFingerprintRouterMatchResult
 	var stringArgs []string
 	for _, arg := range args {
@@ -462,6 +495,8 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 			stringArgs = append(stringArgs, value)
 		case int:
 			turn = value
+		case *openAIWSToolCallReplayCollector:
+			replayCollector = value
 		case func([]byte) error:
 			writeClientMessage = value
 		case TLSFingerprintRouterMatchResult:
@@ -743,7 +778,9 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 	eventCount := 0
 	tokenEventCount := 0
 	terminalEventCount := 0
-	replayCollector := &openAIWSToolCallReplayCollector{}
+	if replayCollector == nil {
+		replayCollector = &openAIWSToolCallReplayCollector{}
+	}
 	firstEventType := ""
 	lastEventType := ""
 	upstreamTerminalEvent := ""
@@ -1059,6 +1096,9 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		if eventType == "error" || eventType == "response.failed" {
 			if rewritten, changed := sanitizeOpenAICapacityShedErrorCodeForClient(clientMessage); changed {
 				clientMessage = rewritten
+			}
+			if stripped, ok := stripOpenAISafetyReviewDetailsForClient(clientMessage); ok {
+				clientMessage = stripped
 			}
 		}
 		if !clientDisconnected && !suppressClientMessage {

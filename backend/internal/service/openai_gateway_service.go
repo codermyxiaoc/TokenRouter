@@ -317,6 +317,7 @@ type OpenAIForwardResult struct {
 
 	wsReplayInput                []json.RawMessage
 	wsReplayInputExists          bool
+	wsReplayOutputsComplete      bool // 历史缺少任一输出时禁止移除父响应标识。
 	wsAccountFailoverReplayInput []json.RawMessage
 }
 
@@ -465,38 +466,39 @@ var ErrNoAvailableCompactAccounts = errors.New("no available accounts support /r
 
 // OpenAIGatewayService handles OpenAI API gateway operations
 type OpenAIGatewayService struct {
-	legacyVideoTasks      LegacyVideoTaskRepository
-	pluginManager         *PluginManager
-	accountRepo           AccountRepository
-	usageLogRepo          UsageLogRepository
-	usageBillingRepo      UsageBillingRepository
-	userRepo              UserRepository
-	userSubRepo           UserSubscriptionRepository
-	cache                 GatewayCache
-	cfg                   *config.Config
-	codexDetector         CodexClientRestrictionDetector
-	schedulerSnapshot     *SchedulerSnapshotService
-	concurrencyService    *ConcurrencyService
-	billingService        *BillingService
-	usageBillingNow       func() time.Time // 用量计费时钟，测试可注入固定时间以覆盖峰值倍率。
-	rateLimitService      *RateLimitService
-	billingCacheService   *BillingCacheService
-	userGroupRateResolver *userGroupRateResolver
-	httpUpstream          HTTPUpstream
-	tlsFPProfileService   *TLSFingerprintProfileService
-	tlsFPRouterService    *TLSFingerprintRouterService
-	deferredService       *DeferredService
-	openAITokenProvider   *OpenAITokenProvider
-	grokTokenProvider     *GrokTokenProvider
-	toolCorrector         *CodexToolCorrector
-	openaiWSResolver      OpenAIWSProtocolResolver
-	resolver              *ModelPricingResolver
-	channelService        *ChannelService
-	balanceNotifyService  *BalanceNotifyService
-	settingService        *SettingService
-	userPlatformQuotaRepo UserPlatformQuotaRepository
-	liveAttestation       liveattestation.Provider
-	liveAttestationCipher SecretEncryptor
+	modelAvailabilityDiagCache modelAvailabilityDiagnosisCache
+	legacyVideoTasks           LegacyVideoTaskRepository
+	pluginManager              *PluginManager
+	accountRepo                AccountRepository
+	usageLogRepo               UsageLogRepository
+	usageBillingRepo           UsageBillingRepository
+	userRepo                   UserRepository
+	userSubRepo                UserSubscriptionRepository
+	cache                      GatewayCache
+	cfg                        *config.Config
+	codexDetector              CodexClientRestrictionDetector
+	schedulerSnapshot          *SchedulerSnapshotService
+	concurrencyService         *ConcurrencyService
+	billingService             *BillingService
+	usageBillingNow            func() time.Time // 用量计费时钟，测试可注入固定时间以覆盖峰值倍率。
+	rateLimitService           *RateLimitService
+	billingCacheService        *BillingCacheService
+	userGroupRateResolver      *userGroupRateResolver
+	httpUpstream               HTTPUpstream
+	tlsFPProfileService        *TLSFingerprintProfileService
+	tlsFPRouterService         *TLSFingerprintRouterService
+	deferredService            *DeferredService
+	openAITokenProvider        *OpenAITokenProvider
+	grokTokenProvider          *GrokTokenProvider
+	toolCorrector              *CodexToolCorrector
+	openaiWSResolver           OpenAIWSProtocolResolver
+	resolver                   *ModelPricingResolver
+	channelService             *ChannelService
+	balanceNotifyService       *BalanceNotifyService
+	settingService             *SettingService
+	userPlatformQuotaRepo      UserPlatformQuotaRepository
+	liveAttestation            liveattestation.Provider
+	liveAttestationCipher      SecretEncryptor
 
 	openaiWSPoolOnce               sync.Once
 	openaiWSStateStoreOnce         sync.Once
@@ -1595,8 +1597,9 @@ func normalizeOpenAIReasoningEffortForModel(raw string, model string) string {
 	value := normalizeOpenAIReasoningEffort(raw)
 	switch value {
 	case "max":
-		if !openAIModelSupportsReasoningEffort(model, value) {
-			return ""
+		// 使用记录保留新型号和自定义模型的 max，旧型号不自动套用更贵的 max 价格。
+		if usesLegacyOpenAIMaxEffort(model) {
+			return "xhigh"
 		}
 	}
 	return value
@@ -1633,6 +1636,9 @@ func validateOpenAIReasoningEffort(body []byte, requestedModel string, mappedMod
 		gjson.GetBytes(body, "session.reasoning.effort").String(),
 		gjson.GetBytes(body, "session.reasoning_effort").String(),
 	}
+	if latest, _ := latestResponsesInputEffort(body); latest != "" {
+		efforts = append(efforts, latest)
+	}
 	for _, effort := range efforts {
 		if strings.EqualFold(strings.TrimSpace(effort), "ultra") {
 			return errors.New(`reasoning effort "ultra" is not supported; use "max"`)
@@ -1654,8 +1660,8 @@ func validateOpenAIReasoningEffort(body []byte, requestedModel string, mappedMod
 				}
 			}
 		}
-		// GPT-6.2 Sol/Astra 同样只接受 low 到 max。
-		if base := openAIGPT62ModelID(model); base != "" {
+		// GPT-6.2 Sol/Astra 与 6.3 Astra 同样只接受 low 到 max。
+		if base := openAIAstraOrSolModelID(model); base != "" {
 			_, suffixEffort, _ := splitOpenAICompatReasoningModel(model)
 			for _, effort := range append(efforts, suffixEffort) {
 				if value := strings.ToLower(strings.TrimSpace(effort)); value == "none" || value == "minimal" {

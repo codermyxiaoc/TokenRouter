@@ -210,6 +210,7 @@ func (s *httpUpstreamService) Do(req *http.Request, proxyURL string, accountID i
 
 	// 执行请求
 	client := httpClientForUpstreamRequest(s, entry.client, req)
+	client = s.httpClientWithGzip(client)
 	client = httpClientWithGrokAccessDeniedFallback(client)
 	// 首次上游尝试前清除其它依赖的 trace 回调，后续重试沿用同一请求状态。
 	if req != nil {
@@ -274,6 +275,7 @@ func (s *httpUpstreamService) DoWithTLS(req *http.Request, proxyURL string, acco
 	}
 
 	client := httpClientForUpstreamRequest(s, entry.client, req)
+	client = s.httpClientWithGzip(client)
 	client = httpClientWithGrokAccessDeniedFallback(client)
 	// 首次上游尝试前清除其它依赖的 trace 回调，后续重试沿用同一请求状态。
 	if req != nil {

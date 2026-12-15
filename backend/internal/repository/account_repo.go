@@ -623,6 +623,7 @@ func lockAndMergeAccountManagedExtra(ctx context.Context, client *dbent.Client, 
 				AND extra -> 'tls_fingerprint_router_id' IS NOT DISTINCT FROM $6::jsonb -> 'tls_fingerprint_router_id',
 			extra -> 'upstream_billing_probe_enabled',
 			extra -> 'upstream_billing_rate_sync_enabled',
+			extra -> 'upstream_billing_group_sync_enabled', name, notes,
 			extra -> 'upstream_billing_probe',
 			rate_multiplier,
 			extra -> 'grok_observed_models',
@@ -656,6 +657,9 @@ func lockAndMergeAccountManagedExtra(ctx context.Context, client *dbent.Client, 
 		probeIdentityUnchanged       bool
 		currentProbeEnabled          []byte
 		currentRateSyncEnabled       []byte
+		currentGroupSyncEnabled      []byte
+		currentName                  string
+		currentNotes                 *string
 		currentProbeSnapshot         []byte
 		currentRate                  float64
 		currentGrokObservedModels    []byte
@@ -669,7 +673,7 @@ func lockAndMergeAccountManagedExtra(ctx context.Context, client *dbent.Client, 
 		&currentOllamaSnapshot,
 		&probeIdentityUnchanged,
 		&currentProbeEnabled,
-		&currentRateSyncEnabled,
+		&currentRateSyncEnabled, &currentGroupSyncEnabled, &currentName, &currentNotes,
 		&currentProbeSnapshot,
 		&currentRate,
 		&currentGrokObservedModels,
@@ -684,7 +688,7 @@ func lockAndMergeAccountManagedExtra(ctx context.Context, client *dbent.Client, 
 	extra := copyJSONMap(normalizeJSONMap(account.Extra))
 	discardDeprecatedAccountExtra(extra)
 	if err := mergeLockedUpstreamBillingSettings(ctx, account, extra, probeIdentityUnchanged,
-		currentProbeEnabled, currentRateSyncEnabled, currentProbeSnapshot, currentRate); err != nil {
+		currentProbeEnabled, currentRateSyncEnabled, currentGroupSyncEnabled, currentProbeSnapshot, currentRate, currentName, currentNotes); err != nil {
 		return nil, err
 	}
 	for _, key := range []string{
@@ -2919,6 +2923,11 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 	cnUsageIdentityChanged := len(updates.Credentials) > 0 || updates.ProxyID != nil || cnUsageMonitorIdentityExtraPatch(updates.Extra)
 	if len(updates.Extra) > 0 || len(ollamaGroupIdentityChanges) > 0 || ollamaProxyIdentityChanged != "" || cnUsageIdentityChanged || updates.EnsureCodexFingerprintSeed {
 		extraExpression := "COALESCE(extra, '{}'::jsonb) - 'openai_long_context_billing_enabled'"
+		// 批量替换地址不应把旧中转的计费例外传给新中转。
+		_, changesBaseURL := updates.Credentials["base_url"]
+		if _, explicit := updates.Extra[service.OpenAIIgnoreDefaultServiceTierDowngradeExtraKey]; changesBaseURL && !explicit {
+			extraExpression = "(CASE WHEN platform = 'openai' AND (credentials ->> 'base_url') IS DISTINCT FROM (" + credentialPlaceholder + "::jsonb ->> 'base_url') THEN (" + extraExpression + ") - '" + service.OpenAIIgnoreDefaultServiceTierDowngradeExtraKey + "' ELSE (" + extraExpression + ") END)"
+		}
 		if len(updates.Extra) > 0 {
 			payload, err := json.Marshal(updates.Extra)
 			if err != nil {

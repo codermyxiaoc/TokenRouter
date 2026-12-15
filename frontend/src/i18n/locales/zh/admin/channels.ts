@@ -333,6 +333,7 @@ riskControl: {
         block: '拦截',
         keywordBlock: '关键词拦截',
         hashBlock: '哈希拦截',
+        imageSafety: '生图安全拒绝',
         error: '异常',
       },
     },

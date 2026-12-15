@@ -191,9 +191,33 @@ func (s *GatewayService) ForwardAsResponses(
 			}
 		}
 
-		// Non-failover error: return Responses-formatted error to client
-		writeResponsesError(c, mapUpstreamStatusCode(resp.StatusCode), "server_error", upstreamMsg)
+		// 无需换号时保留运维状态，对客户端返回兼容错误。
+		setOpsUpstreamError(c, resp.StatusCode, upstreamMsg, "")
+		appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
+
+			Platform:           account.Platform,
+			AccountID:          account.ID,
+			AccountName:        account.Name,
+			UpstreamStatusCode: resp.StatusCode,
+			UpstreamRequestID:  resp.Header.Get("x-request-id"),
+			Kind:               "http_error",
+			Message:            upstreamMsg,
+		})
+		if status, errType, errMsg, matched := applyErrorPassthroughRule(
+			c, account.Platform, resp.StatusCode, respBody,
+			http.StatusBadGateway, "server_error", "Upstream request failed",
+		); matched {
+			writeResponsesError(c, status, errType, errMsg)
+			return nil, fmt.Errorf("upstream error: %d (passthrough rule matched)", resp.StatusCode)
+		}
+
+		statusCode, message := mapCompatClientError(resp.StatusCode, upstreamMsg)
+		writeResponsesError(c, statusCode, "server_error", message)
 		return nil, fmt.Errorf("upstream error: %d %s", resp.StatusCode, upstreamMsg)
+	}
+
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 && s.rateLimitService != nil && account.IsAnthropicOAuthOrSetupToken() {
+		s.rateLimitService.UpdateSessionWindow(ctx, account, resp.Header)
 	}
 
 	// 13. Handle normal response (convert Anthropic → Responses)
@@ -342,6 +366,10 @@ func mergeAnthropicUsage(dst *ClaudeUsage, src apicompat.AnthropicUsage) {
 	if src.OutputTokens > 0 {
 		dst.OutputTokens = src.OutputTokens
 	}
+	if src.OutputTokensDetails != nil {
+		dst.thinkingTokens = src.OutputTokensDetails.ThinkingTokens
+		dst.thinkingTokensPresent = true
+	}
 	// 保留 fork 用于 Fast/Standard 计费的供应商速度字段。
 	if strings.TrimSpace(src.Speed) != "" {
 		dst.Speed = src.Speed
@@ -426,6 +454,9 @@ func normalizeAnthropicEventUsageForResponses(event *apicompat.AnthropicStreamEv
 		dst.CacheCreationInputTokens = usage.CacheCreationInputTokens
 		dst.CacheCreationInputTokensPresent = true
 		dst.CacheCreation = nil
+		if usage.thinkingTokensPresent {
+			dst.OutputTokensDetails = &apicompat.AnthropicOutputTokensDetails{ThinkingTokens: usage.thinkingTokens}
+		}
 	}
 	normalize(event.Usage)
 	if event.Message != nil {
@@ -717,28 +748,42 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 	}
 
 	// Read Anthropic SSE events
+	// 工具别名可能被拆到多个事件，必须在桥接转换前还原。
+	toolNameRestorer := newToolNameStreamRestorer(toolNameRewriteFromContext(c))
+eventLoop:
 	for {
 		eventType, payload, ok := stream.nextEvent()
 		if !ok {
 			break
 		}
-		var event apicompat.AnthropicStreamEvent
-		if err := json.Unmarshal([]byte(payload), &event); err != nil && eventType != "error" {
-			logger.L().Warn("forward_as_responses stream: failed to parse event", zap.Error(err), zap.String("request_id", requestID), zap.String("event_type", eventType))
-			continue
+		var restored [2][]byte
+		n := 1
+		if toolNameRestorer == nil {
+			restored[0] = streamEventBytes(payload)
+		} else {
+			n = toolNameRestorer.restoreInto(streamEventBytes(payload), &restored)
 		}
-		observer.ObserveAnthropic([]byte(payload))
-		// 与 Chat 桥一致，协议错误标签优先于载荷中的类型提示。
-		if eventType == "error" || event.Type == "" {
-			event.Type = eventType
-		}
+		for _, raw := range restored[:n] {
+			payload := string(raw)
+			var event apicompat.AnthropicStreamEvent
+			if err := json.Unmarshal([]byte(payload), &event); err != nil && eventType != "error" {
+				logger.L().Warn("forward_as_responses stream: failed to parse event", zap.Error(err), zap.String("request_id", requestID), zap.String("event_type", eventType))
+				continue
+			}
+			observer.ObserveAnthropic([]byte(payload))
+			// 与 Chat 桥一致，协议错误标签优先于载荷中的类型提示。
+			if eventType == "error" || event.Type == "" {
+				event.Type = eventType
+			}
 
-		stream.observe(&event, payload)
-		if stream.upstreamErrType != "" {
-			break
+			stream.observe(&event, payload)
+			if stream.upstreamErrType != "" {
+				break eventLoop
+			}
+			processEvent(&event)
 		}
-		processEvent(&event)
 	}
+	flushToolNameCarry(c, c.Writer.Size() != writerSizeBeforeStream, toolNameRestorer, processEvent)
 
 	return finalizeStream()
 }
@@ -773,4 +818,17 @@ func mapUpstreamStatusCode(code int) int {
 		return http.StatusBadGateway
 	}
 	return code
+}
+
+// 把不可换号的上游错误转换为兼容客户端的响应。
+//
+// 保留明确由调用方参数引起的错误语义。
+func mapCompatClientError(statusCode int, upstreamMessage string) (int, string) {
+	switch statusCode {
+	case http.StatusBadRequest, http.StatusNotFound,
+		http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity:
+		return statusCode, upstreamMessage
+	default:
+		return http.StatusBadGateway, "Upstream request failed"
+	}
 }

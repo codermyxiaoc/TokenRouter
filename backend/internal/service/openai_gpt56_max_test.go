@@ -26,7 +26,11 @@ func TestNormalizeOpenAIReasoningEffortForGPT56(t *testing.T) {
 		{name: "Luna 后缀保留 max", raw: "max", model: "gpt-5.6-luna-2026-07-09", want: "max"},
 		{name: "DeepSeek V4 保留 max", raw: "max", model: "deepseek-v4-pro", want: "max"},
 		{name: "GLM 保留 max", raw: "max", model: "glm-5.2", want: "max"},
-		{name: "旧模型拒绝 max 档位", raw: "max", model: "gpt-5.5", want: ""},
+		// 已知旧型号把 max 记录为 xhigh，自定义中转型号不应误降档。
+		{name: "旧模型沿用 xhigh", raw: "max", model: "gpt-5.5", want: "xhigh"},
+		{name: "旧模型日期快照", raw: "max", model: "openai/gpt-5.4-2026-03-05", want: "xhigh"},
+		{name: "自定义模型保留 max", raw: "max", model: "gpt-5.5-relay", want: "max"},
+		{name: "Astra 保留 max", raw: "max", model: "gpt-6.3-astra", want: "max"},
 	}
 
 	for _, tt := range tests {

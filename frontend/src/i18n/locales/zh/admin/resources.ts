@@ -42,6 +42,7 @@ export default {
     },
 // Proxies Management
     proxies: {
+      lastCheckedAt: '检测于 {time}',
       title: 'IP管理',
       description: '管理代理服务器配置',
       createProxy: '添加代理',
@@ -111,7 +112,9 @@ export default {
       urlCopied: '代理 URL 已复制',
       allProtocols: '全部协议',
       allStatus: '全部状态',
-      searchProxies: '搜索代理...',
+      searchProxies: '搜索代理名称或 IP...',
+      selectorAccountCount: '{count} 个账号',
+      selectorAccountCountTitle: '当前绑定此代理的账号数',
       protocols: {
         http: 'HTTP',
         https: 'HTTPS',
@@ -514,6 +517,7 @@ export default {
     },
 // Usage Records
     usage: {
+      username: '用户名',
       title: '使用记录',
       description: '查看和管理所有用户的使用记录',
       userFilter: '用户',

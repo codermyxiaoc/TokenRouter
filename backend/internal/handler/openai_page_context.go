@@ -7,17 +7,29 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/TokenFlux/TokenRouter/internal/service"
 )
 
 var codexSelectedPageName = regexp.MustCompile(`^codex_apps_selected_page_part_([1-9][0-9]*)_of_([1-9][0-9]*)$`)
 
+// 识别 Codex 上下文标签的命名结构。
+var codexContextTagName = regexp.MustCompile(`^[A-Za-z0-9_]{1,128}$`)
+
+// 快速排除没有代理上下文的输入。
+// \u escape spells their letters; without either the body cannot match.
+func mayContainCodexAgentContext(body []byte) bool {
+	if !service.JSONMayEscapePlainASCII(body) &&
+		(!bytes.Contains(body, []byte("function_call_output")) || !bytes.Contains(body, []byte("agent"))) {
+		return false
+	}
+	return service.ResponsesInputHasAgentFunctionCallOutput(body)
+}
+
 // Codex injects external context as standalone outputs, without a model tool call.
 // Use the legacy user-message representation for HTTP Responses interoperability.
 func normalizeCodexUntrustedContext(body []byte) ([]byte, bool) {
-	if !mayContainCodexCallOutputCandidate(body,
-		"codex_apps_open_page", "codex_apps_selected_page_part_",
-		"browser_info", "goal_objective", "untrusted_context", "untrusted_content", "ide_context", "proposed_plan",
-	) || !hasUniqueJSONMembers(body) {
+	if !mayContainCodexAgentContext(body) || !hasUniqueJSONMembers(body) {
 		return body, false
 	}
 	var request map[string]json.RawMessage
@@ -50,12 +62,12 @@ func normalizeCodexUntrustedContext(body []byte) ([]byte, bool) {
 		}
 		name := readString("name")
 		var output *string
-		if json.Unmarshal(item["output"], &output) != nil || output == nil || !validCodexUntrustedContext(name, *output) {
+		if json.Unmarshal(item["output"], &output) != nil || output == nil {
 			continue
 		}
-		text := "<external_" + name + ">" + *output + "</external_" + name + ">"
-		if validCodexPageContext(name, *output) {
-			text = "<external_" + name + ">\n" + *output + "\n</external_" + name + ">"
+		text, ok := codexUntrustedContextText(name, *output)
+		if !ok {
+			continue
 		}
 		message := map[string]any{
 			"type": "message",
@@ -87,9 +99,36 @@ func normalizeCodexUntrustedContext(body []byte) ([]byte, bool) {
 	return encoded, true
 }
 
+// 将外部上下文作为非可信文本呈现。
+func codexUntrustedContextText(name, output string) (string, bool) {
+	if !knownCodexUntrustedContextName(name) {
+		tag := "agent_context"
+		if codexContextTagName.MatchString(name) {
+			tag = name
+		}
+		return "<external_" + tag + ">" + output + "</external_" + tag + ">", true
+	}
+	if !validCodexUntrustedContext(name, output) {
+		return "", false
+	}
+	text := "<external_" + name + ">" + output + "</external_" + name + ">"
+	if validCodexPageContext(name, output) {
+		text = "<external_" + name + ">\n" + output + "\n</external_" + name + ">"
+	}
+	return text, true
+}
+
+func knownCodexUntrustedContextName(name string) bool {
+	switch name {
+	case "codex_apps_open_page", "browser_info", "browser_tabs", "terminal_info", "goal_objective", "untrusted_context", "untrusted_content", "ide_context", "proposed_plan":
+		return true
+	}
+	return codexSelectedPageName.MatchString(name)
+}
+
 func validCodexUntrustedContext(name, output string) bool {
 	switch name {
-	case "browser_info", "goal_objective", "untrusted_context", "ide_context":
+	case "browser_info", "browser_tabs", "terminal_info", "goal_objective", "untrusted_context", "ide_context":
 		return strings.TrimSpace(output) != ""
 	case "untrusted_content":
 		// Codex 的匿名上下文可以是任意文本，包括空字符串。

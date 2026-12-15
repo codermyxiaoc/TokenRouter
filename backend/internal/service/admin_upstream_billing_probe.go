@@ -53,6 +53,7 @@ func applyBillingProbeSwitches(account *Account, probe, syncRate *bool) error {
 		delete(account.Extra, UpstreamBillingProbeExtraKey)
 		delete(account.Extra, UpstreamBillingProbeEnabledExtraKey)
 		delete(account.Extra, UpstreamBillingRateSyncEnabledExtraKey)
+		delete(account.Extra, UpstreamBillingGroupSyncEnabledExtraKey)
 		return nil
 	}
 	if probe != nil {
@@ -66,5 +67,25 @@ func applyBillingProbeSwitches(account *Account, probe, syncRate *bool) error {
 
 // 持久层锁内复核显式倍率与开关，避免旧编辑请求覆盖后台同步得到的新值。
 type accountBillingSettingsWriter interface {
-	UpdateWithAccountBillingSettings(context.Context, *Account, *bool, *bool, *float64) error
+	UpdateWithAccountBillingSettings(context.Context, *Account, AccountBillingSettingsUpdate) error
+}
+
+// AccountBillingSettingsUpdate 只传递管理员明确编辑的字段，防止旧表单覆盖后台更新。
+type AccountBillingSettingsUpdate struct {
+	ProbeEnabled, RateSyncEnabled, GroupSyncEnabled *bool
+	RateMultiplier                                  *float64
+	SetName, SetNotes                               bool
+}
+
+// 分组文案同步必须单独确认，不能靠导入或复制 Extra 开启，也不联动倍率同步。
+func normalizeBillingGroupSync(probe, groupSync *bool) (*bool, *bool, error) {
+	if groupSync != nil && *groupSync {
+		if probe != nil && !*probe {
+			return nil, nil, infraerrors.BadRequest("UPSTREAM_BILLING_GROUP_SYNC_REQUIRES_PROBE", "upstream group sync requires upstream billing probe")
+		}
+		probe = groupSync
+	} else if probe != nil && !*probe {
+		groupSync = probe
+	}
+	return probe, groupSync, nil
 }

@@ -68,6 +68,7 @@ func TestOpenAIQuotaServiceResetCreditUsesAutomaticSelectionAndRedeemRequestID(t
 		},
 	}
 	upstream := &codexInviteResetHTTPUpstreamStub{responses: []*http.Response{
+		codexInviteResetJSONResponse(`{"credits":[]}`),
 		codexInviteResetJSONResponse(`{"code":"reset","windows_reset":1}`),
 	}}
 	svc := NewOpenAIQuotaService(codexInviteResetAdminServiceStub{account: account}, upstream, nil, nil, nil)
@@ -77,11 +78,13 @@ func TestOpenAIQuotaServiceResetCreditUsesAutomaticSelectionAndRedeemRequestID(t
 	require.Equal(t, "reset", result.Code)
 	require.Equal(t, 1, result.WindowsReset)
 
-	require.Len(t, upstream.requests, 1)
-	require.Equal(t, "/backend-api/wham/rate-limit-reset-credits/consume", upstream.requests[0].URL.Path)
-	require.Equal(t, "application/json", upstream.requests[0].Header.Get("Content-Type"))
+	require.Len(t, upstream.requests, 2)
+	require.Equal(t, http.MethodGet, upstream.requests[0].Method)
+	require.Equal(t, http.MethodPost, upstream.requests[1].Method)
+	require.Equal(t, "/backend-api/wham/rate-limit-reset-credits/consume", upstream.requests[1].URL.Path)
+	require.Equal(t, "application/json", upstream.requests[1].Header.Get("Content-Type"))
 	var payload map[string]string
-	require.NoError(t, json.Unmarshal([]byte(upstream.bodies[0]), &payload))
+	require.NoError(t, json.Unmarshal([]byte(upstream.bodies[1]), &payload))
 	require.NotContains(t, payload, "credit_id")
 	require.NotEmpty(t, payload["redeem_request_id"])
 	require.Contains(t, payload["redeem_request_id"], "-")
@@ -98,6 +101,7 @@ func TestOpenAIQuotaServiceResetCreditReturnsUpstreamNoCreditResult(t *testing.T
 		},
 	}
 	upstream := &codexInviteResetHTTPUpstreamStub{responses: []*http.Response{
+		codexInviteResetJSONResponse(`{"credits":[]}`),
 		codexInviteResetJSONResponse(`{"code":"no_credit","windows_reset":0}`),
 	}}
 	svc := NewOpenAIQuotaService(codexInviteResetAdminServiceStub{account: account}, upstream, nil, nil, nil)
@@ -106,8 +110,10 @@ func TestOpenAIQuotaServiceResetCreditReturnsUpstreamNoCreditResult(t *testing.T
 	require.NoError(t, err)
 	require.Equal(t, "no_credit", result.Code)
 	require.Equal(t, 0, result.WindowsReset)
-	require.Len(t, upstream.requests, 1)
-	require.Equal(t, "/backend-api/wham/rate-limit-reset-credits/consume", upstream.requests[0].URL.Path)
+	require.Len(t, upstream.requests, 2)
+	require.Equal(t, http.MethodGet, upstream.requests[0].Method)
+	require.Equal(t, http.MethodPost, upstream.requests[1].Method)
+	require.Equal(t, "/backend-api/wham/rate-limit-reset-credits/consume", upstream.requests[1].URL.Path)
 }
 
 func TestOpenAIQuotaServiceCacheResetCreditsSnapshot(t *testing.T) {

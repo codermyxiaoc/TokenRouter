@@ -42,6 +42,7 @@ export default {
     },
 // Proxies
     proxies: {
+      lastCheckedAt: 'Checked {time}',
       title: 'Proxy Management',
       description: 'Manage proxy servers for accounts',
       createProxy: 'Create Proxy',
@@ -75,7 +76,9 @@ export default {
       dataExportFailed: 'Failed to export data',
       copyProxyUrl: 'Copy Proxy URL',
       urlCopied: 'Proxy URL copied',
-      searchProxies: 'Search proxies...',
+      searchProxies: 'Search proxy name or IP...',
+      selectorAccountCount: '{count} account | {count} accounts',
+      selectorAccountCountTitle: 'Accounts currently using this proxy',
       allProtocols: 'All Protocols',
       allStatus: 'All Status',
       protocols: {
@@ -518,6 +521,7 @@ export default {
     },
 // Usage Records
     usage: {
+      username: 'Username',
       title: 'Usage Records',
       description: 'View and manage all user usage records',
       userFilter: 'User',

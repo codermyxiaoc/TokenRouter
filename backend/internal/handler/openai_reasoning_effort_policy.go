@@ -51,8 +51,21 @@ func anthropicReasoningEffortPolicyForRequest(c *gin.Context, apiKey *service.AP
 
 // applyOpenAIReasoningEffortPolicyForRequest 在策略改写前保存客户端档位，并执行分组裁决。
 func applyOpenAIReasoningEffortPolicyForRequest(c *gin.Context, apiKey *service.APIKey, body []byte) ([]byte, bool, error) {
-	model := strings.TrimSpace(gjson.GetBytes(body, "model").String())
-	bindRequestedReasoningEffort(c, body, model)
+	return applyOpenAIReasoningEffortPolicyForRequestWithFields(c, apiKey, body, nil)
+}
+
+// Responses 复用入口扫描结果；Chat 仍按原协议读取档位。两条路径都在改写前记录请求值。
+func applyOpenAIReasoningEffortPolicyForRequestWithFields(c *gin.Context, apiKey *service.APIKey, body []byte, fields *openAIResponsesIngressFields) ([]byte, bool, error) {
+	if fields == nil {
+		bindRequestedReasoningEffort(c, body, gjson.GetBytes(body, "model").String())
+	} else if c != nil && c.Request != nil {
+		effort := service.CanonicalRequestedReasoningEffortWithFields(
+			body, fields.ReasoningEffort, fields.ReasoningEffortTop, fields.OutputConfigEffort, strings.TrimSpace(fields.Model),
+		)
+		if effort != nil {
+			c.Request = c.Request.WithContext(service.WithRequestedReasoningEffort(c.Request.Context(), *effort))
+		}
+	}
 	maxEffort, mappings, overLimit, ok := openAIReasoningEffortPolicyForRequest(c, apiKey)
 	if !ok {
 		return body, false, nil

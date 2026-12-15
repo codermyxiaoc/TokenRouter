@@ -2,6 +2,7 @@ package antigravity
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -55,7 +56,7 @@ func TestBuildParts_ThinkingBlockWithoutSignature(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			toolIDToName := make(map[string]string)
-			parts, _, err := buildParts(json.RawMessage(tt.content), toolIDToName, tt.allowDummyThought)
+			parts, _, err := buildParts(json.RawMessage(tt.content), toolIDToName, tt.allowDummyThought, false)
 
 			if err != nil {
 				t.Fatalf("buildParts() error = %v", err)
@@ -105,7 +106,7 @@ func TestBuildParts_ToolUseSignatureHandling(t *testing.T) {
 
 	t.Run("Gemini preserves provided tool_use signature", func(t *testing.T) {
 		toolIDToName := make(map[string]string)
-		parts, _, err := buildParts(json.RawMessage(content), toolIDToName, true)
+		parts, _, err := buildParts(json.RawMessage(content), toolIDToName, true, false)
 		if err != nil {
 			t.Fatalf("buildParts() error = %v", err)
 		}
@@ -122,7 +123,7 @@ func TestBuildParts_ToolUseSignatureHandling(t *testing.T) {
 			{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "ls"}}
 		]`
 		toolIDToName := make(map[string]string)
-		parts, _, err := buildParts(json.RawMessage(contentNoSig), toolIDToName, true)
+		parts, _, err := buildParts(json.RawMessage(contentNoSig), toolIDToName, true, false)
 		if err != nil {
 			t.Fatalf("buildParts() error = %v", err)
 		}
@@ -136,7 +137,7 @@ func TestBuildParts_ToolUseSignatureHandling(t *testing.T) {
 
 	t.Run("Claude model - preserve valid signature for tool_use", func(t *testing.T) {
 		toolIDToName := make(map[string]string)
-		parts, _, err := buildParts(json.RawMessage(content), toolIDToName, false)
+		parts, _, err := buildParts(json.RawMessage(content), toolIDToName, false, false)
 		if err != nil {
 			t.Fatalf("buildParts() error = %v", err)
 		}
@@ -772,6 +773,36 @@ func TestTransformClaudeToGemini_ToolResultImagesReachUpstream(t *testing.T) {
 	require.Equal(t, "d29ybGQ=", userParts[3].InlineData.Data)
 }
 
+func TestBuildParts_ParallelResultsWithInterleavedNotice(t *testing.T) {
+	for _, multimodal := range []bool{false, true} {
+		t.Run(fmt.Sprintf("multimodal=%t", multimodal), func(t *testing.T) {
+			content := json.RawMessage(`[
+				{"type":"tool_result","tool_use_id":"image-1","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"aGVsbG8="}}]},
+				{"type":"text","text":"Keep this notice."},
+				{"type":"tool_result","tool_use_id":"image-2","content":[{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"JVBERi0="}}]}
+			]`)
+			parts, stripped, err := buildParts(content, map[string]string{"image-1": "Read", "image-2": "Read"}, true, multimodal)
+			require.NoError(t, err)
+			require.False(t, stripped)
+			for i, id := range []string{"image-1", "image-2"} {
+				require.NotNil(t, parts[i].FunctionResponse)
+				require.Equal(t, id, parts[i].FunctionResponse.ID)
+			}
+			require.Equal(t, "Keep this notice.", parts[2].Text)
+			if multimodal {
+				require.Len(t, parts, 3)
+				require.Equal(t, "aGVsbG8=", parts[0].FunctionResponse.Parts[0].InlineData.Data)
+				require.Equal(t, "JVBERi0=", parts[1].FunctionResponse.Parts[0].InlineData.Data)
+			} else {
+				require.Len(t, parts, 5)
+				require.Equal(t, "aGVsbG8=", parts[3].InlineData.Data)
+				require.Equal(t, "application/pdf", parts[4].InlineData.MimeType)
+				require.Equal(t, "JVBERi0=", parts[4].InlineData.Data)
+			}
+		})
+	}
+}
+
 // 并行工具结果中的图片必须排在所有 functionResponse 之后，保持 functionResponse 连续，否则上游返回 400。
 func TestBuildParts_ParallelToolResultMediaAfterFunctionResponses(t *testing.T) {
 	content := `[
@@ -780,7 +811,7 @@ func TestBuildParts_ParallelToolResultMediaAfterFunctionResponses(t *testing.T) 
 		{"type":"tool_result","tool_use_id":"call_cmd_3","content":"README.md"}
 	]`
 	toolIDToName := map[string]string{"call_img_1": "view_image", "call_img_2": "view_image", "call_cmd_3": "exec_command"}
-	parts, _, err := buildParts(json.RawMessage(content), toolIDToName, true)
+	parts, _, err := buildParts(json.RawMessage(content), toolIDToName, true, false)
 	require.NoError(t, err)
 	require.Len(t, parts, 5)
 	for i, id := range []string{"call_img_1", "call_img_2", "call_cmd_3"} {

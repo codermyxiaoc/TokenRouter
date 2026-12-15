@@ -62,7 +62,12 @@ func requireSameCompactionNormalization(t *testing.T, body []byte) {
 	want, wantChanged, wantErr := referenceNormalizeCompactionTriggerInputOrder(body)
 	require.Equal(t, wantErr != nil, err != nil, "error mismatch for %s", body)
 	require.Equal(t, wantChanged, changed, "changed mismatch for %s", body)
-	require.Equal(t, string(want), string(got), "body mismatch for %s", body)
+	// 快速重排保留原对象键顺序，比较解码语义。未改写时仍要求逐字节相同。
+	if changed && err == nil {
+		require.JSONEq(t, string(want), string(got), "body mismatch for %s", body)
+	} else {
+		require.Equal(t, string(want), string(got), "body mismatch for %s", body)
+	}
 }
 
 func TestCompactionTriggerOrderFastPathMatchesDecode(t *testing.T) {
@@ -152,6 +157,30 @@ func TestResponsesInputHasFunctionCallOutputNamed(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			require.Equal(t, tc.want, ResponsesInputHasFunctionCallOutputNamed([]byte(tc.body), "automation_update", "codex_apps_selected_page_part_"))
+		})
+	}
+}
+
+func TestResponsesInputHasAgentFunctionCallOutput(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want bool
+	}{
+		{"unknown name", `{"input":[{"type":"function_call_output","namespace":"agent","name":"browser_tabs","output":"tabs"}]}`, true},
+		{"blank call id", `{"input":[{"type":"function_call_output","namespace":"agent","name":"browser_tabs","call_id":" ","output":"tabs"}]}`, true},
+		{"no namespace", `{"input":[{"type":"function_call_output","name":"read_file","output":"body"}]}`, false},
+		{"other namespace", `{"input":[{"type":"function_call_output","namespace":"codex_app","name":"read_file","output":"body"}]}`, false},
+		{"real call id", `{"input":[{"type":"function_call_output","namespace":"agent","name":"browser_tabs","call_id":"call_real","output":"tabs"}]}`, false},
+		{"escaped type", `{"input":[{"` + jsonUEscape("0074") + `ype":"function_call_output","namespace":"agent","name":"browser_tabs"}]}`, true},
+		{"escaped namespace", `{"input":[{"type":"function_call_output","namespace":"` + jsonUEscape("0061") + `gent","name":"browser_tabs"}]}`, true},
+		{"type not output", `{"input":[{"type":"function_call","namespace":"agent","name":"browser_tabs"}]}`, false},
+		{"non-object item", `{"input":["function_call_output agent browser_tabs"]}`, false},
+		{"input not array", `{"input":{"type":"function_call_output","namespace":"agent","name":"browser_tabs"}}`, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, ResponsesInputHasAgentFunctionCallOutput([]byte(tc.body)))
 		})
 	}
 }

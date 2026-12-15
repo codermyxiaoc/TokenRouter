@@ -176,7 +176,7 @@ func (s *OpenAIGatewayService) buildOpenAIWSHeaders(
 
 	// 账号级请求头覆写（仅 openai api_key 账号启用时生效；OAuth 路径 no-op）。
 	// 覆盖所有 WS 模式（ctx_pool/dedicated/passthrough）的握手头。
-	account.ApplyHeaderOverrides(headers)
+	account.ApplyHeaderOverrides(withHeaderOverrideConnectionScope(ctx), headers)
 	// HTTP 与 WebSocket 共用同一份 Codex 会话级能力协商，连接池也会据此
 	// 隔离不兼容握手。
 	applyOpenAICodexBetaFeatures(c, account, headers)
@@ -238,6 +238,32 @@ func setOpenAIWSTurnMetadata(payload map[string]any, turnMetadata string) {
 	default:
 		payload["client_metadata"] = map[string]any{
 			openAIWSTurnMetadataHeader: metadata,
+		}
+	}
+}
+
+func setOpenAIWSWindowIDMetadata(payload map[string]any, windowID string) {
+	if len(payload) == 0 {
+		return
+	}
+	id := strings.TrimSpace(windowID)
+	if id == "" {
+		return
+	}
+	switch existing := payload["client_metadata"].(type) {
+	case map[string]any:
+		existing["x-codex-window-id"] = id
+		payload["client_metadata"] = existing
+	case map[string]string:
+		next := make(map[string]any, len(existing)+1)
+		for k, v := range existing {
+			next[k] = v
+		}
+		next["x-codex-window-id"] = id
+		payload["client_metadata"] = next
+	default:
+		payload["client_metadata"] = map[string]any{
+			"x-codex-window-id": id,
 		}
 	}
 }
@@ -373,6 +399,45 @@ func setPreviousResponseIDToRawPayload(payload []byte, previousResponseID string
 		return nil, marshalErr
 	}
 	return rebuilt, nil
+}
+
+// Codex 本地窗口切换后，旧父响应与本窗口的重放历史不再有效。
+type openAIWSContextWindowBoundary struct {
+	WindowID                  string
+	Changed                   bool
+	PreviousResponseIDRemoved bool
+}
+
+func openAIWSPayloadCodexWindowID(payload []byte) string {
+	if len(payload) == 0 {
+		return ""
+	}
+	if windowID := strings.TrimSpace(gjson.GetBytes(payload, "client_metadata.x-codex-window-id").String()); windowID != "" {
+		return windowID
+	}
+	turnMetadata := strings.TrimSpace(gjson.GetBytes(payload, "client_metadata.x-codex-turn-metadata").String())
+	if turnMetadata == "" {
+		return ""
+	}
+	return strings.TrimSpace(gjson.Get(turnMetadata, "window_id").String())
+}
+
+func normalizeOpenAIWSContextWindowBoundary(
+	payload []byte,
+	previousWindowID string,
+) ([]byte, openAIWSContextWindowBoundary, error) {
+	currentWindowID := openAIWSPayloadCodexWindowID(payload)
+	boundary := openAIWSContextWindowBoundary{WindowID: currentWindowID}
+	if previousWindowID == "" || currentWindowID == "" || currentWindowID == previousWindowID {
+		return payload, boundary, nil
+	}
+	boundary.Changed = true
+	updated, removed, err := dropPreviousResponseIDFromRawPayload(payload)
+	if err != nil {
+		return payload, boundary, err
+	}
+	boundary.PreviousResponseIDRemoved = removed
+	return updated, boundary, nil
 }
 
 func shouldInferIngressFunctionCallOutputPreviousResponseID(
@@ -594,9 +659,18 @@ func openAIWSRawItemsHasPrefix(items []json.RawMessage, prefix []json.RawMessage
 
 func openAIWSRawItemsHasFunctionCallOutput(items []json.RawMessage) bool {
 	for _, item := range items {
-		if isCodexToolCallOutputItemType(gjson.GetBytes(item, "type").String()) {
-			return true
+		itemType := gjson.GetBytes(item, "type").String()
+		if !isCodexToolCallOutputItemType(itemType) {
+			continue
 		}
+		if isStandaloneNamedFunctionCallOutput(
+			itemType,
+			gjson.GetBytes(item, "call_id").String(),
+			gjson.GetBytes(item, "name").String(),
+		) {
+			continue
+		}
+		return true
 	}
 	return false
 }
@@ -617,6 +691,9 @@ func openAIWSRawItemsHaveToolCallContextForOutputs(items []json.RawMessage) bool
 				contextCallIDs[callID] = struct{}{}
 			}
 		case isCodexToolCallOutputItemType(itemType):
+			if isStandaloneNamedFunctionCallOutput(itemType, callID, gjson.GetBytes(item, "name").String()) {
+				continue
+			}
 			if callID == "" {
 				return false
 			}
@@ -682,14 +759,21 @@ func openAIWSRawPayloadHasToolCallOutput(payload []byte) bool {
 	}
 	if input.IsArray() {
 		for _, item := range input.Array() {
-			if isCodexToolCallOutputItemType(item.Get("type").String()) {
-				return true
+			itemType := item.Get("type").String()
+			if !isCodexToolCallOutputItemType(itemType) {
+				continue
 			}
+			if isStandaloneNamedFunctionCallOutput(itemType, item.Get("call_id").String(), item.Get("name").String()) {
+				continue
+			}
+			return true
 		}
 		return false
 	}
 	if input.Type == gjson.JSON {
-		return isCodexToolCallOutputItemType(input.Get("type").String())
+		itemType := input.Get("type").String()
+		return isCodexToolCallOutputItemType(itemType) &&
+			!isStandaloneNamedFunctionCallOutput(itemType, input.Get("call_id").String(), input.Get("name").String())
 	}
 	return false
 }

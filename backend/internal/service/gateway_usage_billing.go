@@ -411,6 +411,7 @@ func applyUsageBilling(ctx context.Context, requestID string, usageLog *UsageLog
 		}
 	}
 
+	p.BalanceNotificationKey = balanceNotifyDeductionKey(cmd.APIKeyID, cmd.RequestID)
 	finalizeUsageBilling(p, deps, result)
 	return true, nil
 }
@@ -477,7 +478,7 @@ func notifyBalanceLow(p *usageBillingParams, deps *billingDeps, result *UsageBil
 		"threshold", p.User.BalanceNotifyThreshold,
 		"result_has_new_balance", result != nil && result.NewBalance != nil,
 	)
-	deps.balanceNotifyService.CheckBalanceAfterDeduction(context.Background(), p.User, oldBalance, balanceAmount)
+	deps.balanceNotifyService.CheckBalanceAfterDeductionWithKey(context.Background(), p.User, oldBalance, balanceAmount, p.BalanceNotificationKey)
 }
 
 // resolveOldBalance returns the pre-deduction balance.

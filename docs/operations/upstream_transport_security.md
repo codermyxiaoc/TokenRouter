@@ -16,6 +16,8 @@
 
 代理支持 `http`、`https`、`socks5` 和 `socks5h`，可保存过期时间、健康状态和延迟结果。管理端测试与周期健康检查使用真实代理链，但不得把代理密码写入日志或响应。
 
+代理列表支持按名称和主机地址（含 IP）搜索，可查看最近检测所得的出口 IP、地区与时间。配置的代理主机与探测到的出口 IP 是不同字段。账号新建、编辑和批量编辑弹窗打开时刷新代理关联账号数，刷新失败时保留上次成功结果。
+
 管理员更新代理的 `username`/`password` 使用字段存在性区分操作：省略或 JSON `null` 保留原值，显式空字符串清空；HTTP 入口继续移除首尾空白，因此全空白输入也表示清空。前端只有实际编辑过密码才提交该字段，未编辑不覆盖；账号或代理导入在复用既有代理、仅补充状态或到期元数据时省略凭据，避免旧读取值覆盖并发更新的新密码。更新继续经过现有仓储失效边界，到期、备份代理和直连回退配置沿用原契约。
 
 代理到期后，维护服务按配置选择：
@@ -60,6 +62,8 @@ OpenAI 隐私设置和 `chatgpt.com` 账号/套餐检查使用独立的 Firefox 
 平台默认端点、管理员允许的兼容上游和对象/媒体下载可能使用不同 allowlist，但都不能直接信任上游返回的任意 URL。默认上游 host 包含 Kimi/Moonshot、Zhipu/Z.ai、DeepSeek 和 MiniMax 官方域名；MiniMax 包括 `api.minimax.io`、`api.minimax.cn` 与旧 `api.minimaxi.com`。CN 周期监控只对这些官方 host 直接运行，自定义中继即使可用于手动请求，也必须在 allowlist 已启用且显式命中时才能被后台周期访问。Grok 视频 content 等下载通过服务端凭据代理时仍需验证任务归属和最终目标。
 
 ## Header 与凭据边界
+
+仅 API Key 账号支持管理员在覆写值中配置 `{{user_id}}`、`{{api_key_id}}`、`{{group_id}}` 或 `{{request_id}}`。这些变量会向指定上游披露对应标识，配置前需确认接收方。认证上下文缺失、变量无值或不允许解析时，整条头都不发送，同时移除客户端提供的同名头。请求 ID 会限制长度和字符范围，连接级握手不使用请求 ID。WebSocket 复用还要匹配上报身份，运维记录会遮蔽模板中的固定文字。
 
 Header override 只对 Anthropic/OpenAI/Kimi/Zhipu/DeepSeek/MiniMax 的 API Key 账号，以及 Grok 的 API Key/OAuth 账号生效。保存时会规范化名称和值并拒绝重复或非法条目，读取旧数据时还会再次过滤。Authorization、API Key、Proxy-Authorization、Host、Cookie、会话隔离头、hop-by-hop 和 transport 控制头都在禁止名单中，不能通过账号字段覆盖。OpenAI 的 `x-codex-routing-hint` 也属于网关自有控制头：出站构造会先删除调用方与账号覆盖提供的所有大小写变体，再仅为 OAuth 请求按最终模型和有效服务层级生成，API Key 路径不得透传。
 

@@ -125,8 +125,22 @@ func ResponsesToAnthropicRequest(req *ResponsesRequest, upstreamModel ...string)
 			}
 		}
 	}
+	ensureMaxTokensAboveThinkingBudget(out)
 
 	return out, nil
+}
+
+// 在思考预算之上为最终回答预留输出空间。
+const thinkingBudgetMaxTokensPadding = 1000
+
+// 保证启用思考时的输出上限高于思考预算。
+func ensureMaxTokensAboveThinkingBudget(out *AnthropicRequest) {
+	if out == nil || out.Thinking == nil || out.Thinking.Type != "enabled" {
+		return
+	}
+	if budget := out.Thinking.BudgetTokens; budget > 0 && out.MaxTokens <= budget {
+		out.MaxTokens = budget + thinkingBudgetMaxTokensPadding
+	}
 }
 
 // defaultThinkingBudget returns a sensible thinking budget based on effort level.
@@ -674,19 +688,19 @@ func parseContentBlocks(raw json.RawMessage) []AnthropicContentBlock {
 func convertResponsesToAnthropicTools(tools []ResponsesTool) []AnthropicTool {
 	var out []AnthropicTool
 	for _, t := range tools {
-		switch t.Type {
-		case "web_search", "google_search", "web_search_20250305":
+		switch {
+		case strings.HasPrefix(t.Type, "web_search"), t.Type == "google_search":
 			out = append(out, AnthropicTool{
 				Type: "web_search_20250305",
 				Name: "web_search",
 			})
-		case "function":
+		case t.Type == "function":
 			out = append(out, AnthropicTool{
 				Name:        t.Name,
 				Description: t.Description,
 				InputSchema: normalizeAnthropicInputSchema(t.Parameters),
 			})
-		case "custom":
+		case t.Type == "custom":
 			out = append(out, AnthropicTool{
 				Name:        t.Name,
 				Description: t.Description,

@@ -850,6 +850,31 @@ func TestOpenAISelectAccountWithLoadAwareness_ImageRateLimitSkipsOnlyImageReques
 	}
 }
 
+// 初筛耗尽时仍需记录每个账号的冷却原因。
+func TestOpenAISelectAccountWithLoadAwareness_NoAvailableErrorReportsModelCooldownReason(t *testing.T) {
+	groupID := int64(1)
+	limited := Account{
+		ID:          1,
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeAPIKey,
+		Status:      StatusActive,
+		Schedulable: true,
+		Concurrency: 1,
+		Extra:       modelRateLimitExtra("gpt-5.4", time.Now().Add(10*time.Minute).UTC().Format(time.RFC3339), openAIImageRateLimitReason),
+	}
+	svc := &OpenAIGatewayService{
+		accountRepo:        stubOpenAIAccountRepo{accounts: []Account{limited}},
+		concurrencyService: NewConcurrencyService(stubConcurrencyCache{}),
+	}
+
+	selection, err := svc.SelectAccountWithLoadAwareness(WithOpenAIImageGenerationIntent(context.Background()), &groupID, "", "gpt-5.4", nil)
+	require.Error(t, err)
+	require.ErrorIs(t, err, ErrNoAvailableAccounts)
+	require.Nil(t, selection)
+	require.Contains(t, err.Error(), "pool=1, filtered: model_rate_limited=1")
+	require.Contains(t, err.Error(), "model_rate_limited_reasons=openai_image_rate_limited:1")
+}
+
 func TestOpenAISelectAccountWithLoadAwareness_FiltersUnschedulableWhenNoConcurrencyService(t *testing.T) {
 	now := time.Now()
 	resetAt := now.Add(10 * time.Minute)

@@ -30,6 +30,23 @@ func (e ResponsesStreamEvent) MarshalJSON() ([]byte, error) {
 		}
 		return json.Marshal(m)
 
+	case "response.output_text.annotation.added":
+		m := e.wireBase()
+		e.putItemID(m)
+		m["output_index"] = e.OutputIndex
+		m["content_index"] = e.ContentIndex
+		m["annotation_index"] = e.AnnotationIndex
+		if e.Annotation != nil {
+			m["annotation"] = e.Annotation
+		}
+		return json.Marshal(m)
+
+	case "response.web_search_call.in_progress", "response.web_search_call.searching", "response.web_search_call.completed":
+		m := e.wireBase()
+		e.putItemID(m)
+		m["output_index"] = e.OutputIndex
+		return json.Marshal(m)
+
 	case "response.content_part.added", "response.content_part.done":
 		m := e.wireBase()
 		e.putItemID(m)
@@ -124,13 +141,20 @@ func (e ResponsesStreamEvent) putItemID(m map[string]any) {
 // text/annotations/logprobs。
 func outputTextPartWire(part *ResponsesContentPart) map[string]any {
 	text := ""
+	annotations := []any{}
 	if part != nil {
 		text = part.Text
+		if len(part.Annotations) > 0 {
+			annotations = make([]any, len(part.Annotations))
+			for i, ann := range part.Annotations {
+				annotations[i] = ann
+			}
+		}
 	}
 	return map[string]any{
 		"type":        "output_text",
 		"text":        text,
-		"annotations": []any{},
+		"annotations": annotations,
 		"logprobs":    []any{},
 	}
 }
@@ -194,6 +218,10 @@ func responsesItemWire(item *ResponsesOutput) map[string]any {
 		m["call_id"] = item.CallID
 		m["execution"] = "client"
 		m["arguments"] = toolSearchCallArgumentsJSON(item.Arguments)
+	case "web_search_call":
+		if item.Action != nil {
+			m["action"] = item.Action
+		}
 	}
 	return m
 }

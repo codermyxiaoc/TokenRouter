@@ -12,7 +12,21 @@
       class="space-y-5"
     >
       <div>
-        <label class="input-label">{{ t('common.name') }}</label>
+        <div class="mb-1 flex flex-wrap items-center justify-between gap-2">
+          <label class="input-label mb-0">{{ t('common.name') }}</label>
+          <UpstreamGroupSyncButton
+            v-if="upstreamBillingEligible"
+            v-model:name="form.name"
+            v-model:notes="form.notes"
+            :source="upstreamGroupSource"
+            allow-auto
+            :auto="upstreamGroupSyncEnabled"
+            @update:auto="setUpstreamGroupSync"
+          />
+        </div>
+        <p v-if="upstreamBillingEligible && upstreamGroupSyncEnabled" class="input-hint">
+          {{ t('admin.accounts.upstreamBilling.autoSyncGroupHint') }}
+        </p>
         <input v-model="form.name" type="text" required class="input" data-tour="edit-account-form-name" />
       </div>
       <div>
@@ -794,6 +808,7 @@
 
           <HeaderOverrideEditor
             :rows="headerOverrideRows"
+            :allow-variables="headerOverrideAllowVariables"
             @update:rows="headerOverrideRows = $event"
           />
         </div>
@@ -1704,6 +1719,14 @@
       </div>
 
 
+      <label v-if="account?.platform === 'openai' && account.type === 'apikey' && isCustomOpenAIBaseUrl(editBaseUrl)" class="flex items-start gap-3 border-t border-gray-200 pt-4 dark:border-dark-600">
+        <input v-model="ignoreDefaultTierDowngrade" type="checkbox" class="mt-1 rounded text-primary-600" data-testid="ignore-default-service-tier-downgrade" />
+        <span>
+          <span class="input-label">{{ t('admin.accounts.openai.ignoreDefaultServiceTierDowngrade') }}</span>
+          <span class="input-hint block">{{ t('admin.accounts.openai.ignoreDefaultServiceTierDowngradeDesc') }}</span>
+        </span>
+      </label>
+
       <div
         v-if="supportsAccountSchedulingThresholdOverride"
         class="border-t border-gray-200 pt-4 dark:border-dark-600"
@@ -2270,6 +2293,38 @@
               :class="[
                 'pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out',
                 codexCLIOnlyAllowClaudeCodeEnabled ? 'translate-x-5' : 'translate-x-0'
+              ]"
+            />
+          </button>
+        </div>
+      </div>
+
+      <div
+        v-if="account?.platform === 'openai' && (account?.type === 'oauth' || account?.type === 'setup-token')"
+        class="border-t border-gray-200 pt-4 dark:border-dark-600"
+      >
+        <div class="flex items-center justify-between">
+          <div>
+            <label class="input-label mb-0">{{ t('admin.accounts.openai.codexRequestCompression') }}</label>
+            <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+              {{ t('admin.accounts.openai.codexRequestCompressionDesc') }}
+            </p>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            data-testid="edit-codex-request-compression-toggle"
+            :aria-checked="codexRequestCompressionEnabled"
+            @click="codexRequestCompressionEnabled = !codexRequestCompressionEnabled"
+            :class="[
+              'relative inline-flex h-6 w-11 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-primary-500 focus:ring-offset-2',
+              codexRequestCompressionEnabled ? 'bg-primary-600' : 'bg-gray-200 dark:bg-dark-600'
+            ]"
+          >
+            <span
+              :class="[
+                'pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out',
+                codexRequestCompressionEnabled ? 'translate-x-5' : 'translate-x-0'
               ]"
             />
           </button>
@@ -2948,22 +3003,15 @@
               {{ t('admin.accounts.mixedScheduling') }}
             </span>
           </label>
-          <div class="group relative">
-            <span
-              class="inline-flex h-4 w-4 cursor-help items-center justify-center rounded-full bg-gray-200 text-xs text-gray-500 hover:bg-gray-300 dark:bg-dark-600 dark:text-gray-400 dark:hover:bg-dark-500"
-            >
-              ?
-            </span>
-            <!-- Tooltip（向下显示避免被弹窗裁剪） -->
-            <div
-              class="pointer-events-none absolute left-0 top-full z-[100] mt-1.5 w-72 rounded bg-gray-900 px-3 py-2 text-xs text-white opacity-0 transition-opacity group-hover:opacity-100 dark:bg-gray-700"
-            >
-              {{ t('admin.accounts.mixedSchedulingTooltip') }}
-              <div
-                class="absolute bottom-full left-3 border-4 border-transparent border-b-gray-900 dark:border-b-gray-700"
-              ></div>
-            </div>
-          </div>
+          <HelpTooltip :content="t('admin.accounts.mixedSchedulingTooltip')" width-class="w-72">
+            <template #trigger>
+              <span
+                class="inline-flex h-4 w-4 cursor-help items-center justify-center rounded-full bg-gray-200 text-xs text-gray-500 hover:bg-gray-300 dark:bg-dark-600 dark:text-gray-400 dark:hover:bg-dark-500"
+              >
+                ?
+              </span>
+            </template>
+          </HelpTooltip>
         </div>
         <div v-if="account?.platform === 'antigravity'" class="mt-3 flex items-center gap-2">
           <label class="flex cursor-pointer items-center gap-2">
@@ -2976,21 +3024,15 @@
               {{ t('admin.accounts.allowOverages') }}
             </span>
           </label>
-          <div class="group relative">
-            <span
-              class="inline-flex h-4 w-4 cursor-help items-center justify-center rounded-full bg-gray-200 text-xs text-gray-500 hover:bg-gray-300 dark:bg-dark-600 dark:text-gray-400 dark:hover:bg-dark-500"
-            >
-              ?
-            </span>
-            <div
-              class="pointer-events-none absolute left-0 top-full z-[100] mt-1.5 w-72 rounded bg-gray-900 px-3 py-2 text-xs text-white opacity-0 transition-opacity group-hover:opacity-100 dark:bg-gray-700"
-            >
-              {{ t('admin.accounts.allowOveragesTooltip') }}
-              <div
-                class="absolute bottom-full left-3 border-4 border-transparent border-b-gray-900 dark:border-b-gray-700"
-              ></div>
-            </div>
-          </div>
+          <HelpTooltip :content="t('admin.accounts.allowOveragesTooltip')" width-class="w-72">
+            <template #trigger>
+              <span
+                class="inline-flex h-4 w-4 cursor-help items-center justify-center rounded-full bg-gray-200 text-xs text-gray-500 hover:bg-gray-300 dark:bg-dark-600 dark:text-gray-400 dark:hover:bg-dark-500"
+              >
+                ?
+              </span>
+            </template>
+          </HelpTooltip>
         </div>
       </div>
 
@@ -3058,12 +3100,15 @@
 </template>
 
 <script setup lang="ts">
+import { OPENAI_IGNORE_DEFAULT_SERVICE_TIER_DOWNGRADE_EXTRA_KEY as tierOverrideKey, isCustomOpenAIBaseUrl } from './openaiServiceTierBilling'
+import { SCHEDULING_THRESHOLD_PLATFORMS } from '@/api/admin/settings'
 import { supportsAccountQuota } from '@/utils/accountQuota'
 import VideoAccountFields from '@/components/account/VideoAccountFields.vue'
 import { createVideoAccountForm, stripLegacyVideoCredentials, validateVideoAccountForm, videoAccountCredentials } from '@/components/account/videoAccountConfig'
 
 import { ref, reactive, computed, watch, nextTick } from 'vue'
 import { useI18n } from 'vue-i18n'
+import UpstreamGroupSyncButton from './UpstreamGroupSyncButton.vue'
 import UpstreamBillingToggle from './UpstreamBillingToggle.vue'
 import { isUpstreamBillingEligible, updateUpstreamBillingFlags } from '@/utils/upstreamBilling'
 import { useAppStore } from '@/stores/app'
@@ -3482,6 +3527,8 @@ const customErrorCodeInput = ref<number | null>(null)
 const headerOverrideEnabled = ref(false)
 const headerOverrideRows = ref<HeaderOverrideRow[]>([])
 
+// 身份上报变量仅 api_key 账号可用：OAuth 订阅上游不能收到网关用户身份
+const headerOverrideAllowVariables = computed(() => props.account?.type === 'apikey')
 const headerOverrideCapable = computed(
   () => !!props.account && isHeaderOverrideCapable(props.account.platform, props.account.type)
 )
@@ -3501,9 +3548,33 @@ const autoPause7dDisabled = ref(false)
 const mixedScheduling = ref(false) // For antigravity accounts: enable mixed scheduling
 // 上游ID：直接上游声明请求标识的响应头名，留空不记录。
 // 同步开关启用时联动探测；默认不替已有账号开启。
+// 同步分组文案不应同时设置账号成本倍率。
+const billingBaseUrl = computed(() => (
+  isCNApiKeyAccount.value && editApiProtocol.value === 'adaptive'
+    ? editAdaptiveBaseUrls.value.chat_completions
+    : editBaseUrl.value
+).trim())
+const savedBillingBaseUrl = ref('')
+const upstreamGroupSource = computed(() => {
+  const account = props.account
+  if (!account) return null
+  const apiKey = editApiKey.value.trim()
+  if (apiKey && billingBaseUrl.value) {
+    return { platform: account.platform, base_url: billingBaseUrl.value, api_key: apiKey, proxy_id: form.proxy_id }
+  }
+  // 修改地址或代理后要求重填密钥，禁止把原凭据带到草稿地址。
+  if (apiKey || billingBaseUrl.value !== savedBillingBaseUrl.value || (form.proxy_id ?? null) !== (account.proxy_id ?? null)) return null
+  return { account_id: account.id }
+})
+const upstreamGroupSyncEnabled = ref(false)
+function setUpstreamGroupSync(enabled: boolean) {
+  upstreamGroupSyncEnabled.value = enabled
+  if (enabled) setUpstreamBillingFlag('probe', true)
+}
 const upstreamBillingFlags = ref({ probe: false, sync: false })
 const upstreamBillingEligible = computed(() => !!props.account && isUpstreamBillingEligible(props.account))
 const setUpstreamBillingFlag = (field: 'probe' | 'sync', enabled: boolean) => {
+  if (field === 'probe' && !enabled) upstreamGroupSyncEnabled.value = false
   upstreamBillingFlags.value = updateUpstreamBillingFlags(upstreamBillingFlags.value, field, enabled)
 }
 const upstreamRequestIdHeader = ref('')
@@ -3582,6 +3653,14 @@ const customBaseUrlEnabled = ref(false)
 const customBaseUrl = ref('')
 
 // OpenAI 自动透传开关（OAuth/API Key）
+// 开关只影响管理员明确选择的自定义中转。
+const ignoreDefaultTierDowngrade = ref(false)
+watch(editBaseUrl, (url) => {
+  // 编辑地址时不沿用旧中转开关，初始化时保留账号原设置。
+  if (url.trim() !== String(props.account?.credentials?.base_url ?? '').trim()) {
+    ignoreDefaultTierDowngrade.value = false
+  }
+})
 const openaiPassthroughEnabled = ref(false)
 // 透传账号显式开启“调度时按模型过滤”（extra.openai_passthrough_model_filter）
 const openaiPassthroughModelFilterEnabled = ref(false)
@@ -3601,6 +3680,7 @@ const openaiOAuthResponsesWebSocketV2Mode = ref<OpenAIWSMode>(OPENAI_WS_MODE_OFF
 const openaiAPIKeyResponsesWebSocketV2Mode = ref<OpenAIWSMode>(OPENAI_WS_MODE_OFF)
 const codexCLIOnlyAllowClaudeCodeEnabled = ref(false)
 const openAIOAuthClientPolicy = ref<OpenAIOAuthClientPolicy>('any')
+const codexRequestCompressionEnabled = ref(false)
 type CodexFingerprintMode = 'off' | 'device' | 'session' | 'full'
 const codexFingerprintMode = ref<CodexFingerprintMode>('off')
 const codexImageToolMode = ref<CodexImageToolMode>('inherit')
@@ -4105,6 +4185,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
   form.load_factor = newAccount.load_factor ?? null
   form.priority = newAccount.priority
   form.rate_multiplier = newAccount.rate_multiplier ?? 1
+  upstreamGroupSyncEnabled.value = newAccount.extra?.upstream_billing_group_sync_enabled === true
   upstreamBillingFlags.value = {
     probe: newAccount.extra?.upstream_billing_probe_enabled === true,
     sync: newAccount.extra?.upstream_billing_rate_sync_enabled === true
@@ -4181,12 +4262,14 @@ const syncFormFromAccount = (newAccount: Account | null) => {
   openaiAPIKeyResponsesWebSocketV2Mode.value = OPENAI_WS_MODE_OFF
   codexCLIOnlyAllowClaudeCodeEnabled.value = false
   openAIOAuthClientPolicy.value = 'any'
+  codexRequestCompressionEnabled.value = false
   codexFingerprintMode.value = 'off'
   codexImageToolMode.value = 'inherit'
   anthropicPassthroughEnabled.value = false
   anthropicAPIKeyAuthScheme.value = 'x_api_key'
   webSearchEmulationMode.value = 'default'
   if (newAccount.platform === 'openai' && (newAccount.type === 'oauth' || newAccount.type === 'setup-token' || newAccount.type === 'apikey')) {
+    ignoreDefaultTierDowngrade.value = newAccount.type === 'apikey' && extra?.[tierOverrideKey] === true
     openaiPassthroughEnabled.value = extra?.openai_passthrough === true || extra?.openai_oauth_passthrough === true
     openaiPassthroughModelFilterEnabled.value = extra?.openai_passthrough_model_filter === true
     openaiFlattenNamespacesEnabled.value =
@@ -4221,6 +4304,10 @@ const syncFormFromAccount = (newAccount: Account | null) => {
       fallbackEnabledKeys: ['responses_websockets_v2_enabled', 'openai_ws_enabled'],
       defaultMode: OPENAI_WS_MODE_OFF
     })
+    // 两类 Codex 凭据共享压缩设置，编辑其它字段时也须保留原值。
+    if (newAccount.type === 'oauth' || newAccount.type === 'setup-token') {
+      codexRequestCompressionEnabled.value = extra?.codex_request_compression === true
+    }
     if (newAccount.type === 'oauth') {
       openAIOAuthClientPolicy.value = normalizeOpenAIOAuthClientPolicy(extra?.openai_oauth_client_policy, extra?.codex_cli_only)
       codexCLIOnlyAllowClaudeCodeEnabled.value =
@@ -4561,6 +4648,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
     selectedErrorCodes.value = []
   }
   editApiKey.value = ''
+  savedBillingBaseUrl.value = billingBaseUrl.value
 }
 
 async function loadTLSProfiles() {
@@ -4831,7 +4919,7 @@ const applyTempUnschedConfig = (credentials: Record<string, unknown>) => {
 function supportsAccountSchedulingThresholdOverridePlatform(
   platform: Account['platform'] | undefined
 ) {
-  return platform === 'openai' || platform === 'anthropic' || platform === 'grok' || platform === 'command_code'
+  return !!platform && (SCHEDULING_THRESHOLD_PLATFORMS as readonly string[]).includes(platform)
 }
 
 function normalizeAccountSchedulingThresholdOverride(value: unknown): number | null {
@@ -5191,6 +5279,11 @@ const handleSubmit = async () => {
 
   const updatePayload: Record<string, unknown> = { ...form }
   if (upstreamBillingEligible.value) {
+    if (form.name === props.account.name) delete updatePayload.name
+    if (form.notes === (props.account.notes || '')) delete updatePayload.notes
+    if (upstreamGroupSyncEnabled.value !== (props.account.extra?.upstream_billing_group_sync_enabled === true)) {
+      updatePayload.upstream_billing_group_sync_enabled = upstreamGroupSyncEnabled.value
+    }
     const previousProbe = props.account.extra?.upstream_billing_probe_enabled === true
     const previousSync = props.account.extra?.upstream_billing_rate_sync_enabled === true
     if (upstreamBillingFlags.value.probe !== previousProbe || upstreamBillingFlags.value.sync !== previousSync) {
@@ -5380,7 +5473,9 @@ const handleSubmit = async () => {
       // 为支持该功能的平台 API Key 账号写入请求头覆写。
       if (isHeaderOverrideCapable(props.account.platform, 'apikey')) {
         if (headerOverrideEnabled.value) {
-          const headerError = validateHeaderOverrideRows(headerOverrideRows.value)
+          const headerError = validateHeaderOverrideRows(headerOverrideRows.value, {
+            allowVariables: headerOverrideAllowVariables.value
+          })
           if (headerError) {
             appStore.showError(t(`admin.accounts.headerOverride.${headerError}`))
             return
@@ -5602,7 +5697,9 @@ const handleSubmit = async () => {
       }
 
       if (headerOverrideEnabled.value) {
-        const headerError = validateHeaderOverrideRows(headerOverrideRows.value)
+        const headerError = validateHeaderOverrideRows(headerOverrideRows.value, {
+            allowVariables: headerOverrideAllowVariables.value
+          })
         if (headerError) {
           appStore.showError(t(`admin.accounts.headerOverride.${headerError}`))
           return
@@ -5797,6 +5894,7 @@ const handleSubmit = async () => {
       const currentExtra = (props.account.extra as Record<string, unknown>) || {}
       const newExtra: Record<string, unknown> = { ...currentExtra }
       const hadCodexCLIOnlyEnabled = currentExtra.codex_cli_only === true
+      const hadCodexRequestCompression = currentExtra.codex_request_compression === true
       if (props.account.type === 'oauth' || props.account.type === 'setup-token') {
         newExtra.openai_oauth_responses_websockets_v2_mode = openaiOAuthResponsesWebSocketV2Mode.value
         newExtra.openai_oauth_responses_websockets_v2_enabled = isOpenAIWSModeEnabled(openaiOAuthResponsesWebSocketV2Mode.value)
@@ -5806,6 +5904,16 @@ const handleSubmit = async () => {
       }
       delete newExtra.responses_websockets_v2_enabled
       delete newExtra.openai_ws_enabled
+      if (props.account.type === 'apikey' && isCustomOpenAIBaseUrl(editBaseUrl.value) && ignoreDefaultTierDowngrade.value) {
+        newExtra[tierOverrideKey] = true
+      } else {
+        delete newExtra[tierOverrideKey]
+      }
+      if (props.account.type !== 'apikey' && (codexRequestCompressionEnabled.value || hadCodexRequestCompression)) {
+        newExtra.codex_request_compression = codexRequestCompressionEnabled.value
+      } else {
+        delete newExtra.codex_request_compression
+      }
       delete newExtra.openai_long_context_billing_enabled
       if (openaiPassthroughEnabled.value) {
         newExtra.openai_passthrough = true
@@ -6003,6 +6111,7 @@ const handleSubmit = async () => {
       const newExtra = { ...(updatePayload.extra as Record<string, unknown>) }
       delete newExtra.upstream_billing_probe_enabled
       delete newExtra.upstream_billing_rate_sync_enabled
+      delete newExtra.upstream_billing_group_sync_enabled
       delete newExtra.upstream_billing_probe
       updatePayload.extra = newExtra
     }

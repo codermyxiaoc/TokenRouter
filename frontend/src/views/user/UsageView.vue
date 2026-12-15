@@ -1,7 +1,10 @@
 <template>
   <AppLayout>
     <div class="space-y-6">
-      <UsageStatsCards :stats="usageStats" :show-account-cost="false" :show-standard-cost="false" />
+      <UsageStatsCards v-if="usageStats" :stats="usageStats" :show-account-cost="false" :show-standard-cost="false" />
+      <p v-else class="card p-4 text-sm text-gray-500" role="status">
+        {{ endpointStatsLoading ? t('common.loading') : t('usage.statsUnavailable') }}
+      </p>
 
       <div class="space-y-4">
         <div class="card p-4">
@@ -529,6 +532,7 @@ const loadLogs = async () => {
 
 const loadStats = async () => {
   const seq = ++statsReqSeq
+  usageStats.value = null
   endpointStatsLoading.value = true
   try {
     const stats = await usageAPI.getStats(normalizedFilters.value)
@@ -971,6 +975,8 @@ const resetErrorRows = () => {
   if (activeTab.value === 'errors') {
     void loadErrors()
   } else {
+    ++errorRequestSeq
+    errorLoading.value = false
     errorRows.value = []
     errorTotal.value = 0
   }
@@ -1002,6 +1008,8 @@ const loadErrors = async () => {
     errorTotal.value = resp.total
   } catch (error) {
     if (seq !== errorRequestSeq) return
+    errorRows.value = []
+    errorTotal.value = 0
     console.error('[UsageView] loadErrors failed:', error)
     appStore.showError(t('usage.errors.failedToLoad'))
   } finally {
@@ -1042,6 +1050,8 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  ++errorRequestSeq
+  ++statsReqSeq
   abortController?.abort()
   document.removeEventListener('click', handleColumnClickOutside)
   document.removeEventListener('click', handleFilterClickOutside)

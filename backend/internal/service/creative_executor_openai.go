@@ -63,7 +63,7 @@ func (e *CreativeExecutor) executeOpenAI(ctx context.Context, run CreativeRun, p
 		req.Header.Set("Content-Type", contentType)
 	}
 	// 账号级请求头覆写最后应用，配置值优先于内置默认头。
-	account.ApplyHeaderOverrides(req.Header)
+	account.ApplyHeaderOverrides(req.Context(), req.Header)
 
 	if err := BeginImageAttempt(ctx, account.ID, upstreamModel, run.Operation); err != nil {
 		return nil, err
@@ -146,7 +146,7 @@ func (e *CreativeExecutor) pollCreativeMidjourneyTask(ctx context.Context, run C
 				req.Header.Add(key, value)
 			}
 		}
-		account.ApplyHeaderOverrides(req.Header)
+		account.ApplyHeaderOverrides(req.Context(), req.Header)
 		return e.gateway.httpUpstream.DoWithTLS(req, accountProxyURL(account), account.ID, account.Concurrency, e.gateway.resolveOpenAITLSProfile(account))
 	})
 }

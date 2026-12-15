@@ -17,6 +17,9 @@ import (
 // OpenAI 传输层持久故障的临时摘除时长，与 token 刷新临时不可调度时长保持一致。
 const openAITransportErrorTempUnschedDuration = 10 * time.Minute
 
+// 连接拒绝、DNS 及路由故障通常可较快恢复，只有代理认证错误保留长冷却。
+const openAITransportReachabilityCooldown = 30 * time.Second
+
 // OpenAI 传输层错误在 failover 耗尽后回给客户端的兼容响应体。
 var openAITransportFailoverBody = []byte(`{"error":{"type":"upstream_error","message":"Upstream request failed"}}`)
 
@@ -24,12 +27,11 @@ var openAITransportFailoverBody = []byte(`{"error":{"type":"upstream_error","mes
 type openAITransportErrorClass struct {
 	// Persistent 表示重试同一个账号或代理基本无意义，应临时摘除账号。
 	Persistent bool
+	ProxyAuth  bool
 }
 
 // openAIPersistentTransportErrorMarkers 匹配明确的持久代理或网络故障原因。
 var openAIPersistentTransportErrorMarkers = []string{
-	"authentication failed",
-	"proxy authentication required",
 	"connection refused",
 
 	"no route to host",
@@ -52,6 +54,9 @@ func classifyOpenAITransportError(err error) openAITransportErrorClass {
 		return openAITransportErrorClass{Persistent: true}
 	}
 	msg := strings.ToLower(err.Error())
+	if strings.Contains(msg, "authentication failed") || strings.Contains(msg, "proxy authentication required") {
+		return openAITransportErrorClass{Persistent: true, ProxyAuth: true}
+	}
 	for _, marker := range openAIPersistentTransportErrorMarkers {
 		if strings.Contains(msg, marker) {
 			return openAITransportErrorClass{Persistent: true}
@@ -108,8 +113,14 @@ func (s *OpenAIGatewayService) handleOpenAIUpstreamTransportError(ctx context.Co
 		return err
 	}
 
-	if classifyOpenAITransportError(err).Persistent {
-		s.tempUnscheduleOpenAITransportError(ctx, account, safeErr)
+	if class := classifyOpenAITransportError(err); class.Persistent && account != nil {
+		if !account.IsPoolMode() {
+			duration := openAITransportErrorTempUnschedDuration
+			if account.IsOpenAI() && !class.ProxyAuth {
+				duration = openAITransportReachabilityCooldown
+			}
+			s.tempUnscheduleOpenAITransportError(ctx, account, safeErr, duration)
+		}
 	}
 	return &UpstreamFailoverError{
 		StatusCode:   http.StatusBadGateway,
@@ -118,7 +129,7 @@ func (s *OpenAIGatewayService) handleOpenAIUpstreamTransportError(ctx context.Co
 }
 
 // tempUnscheduleOpenAITransportError 因持久传输层故障临时摘除 OpenAI 账号。
-func (s *OpenAIGatewayService) tempUnscheduleOpenAITransportError(ctx context.Context, account *Account, safeErr string) {
+func (s *OpenAIGatewayService) tempUnscheduleOpenAITransportError(ctx context.Context, account *Account, safeErr string, duration time.Duration) {
 	if s == nil || account == nil {
 		return
 	}
@@ -127,7 +138,7 @@ func (s *OpenAIGatewayService) tempUnscheduleOpenAITransportError(ctx context.Co
 	if s.cfg != nil && s.cfg.Gateway.DisableOpenAITransportErrorCooldown && account.Platform == PlatformOpenAI {
 		return
 	}
-	until := time.Now().Add(openAITransportErrorTempUnschedDuration)
+	until := time.Now().Add(duration)
 	reason := "upstream transport error (proxy/network): " + safeErr
 
 	// 先做内存阻断，避免等待数据库和账号缓存传播期间继续调度该账号。

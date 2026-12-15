@@ -1,9 +1,11 @@
 package service
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/url"
-	"strconv"
+	"os"
+	"regexp"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -12,11 +14,32 @@ import (
 )
 
 const (
-	openCodeSessionHeader         = "X-OpenCode-Session"
-	openCodeInboundBodyContextKey = "opencode_inbound_body"
-	// 官方边缘网关要求可识别的客户端身份，账号显式覆写仍优先。
-	openCodeUpstreamUserAgent = "opencode/1.0.0"
+	openCodeSessionHeader           = "X-OpenCode-Session"
+	openCodeInboundBodyContextKey   = "opencode_inbound_body"
+	defaultOpenCodeUserAgentVersion = "1.19.6"
 )
+
+// 账号级显式覆写优先。环境变量只接受三段数字版本，不允许注入新请求头。
+var (
+	openCodeUserAgentVersionPattern = regexp.MustCompile(`^\d+\.\d+\.\d+$`)
+	openCodeUpstreamUserAgent       = "opencode/" + resolveOpenCodeUserAgentVersion(os.Getenv("OPENCODE_USER_AGENT_VERSION"))
+)
+
+func resolveOpenCodeUserAgentVersion(value string) string {
+	if version := NormalizeOpenCodeUserAgentVersion(value); version != "" {
+		return version
+	}
+	return defaultOpenCodeUserAgentVersion
+}
+
+// NormalizeOpenCodeUserAgentVersion 只接受完整的客户端版本号。
+func NormalizeOpenCodeUserAgentVersion(value string) string {
+	value = strings.TrimSpace(value)
+	if !openCodeUserAgentVersionPattern.MatchString(value) {
+		return ""
+	}
+	return value
+}
 
 // rememberOpenCodeInboundBody 保存最初入站请求，避免协议转换丢失会话字段。
 func rememberOpenCodeInboundBody(c *gin.Context, body []byte) {
@@ -24,8 +47,28 @@ func rememberOpenCodeInboundBody(c *gin.Context, body []byte) {
 		return
 	}
 	if _, exists := c.Get(openCodeInboundBodyContextKey); !exists {
-		c.Set(openCodeInboundBodyContextKey, body)
+		// 只保存实际会话标识，避免把整个请求体留到异步阶段。
+		c.Set(openCodeInboundBodyContextKey, openCodeSessionHintBody(sanitizeSessionID(openCodeSessionIDFromPayload(body))))
 	}
+}
+
+// 直接复用 HTTP 转发视图。换号或协议转换不能覆盖首次入站身份，WS 封装仍按原规则解包。
+func rememberOpenCodeInboundSessionFromView(c *gin.Context, view *openAIRequestView) {
+	if c == nil || view == nil || len(view.body) == 0 {
+		return
+	}
+	if _, exists := c.Get(openCodeInboundBodyContextKey); exists {
+		return
+	}
+	if view.ResponseCreate {
+		rememberOpenCodeInboundBody(c, view.body)
+		return
+	}
+	sessionID := view.PromptCacheKey
+	if sessionID == "" {
+		sessionID = openCodeSessionIDFromMetadataUserID(view.MetadataUserID)
+	}
+	c.Set(openCodeInboundBodyContextKey, openCodeSessionHintBody(sanitizeSessionID(sessionID)))
 }
 
 func openCodeInboundBodies(c *gin.Context) [][]byte {
@@ -195,7 +238,12 @@ func openCodeSessionHintBody(promptCacheKey string) []byte {
 	if key == "" {
 		return nil
 	}
-	return []byte(`{"prompt_cache_key":` + strconv.Quote(key) + `}`)
+	// 使用 JSON 转义保证高位 Unicode 字符不会导致会话标识被截断。
+	encoded, err := json.Marshal(key)
+	if err != nil {
+		return nil
+	}
+	return []byte(`{"prompt_cache_key":` + string(encoded) + `}`)
 }
 
 func existingOpenCodeSessionHeader(headers http.Header) string {

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"unicode"
+	"unsafe"
 
 	"github.com/tidwall/gjson"
 )
@@ -60,11 +61,23 @@ func validateUniqueObjectFields(object gjson.Result, fields []string) error {
 // ValidateRoutingModel 拒绝模型和显式会话标识歧义，保留非 JSON、空体及非法 JSON 的原有端点错误语义。
 // 原生音视频的二进制或 multipart 内容不进入 JSON 扫描；宽容 JSON 在规范化后再次检查。
 func ValidateRoutingModel(body []byte) error {
+	_, err := ValidateRoutingModelAndCheckJSON(body)
+	return err
+}
+
+// ValidateRoutingModelAndCheckJSON 同时返回原始字节是否为通过路由判重的合法 JSON 对象。
+// 非 JSON 请求仍由对应协议处理。仅剥离非标准空白后才合法的对象要判重，但不能复用校验结果。
+func ValidateRoutingModelAndCheckJSON(body []byte) (bool, error) {
 	trimmed := bytes.TrimSpace(body)
 	if len(trimmed) == 0 || trimmed[0] != '{' || !gjson.ValidBytes(trimmed) {
-		return nil
+		return false, nil
 	}
-	return validateUniqueObjectFields(gjson.ParseBytes(trimmed), []string{"model", "previous_response_id", "prompt_cache_key"})
+	// 仅在同步判重期间借用原始字节，避免 ParseBytes 复制整包图片和长会话。
+	view := gjson.Parse(unsafe.String(unsafe.SliceData(trimmed), len(trimmed)))
+	if err := validateUniqueObjectFields(view, []string{"model", "previous_response_id", "prompt_cache_key"}); err != nil {
+		return false, err
+	}
+	return len(trimmed) == len(bytes.Trim(body, " \t\r\n")), nil
 }
 
 // 全字段判重与 encoding/json 的 EqualFold 等价类一致，不使用会漏掉长 s/Kelvin 符号的简单小写转换。

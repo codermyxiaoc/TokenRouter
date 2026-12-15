@@ -57,9 +57,11 @@ OpenAI API Key 的 Messages 入口可启用搜索模拟，复用现有全局搜�
 <a id="codex_native_images"></a>
 ### OAuth 原生 Codex Images
 
+`/v1/images/generations` 可直接提交参考图片、遮罩与标注，原生通道将其组装为 `images`、`mask` 和 `markup`。带图片输入的生成仍使用 generations 端点。启用图片安全换号策略后，同一账号只允许提交一次，编辑端点拒绝不会在同一账号自动重发生成。
+
 第三方 API Key 客户端可使用 `/v1/images/generations/async`、`/v1/images/edits/async` 提交任务，以 `/v1/images/tasks/:task_id` 轮询。后台仍执行完整同步网关链路和当前 Token/图片结算规则，结果转存 S3 后返回链接；功能默认关闭，不隐式改变同步 SDK 行为。配置、归属、重启与账务边界见[异步图片与任务记录](../domains/media_tasks.md)。
 
-OAuth/Codex 凭据的 Images 请求在最终账号模型映射之后选择通道。精确登记的 `gpt-image-1.5`、`gpt-image-2`、`gpt-image-2.5-flare`、`gpt-image-2.5-sunburst`、后两者的 `2026-09-08` 快照以及 `gpt-image-2.6-flare`、`gpt-image-2.6-sunburst` 使用 `/backend-api/codex/images/generations|edits`；其它已有图片型号保留 Responses 兼容通道，不根据前缀放行未来未知型号。API Key 的 Images 路径保持既有行为。生成/编辑 JSON、multipart 图片与 mask 统一经现有输入校验构造原生载荷，复用 Codex 认证、代理和当前 TLS 路由。
+OAuth/Codex 凭据的 Images 请求在最终账号模型映射之后选择通道。精确登记的 `gpt-image-1.5`、`gpt-image-2`、`gpt-image-2.5-flare`、`gpt-image-2.5-sunburst`、后两者的 `2026-09-08` 快照以及 `gpt-image-2.6` 和 `gpt-image-2.6-*` 系列使用 `/backend-api/codex/images/generations|edits`；其它已有图片型号保留 Responses 兼容通道，不扩展到其他未知系列。API Key 的 Images 路径保持既有行为。生成/编辑 JSON、multipart 图片与 mask 统一经现有输入校验构造原生载荷，复用 Codex 认证、代理和当前 TLS 路由。
 
 GPT Image 2.6（同步上游 v0.2.20）：原生端点遇到 404/405 时**不回退** Responses，因为桥接层会把 `image_generation` 绑定到内部模型、无法保留 2.6。解析并原样转发显式 `complexity`（`low`/`medium`/`high`，省略时不注入默认值）、GIF 帧参数 `frame_count`/`frame_duration_ms`、SVG 作者参数 `svg`（`model`、`reasoning.effort`），以及编辑端点的 `markup` 标注图（JSON `markup.image_url` 或 multipart `markup` 文件，与 mask 一样送内容审核）。这些原生参数出现在 Responses 桥接请求中时直接拒绝而不是静默丢弃。`output_format=gif|svg` 的 url 结果使用对应 MIME；GIF/SVG 能否产出由上游账号权限决定。编辑端点对 `stream=true` 返回完整 JSON 时，网关将其转换为完成事件（保留 usage）再判定成功，既不丢弃已付费图片也不换号重发。2.6 内置与 2.5 相同的官方 token 兜底价（远端价格表缺失或动态价格服务不可用时使用），实际按张或按 token 仍由分组/渠道配置决定；已有显式账号映射或分组白名单需要手动加入 2.6 模型。
 
@@ -113,6 +115,12 @@ OpenAI 分组的 `max_reasoning_effort` 是显式推理强度上限，`max_reaso
 
 ### API Key 文本配置
 
+CRS 同步时，只有明确传入布尔值 `true` 且地址为自定义 HTTP(S) 中转时才启用计费例外。省略字段只能保留同一中转上已有的选择，传入 `false` 或改为官方地址会清除。OAuth 重授权接口在写入凭据前拒绝该 API Key 专属字段。
+
+通过管理 API 在 OpenAI API Key 账号的 `extra` 中启用 `openai_chat_session_id`，可让 Chat Completions 请求携带按本站密钥隔离的 `X-Session-ID`。启用 `openai_chat_reasoning_content` 可在原生 Chat 路径转换兼容中转返回的思考内容。
+
+自定义 HTTP(S) 地址的 OpenAI API Key 账号可显式开启 `extra.openai_ignore_default_service_tier_downgrade`。仅当中转一律回显 `default` 时才需要它。开启后保留出站 Fast 或 Ultrafast 的计价，仍接受明确的 flex 降档。官方 API 地址不能启用，换地址时应重新确认。OAuth 与 Setup Token 继续沿用 Codex 的档位规则。
+
 OpenAI API Key 的普通文本配置把四个概念分开持久化：
 
 - `credentials.openai_workload_capabilities` 是工作负载集合，允许 `text_generation`、`embeddings` 与显式开启的 `seedance`。缺失时仍只写入前两项默认值，显式空数组表示不承接这些工作负载。Seedance 还要求 API Key 与自定义 Base URL，其原生异步任务及计费见 [Seedance 上游](seedance_upstream.md)。
@@ -141,7 +149,7 @@ OpenAI 兼容非流式响应的 usage 按 `usage`、`response.usage`、`data.usa
 
 官方 Codex OAuth 类账号通过 Messages 使用支持工具搜索的 GPT-6 Astra、GPT-6.1 Sol/Terra 和 GPT-6.2 模型时，Claude 的延迟工具经 Responses 原生 `tool_search` 公开。强制选择未公开工具时沿用普通函数。托管网页搜索返回可用来源。上游以空 `output` 结束时，非流式响应按已接收事件还原文本、工具、推理及搜索结果。
 
-Responses 输入中的 `configuration_update.reasoning.effort` 以最后一个非空字符串为本轮选择，分组按既有映射和上限处理该选择。用量记录分别保留客户端选档与实际转发档位，WS 重放沿用当前轮的客户端选档。
+Responses 输入中的 `configuration_update.reasoning.effort` 以最后一个可识别的档位为本轮选择，空值和未知值不会覆盖先前的有效配置。分组只对本轮选择应用映射和上限。只有未知字符串时，用量记录不从顶层推断档位。用量记录分别保留客户端选档与实际转发档位，WS 重放沿用当前轮的客户端选档。
 
 网关生成的 Responses 事件写出 `sequence_number`；compact 合成流从 0 递增，无法取得上游序号的合成错误/终止帧写 0。原生透传不重新排序或重编号。
 
@@ -210,6 +218,10 @@ OpenAI API Key 账号以 `force_chat_completions` 承接 `/v1/messages` 时，Ch
 <a id="openai_ws_pool_lifecycle"></a>
 ## WS 连接池生命周期
 
+WebSocket 每轮最多等待 60 秒获取用户并发槽。HTTP 桥的首消息阈值由上游握手上限和 `gateway.openai_ws.http_bridge_threshold_bytes` 决定，缺少有效上游提示且未配置时使用 15 MiB。握手上报身份不同的连接不能复用。
+
+HTTP 桥在同一连接内恢复历史。保留上限为单连接 64 MiB、进程合计 512 MiB。超出预算而无法续接时返回 1013，要求重连并发送完整输入。只有账号粘性记录不足以证明存在可回放的历史。首轮遭遇容量降载时，仅在尚无业务输出、未产生用量且允许重放时使用同号重试预算。
+
 旧版池与新版 `ctx_pool` 共享按账号计算的连接容量。启用动态容量时，上限为 `min(max_conns_per_account, ceil(account.concurrency × factor))`；关闭动态容量时取每账号硬上限。新版模式的账号并发小于等于 0 仍不可调度，旧版无限并发场景继续由硬上限约束。OAuth/API Key 的缺省系数为 5.0，显式配置仍优先；默认硬上限 128 是每个账号的上限，不是全服务连接总量。扩大的是保留会话的连接容量，每轮仍通过原有用户/账号并发槽，不放宽实际执行并发或结算规则。
 
 普通满池请求同时等待目标租约、账号池变化和取消；其它连接释放、拨号完成或连接移除可触发同账号内重新选择。等待保持原截止时间、硬兼容条件和队列上限，广播重选不代表严格 FIFO。`ForcePreferredConn` 续接仍只等待指定连接，不因其它连接空闲而漂移。TLS profile/key、beta 及按指纹模式启用的稳定设备/会话身份是硬边界；routing hint 仍只是软亲和。
@@ -236,6 +248,8 @@ turn-state、会话连接和失效密文 lineage 的读写/清理统一使用本
 <a id="responses_large_body"></a>
 ## 大请求内存与语义
 
+Responses 入口合并读取模型、流式开关、服务档位和推理档位。转发阶段复用解析结果，正文被改写后重建视图。压缩触发项的快速检查只信任同一份已通过路由判重的原始字节。内容会话哈希流式计算，OpenCode 的首次会话提示、Grok 粘性、协议层计费记录和重复字段校验仍各自生效。
+
 OAuth Responses 兼容清洗（Codex 转换、OAuth 透传、compact 与 WebSocket）会删除 input 项上的 `internal_chat_message_metadata_passthrough`：Codex 在自定义 provider 命名为 OpenAI 时附带该字段，ChatGPT 上游会拒绝。只删 input 项本身的该字段，不动同名的用户内容和顶层字段；API Key 路径保持原样。清理逐项进行后一次性重建 input，避免长历史反复复制。
 
 Responses 的普通无改动路径优先检查必要顶层字段、复用原始请求；只需修改 input 元数据时按项处理，未变的图片、工具结果和大数字保留原始 JSON 片段，最后按实际长度组装新请求。legacy 字段转换、非路由/会话控制字段的重复键、异常编码等需要旧解码语义的场景仍回退原流程。`model`、`previous_response_id`、`prompt_cache_key` 重复时在改写前直接拒绝；WS 同时拒绝重复的 `type`、`session` 和 `session.model`，包括转义及仅大小写不同的同名字段，不走兼容回退。公共读体按实际到达数据分块接收，不按不可信的 Content-Length 一次分配整包，也不扩大原有解压和请求大小限制。
@@ -243,6 +257,8 @@ Responses 的普通无改动路径优先检查必要顶层字段、复用原始�
 原始 byte slice 在整个请求、重试和异步使用期保持不可变。无修改返回原 slice，有修改构造新 slice；智能路由的原请求副本、OpenCode 原始会话 body、审核和必要日志快照不得原地覆盖或提前归还内存池。namespace 仅在实际删除对应字段时组装变更片段，其余输入项的空白、大整数和顺序保留。namespace/Lite、工具调用、账号一次映射、旧/原生压缩及 Images 端点和计费不因减少分配而改写语义。分块组装期间仍可能同时持有分块和最终结果，这不是零拷贝或固定比例的进程内存保证。
 
 ## 模型与能力
+
+GPT-6.3 Astra 可用正式名称与日期快照调用，支持 Fast，不继承 6.2 的 Ultrafast。Messages 入口会规范化供应商前缀和下划线拼写，保留快照日期。模型后缀 `xhigh` 与 `max` 分别对应同名推理档位，显式 `output_config.effort` 优先。最终映射到此型号的请求会移除不支持的采样与 logprobs 参数。推理档位从 low 到 max，`none` 与 `minimal` 返回参数错误。启用分组上限时，持久推理的 `disabled`、最新有效的 `configuration_update` 档位和 `reasoning.experimental.persistent` 受同一降档或拒绝规则约束，历史输入保持原样。
 
 客户端模型先经过 Key、渠道和账号层映射。OpenAI 内置别名、reasoning effort 归一化、旧版 Compact 端点支持、图像/embedding 能力和传输能力会影响候选账号；模型列表只公开当前分组可请求的结果。
 
@@ -296,13 +312,15 @@ OAuth 账号的 5 小时、7 天等上游窗口和重置时间保存在账号运
 
 OpenAI OAuth 账号的用量单元格提供“次数”“重置”“点数”入口。缓存只用于初始展示，实际查询到正数剩余次数后才可打开重置确认框；提交前明确提示会消耗一次上游重置机会。影子账号必须在母账号操作，API Key 不提供该入口。查询或重置中禁用重复提交，切换账号、卸载组件后不接收旧请求结果。
 
-确认后调用管理员接口 `POST /admin/openai/accounts/:id/reset-quota`，服务生成本次 `redeem_request_id`，通过原账号认证、代理和 TLS 配置调用 `/backend-api/wham/rate-limit-reset-credits/consume`。手动重置不引入自动用卡或后台消费任务，不改变 TokenRouter 用户余额、订阅用量、重置次数及有效期。后端仍独立校验平台、账号类型及影子账号限制，不能只依赖前端禁用按钮。
+确认后调用管理员接口 `POST /admin/openai/accounts/:id/reset-quota`。服务先查询可用卡明细，清单齐全且到期时间均可解析时选最早到期的一张，否则交由上游选择。卡号不写入展示快照。服务生成本次 `redeem_request_id`，通过原账号认证、代理和 TLS 配置调用 `/backend-api/wham/rate-limit-reset-credits/consume`。手动重置不引入自动用卡或后台消费任务，不改变 TokenRouter 用户余额、订阅用量、重置次数及有效期。后端仍独立校验平台、账号类型及影子账号限制，不能只依赖前端禁用按钮。
 
 只有已知成功码 `reset`、`success`、`ok`（忽略大小写及首尾空白）且 `windows_reset>0` 才确认重置成功，随后恢复账号可恢复错误、限流及临时不可调度，回读并缓存新窗口和剩余次数，再返回账号投影；人工调度开关保持不变。`no_credit`、未知结果或零窗口即使 HTTP 为 200 也不清除账号状态、不显示成功。响应保留上游结果码，前端将无法确认的结果视为需要重新查询，不自动再次提交。
 
 重置已成功但状态恢复、快照或账号刷新失败时，沿用 `account_state_recovered`、`cache_refreshed` 和 `warning_code` 表达部分完成，不把已消耗次数显示为普通失败。前端清除不可信旧次数，刷新用量单元格与账号状态；回读失败或网络结果不明确时必须重新查询后再决定下一次操作。真实重置测试会消耗上游机会，自动化回归只使用模拟上游。
 
 ## 失败与诊断
+
+对明确的限流响应，网关把可用的上游等待提示换算为秒，并受 `gateway.retry_after_max_seconds` 限制，默认最多 300 秒。池内全部匹配账号都在冷却时，诊断取最先可恢复账号的等待时间。普通 5xx 和容量降载不直接转发上游的长等待指示。运维日志中同号重试上限为 -1 表示按时间窗控制，同时记录剩余窗口。
 
 OpenAI 文本 HTTP 转发可以在上游响应 408 后按账号错误策略切换凭据。Grok 等兼容平台、实时通话和图片生成分别使用各自的错误分类。原生透传继续按账号配置处理错误状态。
 

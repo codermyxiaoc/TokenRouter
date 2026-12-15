@@ -23,6 +23,43 @@ func (i *applyOAuthTokenInvalidator) InvalidateToken(ctx context.Context, accoun
 	return nil
 }
 
+func TestAccountHandlerApplyOAuthCredentials_RejectsOpenAITierOverrideBeforeMutation(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, value := range []string{"true", "false", `"true"`, "null"} {
+		t.Run(value, func(t *testing.T) {
+			adminSvc := newStubAdminService()
+			adminSvc.accounts = []service.Account{{
+				ID:          1,
+				Platform:    service.PlatformOpenAI,
+				Type:        service.AccountTypeOAuth,
+				Credentials: map[string]any{"access_token": "old-token"},
+			}}
+			invalidator := &applyOAuthTokenInvalidator{}
+			handler := NewAccountHandler(adminSvc, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, invalidator)
+			router := gin.New()
+			router.POST("/accounts/:id/apply-oauth-credentials", handler.ApplyOAuthCredentials)
+			body := `{"type":"oauth","credentials":{"access_token":"new-token"},"extra":{"openai_ignore_default_service_tier_downgrade":` + value + `,"account_uuid":"new-uuid"}}`
+			req := httptest.NewRequest(http.MethodPost, "/accounts/1/apply-oauth-credentials", bytes.NewBufferString(body))
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, req)
+
+			require.Equal(t, http.StatusBadRequest, w.Code)
+			var result struct {
+				Reason string `json:"reason"`
+			}
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &result))
+			require.Equal(t, "OPENAI_TIER_OVERRIDE_INVALID", result.Reason)
+			// 校验失败时保留旧凭据，也不能触发重新授权成功后的清理。
+			require.Equal(t, "old-token", adminSvc.accounts[0].Credentials["access_token"])
+			require.Nil(t, adminSvc.updateAccountInput)
+			require.Empty(t, adminSvc.updateExtraCalls)
+			require.Empty(t, adminSvc.clearAccountErrorIDs)
+			require.Empty(t, invalidator.accounts)
+		})
+	}
+}
+
 func TestAccountHandlerApplyOAuthCredentials_MergesExtraAndInvalidatesToken(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	adminSvc := newStubAdminService()

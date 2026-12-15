@@ -324,6 +324,8 @@ export default {
     ccSwitchNotInstalled:
       'CC-Switch 未安装或协议处理程序未注册。请先安装 CC-Switch 或手动复制 API 密钥。',
     ccsImport: {
+      codexTransport: 'Codex 传输方式',
+      webSocketHint: 'WebSocket 需要网关和反向代理均支持协议升级。',
       title: '填入 CC Switch',
       app: '应用',
       name: '名称',
@@ -559,6 +561,7 @@ export default {
     original: '原始',
     billed: '计费',
     noRecords: '未找到使用记录，请尝试调整筛选条件。',
+    statsUnavailable: '用量统计暂不可用',
     failedToLoad: '加载使用记录失败',
     noDataToExport: '没有可导出的数据',
     exportSuccess: '使用数据导出成功',

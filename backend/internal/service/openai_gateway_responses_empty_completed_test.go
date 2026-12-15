@@ -111,6 +111,13 @@ func TestOpenAIResponsesCompletedEventIsEmpty(t *testing.T) {
 	}{
 		{name: "bare completed", data: `{"type":"response.completed"}`, want: true},
 		{name: "empty output", data: `{"type":"response.completed","response":{"output":[]}}`, want: true},
+		{name: "reasoning only", data: `{"type":"response.completed","response":{"error":null,"output":[{"type":"reasoning","summary":[]}]}}`, want: true},
+		{name: "top level reasoning", data: `{"type":"response.done","output":[{"type":"reasoning"}]}`, want: true},
+		{name: "reasoning and tool", data: `{"type":"response.done","output":[{"type":"reasoning"},{"type":"function_call","call_id":"call_1"}]}`},
+		{name: "reasoning and message", data: `{"type":"response.completed","response":{"output":[{"type":"reasoning"},{"type":"message","content":[]}]}}`},
+		{name: "billed reasoning", data: `{"type":"response.completed","response":{"usage":{"output_tokens":9},"output":[{"type":"reasoning"}]}}`},
+		{name: "reasoning after usage", data: `{"type":"response.completed","output":[{"type":"reasoning"}]}`, usage: &OpenAIUsage{InputTokens: 3}},
+		{name: "unknown output", data: `{"type":"response.completed","output":[{"type":"custom_item"}]}`},
 		{name: "usage", data: `{"type":"response.completed","response":{"usage":{"input_tokens":1}}}`},
 		{name: "error", data: `{"type":"response.completed","response":{"error":{"code":"x"}}}`},
 		{name: "output item", data: `{"type":"response.completed","response":{"output":[{"type":"message"}]}}`},
@@ -122,6 +129,31 @@ func TestOpenAIResponsesCompletedEventIsEmpty(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			require.Equal(t, tt.want, openAIResponsesCompletedEventIsEmpty([]byte(tt.data), tt.usage))
 		})
+	}
+}
+
+// 两种转发都只能在无实际用量时切换只返回推理项的账号。
+func TestOpenAIResponsesReasoningOnlyCompletedReplayBoundary(t *testing.T) {
+	for _, passthrough := range []bool{false, true} {
+		for _, billed := range []bool{false, true} {
+			c, rec, svc, account := busyTestContext()
+			event := `{"type":"response.completed","response":{"output":[{"type":"reasoning"}]}}`
+			if billed {
+				event = `{"type":"response.completed","response":{"output":[{"type":"reasoning"}],"usage":{"input_tokens":3,"output_tokens":7}}}`
+			}
+			usage, err := runBusyTestStream(svc, c, account, passthrough, busyTestResponse(busyTestSSE(event)))
+			if billed {
+				require.NoError(t, err)
+				require.NotNil(t, usage)
+				require.Equal(t, 7, usage.OutputTokens)
+				require.Contains(t, rec.Body.String(), "response.completed")
+			} else {
+				var failover *UpstreamFailoverError
+				require.ErrorAs(t, err, &failover)
+				require.True(t, IsOpenAISilentRefusalErrorBody(failover.ResponseBody))
+				require.Empty(t, rec.Body.String())
+			}
+		}
 	}
 }
 

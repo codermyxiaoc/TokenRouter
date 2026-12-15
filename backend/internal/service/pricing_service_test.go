@@ -1202,11 +1202,12 @@ func TestBillingService_Gemini4ArgonFallbacksAreBillable(t *testing.T) {
 		model               string
 		input, output, read float64
 	}{
-		{"gemini-4-argon", 2, 10, 0.1},
-		{"gemini-4-argon-high", 2, 10, 0.1},
-		{"gemini-4-argon-low", 2, 10, 0.1},
-		{"gemini-4-argon-medium", 2, 10, 0.1},
-		{"models/gemini-4-argon", 2, 10, 0.1},
+		{"gemini-4-carbon", 4, 20, 0.2},
+		{"gemini-4-argon", 4, 20, 0.2},
+		{"gemini-4-argon-high", 4, 20, 0.2},
+		{"gemini-4-argon-low", 4, 20, 0.2},
+		{"gemini-4-argon-medium", 4, 20, 0.2},
+		{"models/gemini-4-argon", 4, 20, 0.2},
 		{"gemini-4-argon-cyber-permissive", 4, 20, 0.2},
 		{"gemini-4-argon-cyber", 4, 20, 0.2},
 		{"publishers/google/models/gemini-4-argon-cyber-permissive", 4, 20, 0.2},
@@ -1237,8 +1238,9 @@ func TestDefaultPricingIncludesGemini4ArgonRates(t *testing.T) {
 		provider            string
 		input, output, read float64
 	}{
-		{"gemini-4-argon", "gemini", 2e-6, 10e-6, 0.1e-6},
-		{"gemini-4-argon-high", "gemini", 2e-6, 10e-6, 0.1e-6},
+		{"gemini-4-carbon", "gemini", 4e-6, 20e-6, 0.2e-6},
+		{"gemini-4-argon", "gemini", 4e-6, 20e-6, 0.2e-6},
+		{"gemini-4-argon-high", "gemini", 4e-6, 20e-6, 0.2e-6},
 		{"gemini-4-argon-cyber-permissive", "vertex_ai-language-models", 4e-6, 20e-6, 0.2e-6},
 	} {
 		t.Run(tc.model, func(t *testing.T) {

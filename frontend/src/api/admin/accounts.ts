@@ -1283,6 +1283,25 @@ export async function refreshOllamaCloudUsage(id: number): Promise<OllamaCloudUs
 }
 
 // 倍率探测使用管理员接口，与上游用量查询相互独立。
+// 账号预览只允许保存的账号 ID 或完整草稿二选一。
+export type UpstreamGroupSource = { account_id: number } | {
+  platform: string
+  base_url: string
+  api_key: string
+  proxy_id?: number | null
+}
+
+export async function previewUpstreamGroup(source: UpstreamGroupSource, signal?: AbortSignal) {
+  const { data } = await apiClient.post<{ group_name?: string; group_description?: string }>(
+    '/admin/accounts/upstream-billing-probe/group-preview', source, { signal }
+  )
+  const fields: { name?: string; notes?: string } = {}
+  if (data.group_name?.trim()) fields.name = data.group_name
+  if (data.group_description?.trim()) fields.notes = data.group_description
+  return fields
+}
+
+
 export async function probeUpstreamBilling(id: number): Promise<UpstreamBillingProbeResult> {
   const { data } = await apiClient.post<UpstreamBillingProbeResult>(`/admin/accounts/${id}/upstream-billing-probe`, undefined, { timeout: 30_000 })
   return data
@@ -1299,6 +1318,7 @@ export async function updateUpstreamBillingProbeSettings(settings: UpstreamBilli
 }
 
 export const accountsAPI = {
+  previewUpstreamGroup,
   probeUpstreamBilling,
   getUpstreamBillingProbeSettings,
   updateUpstreamBillingProbeSettings,

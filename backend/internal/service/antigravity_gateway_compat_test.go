@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/TokenFlux/TokenRouter/internal/config"
@@ -181,6 +182,66 @@ func TestAntigravityCompatToolSchemaItemsMatchSelectedType(t *testing.T) {
 			require.Equal(t, http.StatusOK, recorder.Code)
 			require.JSONEq(t, expected, gjson.GetBytes(forwarded, "request.tools.0.functionDeclarations.0.parameters").Raw)
 		})
+	}
+}
+
+// 兼容入口在拼接指令前只改写系统身份句，用户消息、工具描述和同段落中的示例原样转发。
+func TestAntigravityCompatVersionlessCodexIdentity(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const identity = "You are Codex, a coding agent."
+	const task = "\nKeep GPT-6. Example: " + identity
+	for _, model := range []string{"gemini-3.1-pro-high", "claude-sonnet-4-5"} {
+		for _, protocol := range []string{"chat/completions", "responses"} {
+			t.Run(protocol+"/"+model, func(t *testing.T) {
+				request := map[string]any{"model": model}
+				tool := map[string]any{"name": "inspect", "description": identity, "parameters": map[string]any{"type": "object"}}
+				user := map[string]any{"role": "user", "content": identity}
+				if protocol == "chat/completions" {
+					request["messages"] = []map[string]any{
+						{"role": "system", "content": identity + task},
+						{"role": "developer", "content": []map[string]string{{"type": "text", "text": identity + "example"}}},
+						user,
+					}
+					request["tools"] = []any{map[string]any{"type": "function", "function": tool}}
+				} else {
+					request["instructions"] = identity + task
+					request["input"] = []map[string]any{
+						{"role": "system", "content": identity + "example"},
+						{"role": "developer", "content": []map[string]string{{"type": "input_text", "text": identity + " More."}}},
+						user,
+					}
+					tool["type"] = "function"
+					request["tools"] = []any{tool}
+				}
+				body, err := json.Marshal(request)
+				require.NoError(t, err)
+				upstream := &queuedHTTPUpstreamStub{responses: []*http.Response{antigravityCompatSuccessResponse()}}
+				svc := newAntigravityCompatService(config.GatewayConfig{MaxLineSize: defaultMaxLineSize}, upstream)
+				account := newAntigravityCompatAccount(AccountTypeOAuth)
+				c, _ := newAntigravityCompatContext(http.MethodPost, "/v1/"+protocol, body)
+				if protocol == "chat/completions" {
+					_, err = svc.ForwardAsChatCompletions(context.Background(), c, account, body, nil)
+				} else {
+					_, err = svc.ForwardAsResponses(context.Background(), c, account, body, nil)
+				}
+				require.NoError(t, err)
+				require.Len(t, upstream.requestBodies, 1)
+				sent := gjson.GetBytes(upstream.requestBodies[0], "request")
+				instructions := sent.Get("systemInstruction.parts.#.text").Array()
+				var system []string
+				for _, part := range instructions {
+					system = append(system, part.String())
+				}
+				joined := strings.Join(system, "\n")
+				require.Contains(t, joined, "You are an AI agent."+task)
+				require.Contains(t, joined, identity+"example")
+				if protocol == "responses" {
+					require.Contains(t, joined, "You are an AI agent. More.")
+				}
+				require.Equal(t, identity, sent.Get("contents.0.parts.0.text").String())
+				require.Equal(t, identity, sent.Get("tools.0.functionDeclarations.0.description").String())
+			})
+		}
 	}
 }
 
@@ -871,31 +932,34 @@ func TestAntigravityCompatStreamErrorCommitsSingleTerminalFrame(t *testing.T) {
 }
 
 func TestAntigravityCompatKeepaliveAfterFirstEvent(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	svc := newAntigravityCompatService(
-		config.GatewayConfig{MaxLineSize: defaultMaxLineSize, StreamKeepaliveInterval: 1},
-		nil,
-	)
-	c, recorder := newAntigravityCompatContext(http.MethodPost, "/v1/responses", nil)
-	reader, writer := io.Pipe()
-	resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: reader}
-	done := make(chan error, 1)
+	synctest.Test(t, func(t *testing.T) {
+		gin.SetMode(gin.TestMode)
+		svc := newAntigravityCompatService(
+			config.GatewayConfig{MaxLineSize: defaultMaxLineSize, StreamKeepaliveInterval: 1},
+			nil,
+		)
+		c, recorder := newAntigravityCompatContext(http.MethodPost, "/v1/responses", nil)
+		reader, writer := io.Pipe()
+		resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: reader}
+		done := make(chan error, 1)
 
-	go func() {
-		_, err := svc.handleResponsesStreamingFromAntigravity(c, resp, time.Now(), "gemini-3.1-pro-high", apicompat.ResponsesClientToolMapping{})
-		done <- err
-	}()
-	_, err := io.WriteString(
-		writer,
-		`data: {"response":{"responseId":"resp_3757","candidates":[{"content":{"parts":[{"text":"partial"}]}}],"usageMetadata":{"promptTokenCount":8,"candidatesTokenCount":1}}}`+"\n\n",
-	)
-	require.NoError(t, err)
-	time.Sleep(1200 * time.Millisecond)
-	require.NoError(t, writer.Close())
-	require.NoError(t, <-done)
-	require.Contains(t, recorder.Body.String(), ": ping\n\n")
-	require.Contains(t, recorder.Header().Get("Content-Type"), "text/event-stream")
-	require.NoError(t, reader.Close())
+		go func() {
+			_, err := svc.handleResponsesStreamingFromAntigravity(c, resp, time.Now(), "gemini-3.1-pro-high", apicompat.ResponsesClientToolMapping{})
+			done <- err
+		}()
+		_, err := io.WriteString(
+			writer,
+			`data: {"response":{"responseId":"resp_3757","candidates":[{"content":{"parts":[{"text":"partial"}]}}],"usageMetadata":{"promptTokenCount":8,"candidatesTokenCount":1}}}`+"\n\n",
+		)
+		require.NoError(t, err)
+		synctest.Wait()
+		time.Sleep(1200 * time.Millisecond)
+		require.NoError(t, writer.Close())
+		require.NoError(t, <-done)
+		require.Contains(t, recorder.Body.String(), ": ping\n\n")
+		require.Contains(t, recorder.Header().Get("Content-Type"), "text/event-stream")
+		require.NoError(t, reader.Close())
+	})
 }
 
 // 兼容入口按 output_config.effort / thinking 推导 Gemini 档位并写入 thinkingConfig。
@@ -988,6 +1052,25 @@ func TestAntigravityCompatGeminiThinkingConfig(t *testing.T) {
 		cfg := gjson.GetBytes(upstream.requestBodies[0], "request.generationConfig.thinkingConfig")
 		require.Equal(t, "medium", cfg.Get("thinkingLevel").String(), "thinkingConfig=%s", cfg.Raw)
 		require.True(t, cfg.Get("includeThoughts").Bool(), "thinkingConfig=%s", cfg.Raw)
+	})
+
+	t.Run("streaming chat can omit includeThoughts and keep the requested effort", func(t *testing.T) {
+		reply := antigravityCompatSuccessResponse()
+		reply.Body = io.NopCloser(strings.NewReader(`data: {"response":{"candidates":[{"content":{"parts":[{"thought":true,"text":"summary"},{"text":"answer"}]},"finishReason":"STOP"}]}}` + "\n\n"))
+		upstream := &queuedHTTPUpstreamStub{responses: []*http.Response{reply}}
+		svc := newAntigravityCompatService(config.GatewayConfig{AntigravityGeminiOmitIncludeThoughts: true}, upstream)
+		account := newAntigravityCompatAccount(AccountTypeOAuth)
+		account.Credentials["model_mapping"] = map[string]any{"gemini-3.5-flash": "gemini-3.5-flash"}
+		body := []byte(`{"model":"gemini-3.5-flash","reasoning_effort":"medium","stream":true,"messages":[{"role":"user","content":"hello"}]}`)
+		c, recorder := newAntigravityCompatContext(http.MethodPost, "/v1/chat/completions", body)
+		_, err := svc.ForwardAsChatCompletions(context.Background(), c, account, body, nil)
+		require.NoError(t, err)
+		require.Len(t, upstream.requestBodies, 1)
+		cfg := gjson.GetBytes(upstream.requestBodies[0], "request.generationConfig.thinkingConfig")
+		require.False(t, cfg.Get("includeThoughts").Exists())
+		require.Equal(t, "medium", cfg.Get("thinkingLevel").String())
+		require.Contains(t, recorder.Body.String(), `"reasoning_content":"summary"`)
+		require.Contains(t, recorder.Body.String(), `"content":"answer"`)
 	})
 
 	t.Run("non-streaming responses do not force includeThoughts", func(t *testing.T) {

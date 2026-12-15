@@ -20,6 +20,10 @@ func (s *OpenAIGatewayService) doOpenAIUpstream(request *http.Request, proxyURL 
 			return response, err
 		}
 	}
+	// 插件处理后、TLS 或普通 HTTP 发送前，用同一份出站正文执行可选压缩。
+	if err := applyCodexRequestCompression(request, account); err != nil {
+		return nil, err
+	}
 	if len(profiles) > 0 {
 		return s.httpUpstream.DoWithTLS(request, proxyURL, account.ID, account.Concurrency, profiles[0])
 	}

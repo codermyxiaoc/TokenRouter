@@ -107,6 +107,18 @@ describe('CcSwitchImportDialog', () => {
     expect(wrapper.emitted('confirm')).toBeUndefined()
   })
 
+  it('keeps the Codex transport choice scoped to the current key', async () => {
+    const wrapper = mountDialog()
+    await flushPromises()
+    await wrapper.get('input[value="websocket"]').setValue()
+    await selectModel(wrapper, 'main-model', 'gpt-5.6-sol', 'GPT-5.6')
+    // 页脚的提交按钮通过 form 属性关联表单，测试显式触发表单事件。
+    await submit(wrapper)
+    expect(wrapper.emitted('confirm')?.[0][0]).toMatchObject({ codexTransport: 'websocket' })
+    await wrapper.setProps({ apiKey: { ...key, id: 800 } })
+    expect((wrapper.get('input[value="http"]').element as HTMLInputElement).checked).toBe(true)
+  })
+
   it('offers every website model in every app and Claude tier, deduplicating only exact IDs', async () => {
     const wrapper = mountDialog()
     await flushPromises()
@@ -139,7 +151,7 @@ describe('CcSwitchImportDialog', () => {
     expect(wrapper.get('#ccs-main-model').text()).toContain('gpt-5.6-sol')
     await wrapper.get('#ccs-main-model').trigger('click')
     await submit(wrapper)
-    expect(wrapper.emitted('confirm')).toEqual([[{ app: 'codex', providerName: 'My Codex', model: 'gpt-5.6-sol' }]])
+    expect(wrapper.emitted('confirm')).toEqual([[{ app: 'codex', codexTransport: 'http', providerName: 'My Codex', model: 'gpt-5.6-sol' }]])
   })
 
   it('requires a name and main model and submits the chosen Claude models exactly', async () => {
@@ -194,7 +206,7 @@ describe('CcSwitchImportDialog', () => {
       await submit(wrapper)
     }
     expect(wrapper.emitted('confirm')).toEqual([
-      [{ app: 'codex', providerName: 'Custom Codex', model: 'gpt-5.6-sol' }],
+      [{ app: 'codex', codexTransport: 'http', providerName: 'Custom Codex', model: 'gpt-5.6-sol' }],
       [{ app: 'gemini', providerName: 'Custom Gemini', model: 'Gemini/Flash' }]
     ])
     await wrapper.get('input[value="claude"]').setValue()

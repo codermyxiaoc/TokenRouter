@@ -33,6 +33,7 @@ var (
 type openAIResponsesRejectedFieldRetryState struct {
 	mu             sync.Mutex
 	budget         *openAIResponsesRejectedFieldRetryBudget
+	initialBody    []byte
 	seenBodyHashes map[[sha256.Size]byte]struct{}
 }
 
@@ -68,12 +69,18 @@ func newOpenAIResponsesRejectedFieldRetryState(initialBody []byte) *openAIRespon
 }
 
 func newOpenAIResponsesRejectedFieldRetryStateWithBudget(initialBody []byte, budget *openAIResponsesRejectedFieldRetryBudget) *openAIResponsesRejectedFieldRetryState {
-	state := &openAIResponsesRejectedFieldRetryState{
-		budget:         budget,
-		seenBodyHashes: make(map[[sha256.Size]byte]struct{}, maxOpenAIResponsesRejectedFieldRetries+1),
+	return &openAIResponsesRejectedFieldRetryState{
+		budget:      budget,
+		initialBody: initialBody,
 	}
-	state.remember(initialBody)
-	return state
+}
+
+func (s *openAIResponsesRejectedFieldRetryState) ensureInitialHashLocked() {
+	if len(s.initialBody) == 0 {
+		return
+	}
+	s.rememberLocked(s.initialBody)
+	s.initialBody = nil
 }
 
 func (s *openAIResponsesRejectedFieldRetryState) Allow(nextBody []byte) bool {
@@ -82,6 +89,7 @@ func (s *openAIResponsesRejectedFieldRetryState) Allow(nextBody []byte) bool {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.ensureInitialHashLocked()
 	bodyHash := sha256.Sum256(nextBody)
 	if _, seen := s.seenBodyHashes[bodyHash]; seen {
 		return false
@@ -90,6 +98,9 @@ func (s *openAIResponsesRejectedFieldRetryState) Allow(nextBody []byte) bool {
 	defer s.budget.mu.Unlock()
 	if s.budget.attempts >= maxOpenAIResponsesRejectedFieldRetries {
 		return false
+	}
+	if s.seenBodyHashes == nil {
+		s.seenBodyHashes = make(map[[sha256.Size]byte]struct{}, maxOpenAIResponsesRejectedFieldRetries+1)
 	}
 	s.seenBodyHashes[bodyHash] = struct{}{}
 	s.budget.attempts++
@@ -102,6 +113,7 @@ func (s *openAIResponsesRejectedFieldRetryState) remember(body []byte) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.ensureInitialHashLocked()
 	s.rememberLocked(body)
 }
 
@@ -382,10 +394,14 @@ func removeOpenAIResponsesRejectedReasoningContentAtIndex(body []byte, index int
 
 func removeOpenAIResponsesRejectedNamespaceAtIndex(body []byte, index int) ([]byte, string, bool, error) {
 	itemPath := fmt.Sprintf("input.%d", index)
-	itemType := strings.ToLower(strings.TrimSpace(gjson.GetBytes(body, itemPath+".type").String()))
-	// namespace 只允许从已知工具调用项删除，普通消息中的同名业务字段必须保留。
+	item := gjson.GetBytes(body, itemPath)
+	itemType := strings.ToLower(strings.TrimSpace(item.Get("type").String()))
 	switch itemType {
 	case "function_call", "tool_call", "custom_tool_call", "mcp_tool_call":
+	case "function_call_output":
+		if !isCodexExternalMessageOutputItem(item) {
+			return nil, "", false, nil
+		}
 	default:
 		return nil, "", false, nil
 	}

@@ -1584,7 +1584,7 @@ func NormalizeGLMOpenAIReasoningEffort(body []byte, mappedModel string) ([]byte,
 	}
 
 	mapped := normalizeGLMOpenAIReasoningEffort(raw)
-	if isGLM53Model(mappedModel) && mapped == "high" && normalizeEffortToken(raw) == "low" {
+	if isGLMThreeTierForcedThinkingModel(mappedModel) && mapped == "high" && normalizeEffortToken(raw) == "low" {
 		mapped = "low"
 	}
 	if mapped == "" || mapped == raw {
@@ -1603,8 +1603,14 @@ func normalizeEffortToken(raw string) string {
 	return strings.NewReplacer("-", "", "_", "", " ", "").Replace(value)
 }
 
-func isGLM53Model(model string) bool {
-	return strings.EqualFold(strings.TrimSpace(model), "glm-5.3")
+func isGLMThreeTierForcedThinkingModel(model string) bool {
+	normalized := strings.ToLower(strings.TrimSpace(model))
+	switch normalized {
+	case "glm-5.3", "glm-5.3-flash", "glm-5.3-flashx", "glm-5.4":
+		return true
+	default:
+		return strings.HasPrefix(normalized, "glm-5.3-") || strings.HasPrefix(normalized, "glm-5.4-")
+	}
 }
 
 func normalizeGLMOpenAIReasoningEffort(raw string) string {
@@ -1626,7 +1632,7 @@ func normalizeGLMOpenAIReasoningEffort(raw string) string {
 // NormalizeGLM53AnthropicThinking 将客户端显式 thinking 强度映射到 GLM-5.3
 // Anthropic 兼容档位；未提供强度或 thinking 偏好时保持请求不变，交由上游默认处理。
 func NormalizeGLM53AnthropicThinking(body []byte, mappedModel string) ([]byte, bool) {
-	if !isGLM53Model(mappedModel) {
+	if !isGLMThreeTierForcedThinkingModel(mappedModel) {
 		return body, false
 	}
 

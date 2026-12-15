@@ -26,7 +26,8 @@ func TestOpenAIImagesBalanceExhaustionPreservesMachineReadableCause(t *testing.T
 			ClientMessage:    service.OpenAIImagesInsufficientBalanceMessage,
 			ResponseHeaders:  http.Header{"Retry-After": []string{"23"}, "X-Request-Id": []string{"req-images-balance"}},
 		}, streamStarted)
-		require.Equal(t, "23", recorder.Header().Get("Retry-After"))
+		// 非限流上游错误不得向客户端转发等待时间。
+		require.Empty(t, recorder.Header().Get("Retry-After"))
 
 		if streamStarted {
 			require.Contains(t, recorder.Body.String(), `"code":"insufficient_balance"`)

@@ -130,7 +130,7 @@ func TestOllamaCloudMaxTokensCap(t *testing.T) {
 }
 
 // TestApplyOllamaCloudRawChatCompletionsRequestClampsMaxTokens 验证 max_tokens clamp
-// 已接入组合钩子 applyOllamaCloudRawChatCompletionsRequest，并遵循该钩子的账号判定门槛
+// 已接入组合钩子 applyRawChatCompletionsReasoningCompatRequest，并遵循该钩子的账号判定门槛
 // （isOllamaCloudRawChatCompletionsAccount：platform openai + type apikey +
 // force_chat_completions + ollama.com 或 Ollama usage extra）。
 func TestApplyOllamaCloudRawChatCompletionsRequestClampsMaxTokens(t *testing.T) {
@@ -139,7 +139,7 @@ func TestApplyOllamaCloudRawChatCompletionsRequestClampsMaxTokens(t *testing.T) 
 	// Ollama Cloud 账号（ollama.com + force_chat_completions）→ clamp 到 65535。
 	ollama := ollamaCloudRawChatCompletionsTestAccount()
 	require.JSONEq(t, `{"model":"deepseek-chat","max_tokens":65535}`,
-		string(applyOllamaCloudRawChatCompletionsRequest(ollama, body)))
+		string(applyRawChatCompletionsReasoningCompatRequest(ollama, body)))
 
 	// 官方 DeepSeek（api.deepseek.com + force_chat_completions）→ 字节级不变。
 	official := rawChatCompletionsTestAccount()
@@ -147,14 +147,14 @@ func TestApplyOllamaCloudRawChatCompletionsRequestClampsMaxTokens(t *testing.T) 
 	official.Extra = map[string]any{
 		openai_compat.ExtraKeyTextRouteMode: string(openai_compat.TextRouteModeForceChatCompletions),
 	}
-	require.Equal(t, body, applyOllamaCloudRawChatCompletionsRequest(official, body))
+	require.Equal(t, body, applyRawChatCompletionsReasoningCompatRequest(official, body))
 
 	// ollama.com 但无 force_chat_completions（Extra 缺键）→ 不通过钩子判定门槛，字节级不变。
 	noForce := ollamaCloudRawChatCompletionsTestAccount()
 	noForce.Extra = nil
-	require.Equal(t, body, applyOllamaCloudRawChatCompletionsRequest(noForce, body))
+	require.Equal(t, body, applyRawChatCompletionsReasoningCompatRequest(noForce, body))
 
 	// 空 body → 原样返回。
-	require.Equal(t, []byte(nil), applyOllamaCloudRawChatCompletionsRequest(ollama, nil))
-	require.Equal(t, []byte{}, applyOllamaCloudRawChatCompletionsRequest(ollama, []byte{}))
+	require.Equal(t, []byte(nil), applyRawChatCompletionsReasoningCompatRequest(ollama, nil))
+	require.Equal(t, []byte{}, applyRawChatCompletionsReasoningCompatRequest(ollama, []byte{}))
 }

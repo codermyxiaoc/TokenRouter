@@ -14,6 +14,17 @@
         </div>
       </fieldset>
 
+      <fieldset v-if="app === 'codex'" class="space-y-1">
+        <legend class="input-label">{{ t('keys.ccsImport.codexTransport') }}</legend>
+        <div class="flex flex-wrap gap-4">
+          <label v-for="transport in codexTransports" :key="transport.value" class="flex cursor-pointer items-center gap-2 text-sm">
+            <input v-model="codexTransport" type="radio" name="ccs-transport" :value="transport.value" class="text-primary-600" />
+            {{ transport.label }}
+          </label>
+        </div>
+        <p v-if="codexTransport === 'websocket'" class="input-hint">{{ t('keys.ccsImport.webSocketHint') }}</p>
+      </fieldset>
+
       <div>
         <label for="ccs-provider-name" class="input-label">{{ t('keys.ccsImport.name') }}</label>
         <input
@@ -111,7 +122,10 @@ const claudeModelFields = [
   { key: 'sonnetModel', label: 'keys.ccsImport.sonnetModel' },
   { key: 'opusModel', label: 'keys.ccsImport.opusModel' }
 ] as const
-type Draft = Required<Omit<CcSwitchImportSelection, 'app'>>
+// 传输选项随密钥一起重置，保留每个应用独立的模型草稿。
+const codexTransports = [{ value: 'http', label: 'HTTP' }, { value: 'websocket', label: 'WebSocket' }] as const
+const codexTransport = ref<'http' | 'websocket'>('http')
+type Draft = Required<Omit<CcSwitchImportSelection, 'app' | 'codexTransport'>>
 const emptyDraft = (label: string): Draft => ({
   providerName: `My ${label}`, model: '', haikuModel: '', sonnetModel: '', opusModel: ''
 })
@@ -180,6 +194,7 @@ watch(() => [props.show, props.apiKey] as const, ([show, key]) => {
   loadingModels.value = false
   modelsFailed.value = false
   submitted.value = false
+  codexTransport.value = 'http'
   for (const option of apps) drafts[option.value] = emptyDraft(option.label)
   if (!show || !key) return
   const platform = key.group?.platform || key.smart_routing_groups?.[0]?.platform || key.composite_groups?.[0]?.group?.platform
@@ -195,6 +210,7 @@ function confirmImport() {
   const selection: CcSwitchImportSelection = {
     app: app.value, providerName: draft.value.providerName.trim(), model: draft.value.model.trim()
   }
+  if (app.value === 'codex') selection.codexTransport = codexTransport.value
   if (app.value === 'claude') {
     for (const field of claudeModelFields) {
       const value = draft.value[field.key].trim()

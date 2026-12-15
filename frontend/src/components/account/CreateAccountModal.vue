@@ -46,7 +46,21 @@
       class="space-y-5"
     >
       <div>
-        <label class="input-label">{{ t('admin.accounts.accountName') }}</label>
+        <div class="mb-1 flex flex-wrap items-center justify-between gap-2">
+          <label class="input-label mb-0">{{ t('admin.accounts.accountName') }}</label>
+          <UpstreamGroupSyncButton
+            v-if="upstreamBillingEligible"
+            v-model:name="form.name"
+            v-model:notes="form.notes"
+            :source="upstreamGroupSource"
+            allow-auto
+            :auto="upstreamGroupSyncEnabled"
+            @update:auto="setUpstreamGroupSync"
+          />
+        </div>
+        <p v-if="upstreamBillingEligible && upstreamGroupSyncEnabled" class="input-hint">
+          {{ t('admin.accounts.upstreamBilling.autoSyncGroupHint') }}
+        </p>
         <input
           v-model="form.name"
           type="text"
@@ -2701,6 +2715,7 @@
 
           <HeaderOverrideEditor
             :rows="headerOverrideRows"
+            :allow-variables="false"
             @update:rows="headerOverrideRows = $event"
           />
         </div>
@@ -3505,6 +3520,49 @@
         <p class="input-hint">{{ t('admin.accounts.expiresAtHint') }}</p>
       </div>
 
+      <!-- 账号级自动停调阈值覆盖（可选）：关闭时跟随平台，100 表示关闭停调 -->
+      <div
+        v-if="supportsCreateSchedulingThresholdOverride"
+        class="border-t border-gray-200 pt-4 dark:border-dark-600"
+        data-testid="create-account-scheduling-threshold"
+      >
+        <div class="mb-2 flex items-center justify-between">
+          <div>
+            <label class="input-label mb-0">{{ t('admin.accounts.accountSchedulingThresholdOverride') }}</label>
+            <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+              {{ t('admin.accounts.accountSchedulingThresholdOverrideHint') }}
+            </p>
+          </div>
+          <input
+            v-model="createSchedulingThresholdOverrideEnabled"
+            data-testid="create-account-scheduling-threshold-enabled"
+            type="checkbox"
+            class="h-4 w-4 rounded border-gray-300 text-primary-600 focus:ring-primary-500"
+          />
+        </div>
+        <div v-if="createSchedulingThresholdOverrideEnabled">
+          <label class="input-label">{{ t('admin.accounts.accountSchedulingThresholdOverrideValue') }}</label>
+          <input
+            v-model.number="createSchedulingThresholdOverrideValue"
+            data-testid="create-account-scheduling-threshold-value"
+            type="number"
+            min="1"
+            max="100"
+            class="input"
+          />
+          <p class="input-hint">{{ t('admin.accounts.accountSchedulingThresholdOverrideDisabledHint') }}</p>
+        </div>
+      </div>
+
+
+      <label v-if="form.platform === 'openai' && accountCategory === 'apikey' && isCustomOpenAIBaseUrl(apiKeyBaseUrl)" class="flex items-start gap-3 border-t border-gray-200 pt-4 dark:border-dark-600">
+        <input v-model="ignoreDefaultTierDowngrade" type="checkbox" class="mt-1 rounded text-primary-600" data-testid="ignore-default-service-tier-downgrade" />
+        <span>
+          <span class="input-label">{{ t('admin.accounts.openai.ignoreDefaultServiceTierDowngrade') }}</span>
+          <span class="input-hint block">{{ t('admin.accounts.openai.ignoreDefaultServiceTierDowngradeDesc') }}</span>
+        </span>
+      </label>
+
       <!-- OpenAI 自动透传开关（OAuth/API Key） -->
       <div
         v-if="form.platform === 'openai'"
@@ -3756,6 +3814,38 @@
             />
             <p class="input-hint">{{ t('admin.accounts.quotaControl.tlsFingerprint.routerHint') }}</p>
           </div>
+        </div>
+      </div>
+
+      <div
+        v-if="form.platform === 'openai' && accountCategory === 'oauth-based'"
+        class="border-t border-gray-200 pt-4 dark:border-dark-600"
+      >
+        <div class="flex items-center justify-between">
+          <div>
+            <label class="input-label mb-0">{{ t('admin.accounts.openai.codexRequestCompression') }}</label>
+            <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+              {{ t('admin.accounts.openai.codexRequestCompressionDesc') }}
+            </p>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            data-testid="create-codex-request-compression-toggle"
+            :aria-checked="codexRequestCompressionEnabled"
+            @click="codexRequestCompressionEnabled = !codexRequestCompressionEnabled"
+            :class="[
+              'relative inline-flex h-6 w-11 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-primary-500 focus:ring-offset-2',
+              codexRequestCompressionEnabled ? 'bg-primary-600' : 'bg-gray-200 dark:bg-dark-600'
+            ]"
+          >
+            <span
+              :class="[
+                'pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out',
+                codexRequestCompressionEnabled ? 'translate-x-5' : 'translate-x-0'
+              ]"
+            />
+          </button>
         </div>
       </div>
 
@@ -4042,22 +4132,15 @@
               {{ t('admin.accounts.mixedScheduling') }}
             </span>
           </label>
-          <div class="group relative">
-            <span
-              class="inline-flex h-4 w-4 cursor-help items-center justify-center rounded-full bg-gray-200 text-xs text-gray-500 hover:bg-gray-300 dark:bg-dark-600 dark:text-gray-400 dark:hover:bg-dark-500"
-            >
-              ?
-            </span>
-            <!-- Tooltip（向下显示避免被弹窗裁剪） -->
-            <div
-              class="pointer-events-none absolute left-0 top-full z-[100] mt-1.5 w-72 rounded bg-gray-900 px-3 py-2 text-xs text-white opacity-0 transition-opacity group-hover:opacity-100 dark:bg-gray-700"
-            >
-              {{ t('admin.accounts.mixedSchedulingTooltip') }}
-              <div
-                class="absolute bottom-full left-3 border-4 border-transparent border-b-gray-900 dark:border-b-gray-700"
-              ></div>
-            </div>
-          </div>
+          <HelpTooltip :content="t('admin.accounts.mixedSchedulingTooltip')" width-class="w-72">
+            <template #trigger>
+              <span
+                class="inline-flex h-4 w-4 cursor-help items-center justify-center rounded-full bg-gray-200 text-xs text-gray-500 hover:bg-gray-300 dark:bg-dark-600 dark:text-gray-400 dark:hover:bg-dark-500"
+              >
+                ?
+              </span>
+            </template>
+          </HelpTooltip>
         </div>
         <div v-if="form.platform === 'antigravity'" class="mt-3 flex items-center gap-2">
           <label class="flex cursor-pointer items-center gap-2">
@@ -4070,21 +4153,15 @@
               {{ t('admin.accounts.allowOverages') }}
             </span>
           </label>
-          <div class="group relative">
-            <span
-              class="inline-flex h-4 w-4 cursor-help items-center justify-center rounded-full bg-gray-200 text-xs text-gray-500 hover:bg-gray-300 dark:bg-dark-600 dark:text-gray-400 dark:hover:bg-dark-500"
-            >
-              ?
-            </span>
-            <div
-              class="pointer-events-none absolute left-0 top-full z-[100] mt-1.5 w-72 rounded bg-gray-900 px-3 py-2 text-xs text-white opacity-0 transition-opacity group-hover:opacity-100 dark:bg-gray-700"
-            >
-              {{ t('admin.accounts.allowOveragesTooltip') }}
-              <div
-                class="absolute bottom-full left-3 border-4 border-transparent border-b-gray-900 dark:border-b-gray-700"
-              ></div>
-            </div>
-          </div>
+          <HelpTooltip :content="t('admin.accounts.allowOveragesTooltip')" width-class="w-72">
+            <template #trigger>
+              <span
+                class="inline-flex h-4 w-4 cursor-help items-center justify-center rounded-full bg-gray-200 text-xs text-gray-500 hover:bg-gray-300 dark:bg-dark-600 dark:text-gray-400 dark:hover:bg-dark-500"
+              >
+                ?
+              </span>
+            </template>
+          </HelpTooltip>
         </div>
 
         <!-- Group Selection - 仅标准模式显示 -->
@@ -4458,12 +4535,15 @@
 </template>
 
 <script setup lang="ts">
+import { OPENAI_IGNORE_DEFAULT_SERVICE_TIER_DOWNGRADE_EXTRA_KEY as tierOverrideKey, isCustomOpenAIBaseUrl } from './openaiServiceTierBilling'
+import { SCHEDULING_THRESHOLD_PLATFORMS } from '@/api/admin/settings'
 import { supportsAccountQuota } from '@/utils/accountQuota'
 import VideoAccountFields from '@/components/account/VideoAccountFields.vue'
 import { createVideoAccountForm, validateVideoAccountForm, videoAccountCredentials } from '@/components/account/videoAccountConfig'
 
 import { ref, reactive, computed, watch, onBeforeUnmount } from 'vue'
 import { useI18n } from 'vue-i18n'
+import UpstreamGroupSyncButton from './UpstreamGroupSyncButton.vue'
 import UpstreamBillingToggle from './UpstreamBillingToggle.vue'
 import { isUpstreamBillingEligible, updateUpstreamBillingFlags } from '@/utils/upstreamBilling'
 import { useAppStore } from '@/stores/app'
@@ -4602,9 +4682,16 @@ const oauthStepTitle = computed(() => {
 // Platform-specific hints for API Key type
 // 上游ID：直接上游声明请求标识的响应头名，留空不记录。
 // 同步开关启用时联动探测；默认不替已有账号开启。
+// 同步分组文案不应同时设置账号成本倍率。
+const upstreamGroupSyncEnabled = ref(false)
+function setUpstreamGroupSync(enabled: boolean) {
+  upstreamGroupSyncEnabled.value = enabled
+  if (enabled) setUpstreamBillingFlag('probe', true)
+}
 const upstreamBillingFlags = ref({ probe: false, sync: false })
 const upstreamBillingEligible = computed(() => isUpstreamBillingEligible({ platform: form.platform, type: accountCategory.value === 'apikey' ? 'apikey' : 'oauth' }))
 const setUpstreamBillingFlag = (field: 'probe' | 'sync', enabled: boolean) => {
+  if (field === 'probe' && !enabled) upstreamGroupSyncEnabled.value = false
   upstreamBillingFlags.value = updateUpstreamBillingFlags(upstreamBillingFlags.value, field, enabled)
 }
 const upstreamRequestIdHeader = ref('')
@@ -4986,6 +5073,12 @@ const syncPreviewCredentials = computed(() => {
   }
 })
 
+const upstreamGroupSource = computed(() => {
+  const credentials = syncPreviewCredentials.value
+  if (!credentials?.base_url || !credentials.api_key.trim()) return null
+  return { platform: form.platform, base_url: credentials.base_url, api_key: credentials.api_key.trim(), proxy_id: form.proxy_id }
+})
+
 const editQuotaLimit = ref<number | null>(null)
 const editQuotaDailyLimit = ref<number | null>(null)
 const editQuotaWeeklyLimit = ref<number | null>(null)
@@ -5051,7 +5144,9 @@ const validateGrokOAuthUpstreamConfig = (): boolean => {
     }
   }
   if (headerOverrideEnabled.value) {
-    const headerError = validateHeaderOverrideRows(headerOverrideRows.value)
+    const headerError = validateHeaderOverrideRows(headerOverrideRows.value, {
+      allowVariables: false
+    })
     if (headerError) {
       appStore.showError(t(`admin.accounts.headerOverride.${headerError}`))
       return false
@@ -5073,6 +5168,8 @@ const autoPause5hThreshold = ref<number | null>(null)
 const autoPause7dThreshold = ref<number | null>(null)
 const autoPause5hDisabled = ref(false)
 const autoPause7dDisabled = ref(false)
+// 开关只影响管理员明确选择的自定义中转。
+const ignoreDefaultTierDowngrade = ref(false)
 const openaiPassthroughEnabled = ref(false)
 // 透传账号显式开启“调度时按模型过滤”（extra.openai_passthrough_model_filter）
 const openaiPassthroughModelFilterEnabled = ref(false)
@@ -5090,6 +5187,7 @@ const openaiOAuthResponsesWebSocketV2Mode = ref<OpenAIWSMode>(OPENAI_WS_MODE_OFF
 const openaiAPIKeyResponsesWebSocketV2Mode = ref<OpenAIWSMode>(OPENAI_WS_MODE_OFF)
 const codexCLIOnlyAllowClaudeCodeEnabled = ref(false)
 const openAIOAuthClientPolicy = ref<OpenAIOAuthClientPolicy>('any')
+const codexRequestCompressionEnabled = ref(false)
 type CodexFingerprintMode = 'off' | 'device' | 'session' | 'full'
 const codexFingerprintMode = ref<CodexFingerprintMode>('off')
 const codexFingerprintModeOptions = computed(() => [
@@ -5646,6 +5744,18 @@ const form = reactive({
 })
 
 // Helper to check if current type needs OAuth flow
+// 只在使用 API Key 创建且后台支持的供应商上开放该选项。
+const createSchedulingThresholdOverrideEnabled = ref(false)
+const createSchedulingThresholdOverrideValue = ref(100)
+const supportsCreateSchedulingThresholdOverride = computed(() =>
+  accountCategory.value === 'apikey' &&
+  (SCHEDULING_THRESHOLD_PLATFORMS as readonly string[]).includes(form.platform)
+)
+watch(() => form.platform, () => {
+  createSchedulingThresholdOverrideEnabled.value = false
+  createSchedulingThresholdOverrideValue.value = 100
+})
+watch(apiKeyBaseUrl, () => { ignoreDefaultTierDowngrade.value = false })
 const isOAuthFlow = computed(() => {
   // Antigravity upstream 类型不需要 OAuth 流程
   if (form.platform === 'antigravity' && antigravityAccountType.value === 'upstream') {
@@ -5893,6 +6003,7 @@ watch(
       openaiAPIKeyResponsesWebSocketV2Mode.value = OPENAI_WS_MODE_OFF
       codexCLIOnlyAllowClaudeCodeEnabled.value = false
       openAIOAuthClientPolicy.value = 'any'
+      codexRequestCompressionEnabled.value = false
     }
     if (newPlatform !== 'anthropic') {
       anthropicPassthroughEnabled.value = false
@@ -5937,11 +6048,13 @@ watch(qoderSite, (newSite, oldSite) => {
 watch(
   [accountCategory, () => form.platform],
   ([category, platform]) => {
+    upstreamGroupSyncEnabled.value = false
     upstreamBillingFlags.value = { probe: false, sync: false }
     if (platform === 'openai' && category !== 'oauth-based') {
       codexCLIOnlyAllowClaudeCodeEnabled.value = false
       openAIOAuthClientPolicy.value = 'any'
       tlsFingerprintRouterId.value = null
+      codexRequestCompressionEnabled.value = false
     }
     if (platform !== 'anthropic' || category !== 'apikey') {
       anthropicPassthroughEnabled.value = false
@@ -6297,7 +6410,8 @@ const submitCreateAccount = async (
     const request = isUpstreamBillingEligible(payload) ? {
       ...payload,
       upstream_billing_probe_enabled: upstreamBillingFlags.value.probe,
-      upstream_billing_rate_sync_enabled: upstreamBillingFlags.value.sync
+      upstream_billing_rate_sync_enabled: upstreamBillingFlags.value.sync,
+      upstream_billing_group_sync_enabled: upstreamGroupSyncEnabled.value
     } : payload
     await adminAPI.accounts.create(withAntigravityConfirmFlag(request))
     if (!isCurrent()) return false
@@ -6330,6 +6444,9 @@ const submitCreateAccount = async (
 
 // Methods
 const resetForm = () => {
+  createSchedulingThresholdOverrideEnabled.value = false
+  createSchedulingThresholdOverrideValue.value = 100
+  ignoreDefaultTierDowngrade.value = false
   stopQoderPolling()
   closeQoderAuthPopup()
   resetQoderOAuthCompletionState()
@@ -6344,6 +6461,7 @@ const resetForm = () => {
   form.load_factor = null
   form.priority = 1
   form.rate_multiplier = 1
+  upstreamGroupSyncEnabled.value = false
   upstreamBillingFlags.value = { probe: false, sync: false }
   form.group_ids = []
   form.expires_at = null
@@ -6419,6 +6537,7 @@ const resetForm = () => {
   openaiAPIKeyResponsesWebSocketV2Mode.value = OPENAI_WS_MODE_OFF
   codexCLIOnlyAllowClaudeCodeEnabled.value = false
   openAIOAuthClientPolicy.value = 'any'
+  codexRequestCompressionEnabled.value = false
   codexFingerprintMode.value = 'off'
   anthropicPassthroughEnabled.value = false
   anthropicAPIKeyAuthScheme.value = 'x_api_key'
@@ -6518,6 +6637,16 @@ const buildOpenAIExtra = (base?: Record<string, unknown>): Record<string, unknow
   // 清理兼容旧键，统一改用分类型开关。
   delete extra.responses_websockets_v2_enabled
   delete extra.openai_ws_enabled
+  if (accountCategory.value === 'oauth-based' && codexRequestCompressionEnabled.value) {
+    extra.codex_request_compression = true
+  } else {
+    delete extra.codex_request_compression
+  }
+  if (accountCategory.value === 'apikey' && isCustomOpenAIBaseUrl(apiKeyBaseUrl.value) && ignoreDefaultTierDowngrade.value) {
+    extra[tierOverrideKey] = true
+  } else {
+    delete extra[tierOverrideKey]
+  }
   delete extra.openai_long_context_billing_enabled
   if (openaiPassthroughEnabled.value) {
     extra.openai_passthrough = true
@@ -7001,6 +7130,10 @@ const handleSubmit = async () => {
     base_url: form.platform === 'video' ? enteredBaseUrl : enteredBaseUrl || additionalProviderBaseUrl(form.platform) || defaultBaseUrl,
     ...(form.platform === 'video' ? videoAccountCredentials(videoAccountForm.value) : {}),
     api_key: apiKeyValue.value.trim()
+  }
+  if (supportsCreateSchedulingThresholdOverride.value && createSchedulingThresholdOverrideEnabled.value) {
+    const value = Math.trunc(Number(createSchedulingThresholdOverrideValue.value) || 100)
+    credentials.account_scheduling_threshold = Math.max(1, Math.min(100, value))
   }
   // New API 钱包是用户级余额；访问令牌只写入 Credentials，不进入 Extra。
   if (!usesAutomaticUpstreamUsageAdapter.value && upstreamUsageAdapter.value === 'new_api') {
@@ -8162,14 +8295,13 @@ const handleAntigravityValidateRT = async (refreshTokenInput: string) => {
         // Generate account name with index for batch
         const accountName = refreshTokens.length > 1 ? `${form.name} #${i + 1}` : form.name
 
-        // Note: Antigravity doesn't have buildExtraInfo, so we pass empty extra or rely on credentials
         const createPayload = withAntigravityConfirmFlag({
           name: accountName,
           notes: form.notes,
           platform: 'antigravity',
           type: 'oauth',
           credentials,
-          extra: withUpstreamRequestIdHeader({}),
+          extra: withUpstreamRequestIdHeader(buildAntigravityExtra()),
           proxy_id: form.proxy_id,
           concurrency: form.concurrency,
           load_factor: form.load_factor ?? undefined,

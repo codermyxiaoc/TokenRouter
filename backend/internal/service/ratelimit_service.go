@@ -2776,6 +2776,12 @@ func (s *RateLimitService) HandleUpstreamModelNotFound(ctx context.Context, acco
 	if shouldSkipCodexPlanGatedImageModelCooldown(ctx, reason, upstreamModel, modelKey) {
 		return true
 	}
+	// 显式停调规则优先。没有匹配时保留本地短时模型隔离，不影响同池其他模型。
+	if account.IsPoolMode() && !account.IsCustomErrorCodesEnabled() && tempUnschedRulesApply(account, statusCode, responseBody, modelKey) {
+		if s.tryTempUnschedulable(withTempUnschedulableModel(ctx, []string{modelKey}), account, statusCode, responseBody) {
+			return true
+		}
+	}
 	resetAt := time.Now().Add(cooldown)
 	if err := s.accountRepo.SetModelRateLimit(ctx, account.ID, modelKey, resetAt, reason); err != nil {
 		slog.Warn("upstream_model_not_found_set_model_rate_limit_failed", "account_id", account.ID, "model", modelKey, "reason", reason, "error", err)

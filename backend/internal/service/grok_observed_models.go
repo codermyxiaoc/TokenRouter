@@ -107,7 +107,7 @@ func (s *GrokQuotaService) syncGrokObservedModels(ctx context.Context, account *
 			req.Header.Set("X-Email", email)
 		}
 	}
-	account.ApplyHeaderOverrides(req.Header)
+	account.ApplyHeaderOverrides(req.Context(), req.Header)
 	if account.IsGrokOAuth() {
 		// CLI 身份头必须在账号覆写之后写入，避免配置意外破坏上游协议身份。
 		xai.ApplyCLIProxyHeaders(req)

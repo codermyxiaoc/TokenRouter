@@ -1275,5 +1275,5 @@ func openAISubscriptionLongContextExempt(account *Account, result *OpenAIForward
 	if model == "" {
 		model = result.Model
 	}
-	return isOpenAIGPT61SolModel(model) || isOpenAIGPT62Model(model)
+	return isOpenAIGPT61SolModel(model) || openAIAstraOrSolModelID(model) != ""
 }

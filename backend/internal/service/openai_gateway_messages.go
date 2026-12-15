@@ -40,6 +40,11 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	if err := jsonutil.ValidateRoutingModel(body); err != nil {
 		return nil, err
 	}
+	prepared63, prepare63Err := prepareGPT63HTTP(ctx, c, account, body, defaultMappedModel, true)
+	if prepare63Err != nil {
+		return nil, prepare63Err
+	}
+	body = prepared63
 
 	rememberOpenCodeInboundBody(c, body)
 	// 在协议分流前统一清洗工具定义；保留原始请求副本供智能路由和会话派生使用。

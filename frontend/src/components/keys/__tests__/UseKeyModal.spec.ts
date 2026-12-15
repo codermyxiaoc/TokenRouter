@@ -178,7 +178,8 @@ describe('UseKeyModal', () => {
     await openCodeTab!.trigger('click')
     const openCodeConfig = JSON.parse(wrapper.get('pre code').text())
     expect(openCodeConfig.model).toBe('minimax/MiniMax-M2.7')
-    expect(Object.keys(openCodeConfig.provider.minimax.models)).toHaveLength(8)
+    expect(Object.keys(openCodeConfig.provider.minimax.models)).toHaveLength(9)
+    expect(openCodeConfig.provider.minimax.models).toHaveProperty('MiniMax-M4')
     expect(openCodeConfig.provider.minimax.models).toHaveProperty('MiniMax-M3')
     const codexTab = wrapper.findAll('button').find(button =>
       button.text().includes('keys.useKeyModal.cliTabs.codexCli')
@@ -513,6 +514,10 @@ describe('UseKeyModal', () => {
     const codeBlocks = wrapper.findAll('pre code').map((code) => code.text())
     const configToml = codeBlocks.find((content) => content.includes('model_provider = "OpenAI"'))
 
+    expect(configToml).not.toContain('disable_response_storage')
+    expect(configToml).not.toContain('windows_wsl_setup_acknowledged')
+    expect(configToml).not.toContain('network_access = "enabled"')
+    expect(configToml).toContain('[sandbox_workspace_write]\nnetwork_access = true')
     expect(configToml).toBeDefined()
     expect(configToml).toContain('model = "gpt-5.6-sol"')
     expect(configToml).toContain('review_model = "gpt-5.6-sol"')

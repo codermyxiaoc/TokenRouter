@@ -241,7 +241,7 @@ func (s *OpenAIGatewayService) buildNativeAnthropicUpstreamRequest(
 		s.applyOpenAIUpstreamUserAgent(ctx, c, account, req, false, tlsRouterMatch...)
 	}
 	// 账号级请求头覆写（最终生效，覆盖上面所有来源的同名头）
-	account.ApplyHeaderOverrides(req.Header)
+	account.ApplyHeaderOverrides(req.Context(), req.Header)
 	filterSonnet55ToolsetBetaHeader(req.Header, body, model)
 	applyOpenCodeSessionHeader(c, account, targetURL, req.Header, body)
 	if account.IsOpenCodeGo() || account.IsCommandCode() {

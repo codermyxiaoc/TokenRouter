@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
@@ -25,6 +26,9 @@ import (
 	"github.com/tidwall/sjson"
 	"go.uber.org/zap"
 )
+
+// 通过原有读流错误通道上报协程异常。
+var errOpenAISSEPanic = errors.New("openai SSE reader panicked")
 
 // openaiStreamingResult streaming response result
 type openaiStreamingResult struct {
@@ -266,11 +270,12 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 	capacityFailoverSuppressedLogged := false
 	failedMessage := ""
 	var failedPayload []byte
+	failureAfterOutput := false
 	var streamEarlyErr error
 	// 正常连接和断连排水都记录最终失败；提前 failover 已记录的尝试不重复登记。
 	defer func() {
 		if sawFailedEvent && streamEarlyErr == nil {
-			s.recordOpenAIStreamDrainFailure(c, account, false, resp.Header.Get("x-request-id"), failedPayload, failedMessage)
+			s.recordOpenAIStreamDrainFailure(c, account, false, resp.Header.Get("x-request-id"), failedPayload, failedMessage, failureAfterOutput)
 			diagnostic.log(ctx, account, "native_sse", resp.Header.Get("x-request-id"), "failed", clientDisconnected)
 		}
 	}()
@@ -488,6 +493,9 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			result, err := finalizeStream()
 			return result, err, true
 		}
+		if errors.Is(scanErr, errOpenAISSEPanic) {
+			return resultWithUsage(), errOpenAISSEPanic, true
+		}
 		// 客户端断开/取消请求时，上游读取往往会返回 context canceled。
 		// /v1/responses 的 SSE 事件必须符合 OpenAI 协议；这里不注入自定义 error event，避免下游 SDK 解析失败。
 		if errors.Is(scanErr, context.Canceled) || errors.Is(scanErr, context.DeadlineExceeded) {
@@ -506,7 +514,9 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			if errText := strings.TrimSpace(scanErr.Error()); errText != "" {
 				msg += ": " + errText
 			}
-			return resultWithUsage(), s.newOpenAIStreamFailoverError(c, account, false, upstreamRequestID, nil, msg), true
+			failoverErr := s.newOpenAIStreamFailoverError(c, account, false, upstreamRequestID, nil, msg)
+			failoverErr.ConnectionResetBeforeOutput = isOpenAIUpstreamConnectionResetError(scanErr)
+			return resultWithUsage(), failoverErr, true
 		}
 		// 客户端已断开时，上游出错仅影响体验，不影响计费；返回已收集 usage
 		if clientDisconnected {
@@ -623,6 +633,8 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 					})
 				}
 				outputStarted := openAIStreamClientOutputStarted(c, clientOutputStarted)
+				// 按收到错误时的下行状态归因，等排水完成后仅登记最终一次失败。
+				failureAfterOutput = outputStarted
 				usageObserved := hasBillableResult()
 				if outputStarted || usageObserved {
 					diagnostic.failoverBlocked(outputStarted, usageObserved)
@@ -958,6 +970,15 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 	go func(scanBuf *sseScannerBuf64K) {
 		defer putSSEScannerBuf64K(scanBuf)
 		defer close(events)
+		// 在关闭事件通道之前恢复异常并报告错误。
+		defer func() {
+			recovered := recover()
+			if recovered == nil {
+				return
+			}
+			logger.LegacyPrintf("service.openai_gateway", "OpenAI SSE reader panic: account=%d model=%s error=%v\n%s", account.ID, originalModel, recovered, debug.Stack())
+			_ = sendEvent(scanEvent{err: errOpenAISSEPanic})
+		}()
 		for documentScanner.Scan() {
 			atomic.StoreInt64(&lastReadAt, time.Now().UnixNano())
 			if !sendEvent(scanEvent{line: documentScanner.Text()}) {
@@ -1408,8 +1429,8 @@ func extractOpenAIUsageFromJSONBytes(body []byte) (OpenAIUsage, bool) {
 	return OpenAIUsage{}, false
 }
 
-// openAIResponsesCompletedEventIsEmpty 判断 Responses 终态是否既无用量、错误，也无输出项。
-// 同时检查此前累计的用量，避免把 usage 位于更早事件的合法响应误判为静默拒绝。
+// 没有实际用量、错误或可交付输出时，独立的推理项不能把空终态变成成功。
+// 本地保留所有已报告用量及非推理输出（含空消息）的禁止重放约定。
 func openAIResponsesCompletedEventIsEmpty(data []byte, usage *OpenAIUsage) bool {
 	if len(data) == 0 || !gjson.ValidBytes(data) {
 		return false
@@ -1422,13 +1443,52 @@ func openAIResponsesCompletedEventIsEmpty(data []byte, usage *OpenAIUsage) bool 
 	if gjson.GetBytes(data, "usage").Exists() || gjson.GetBytes(data, "response.usage").Exists() {
 		return false
 	}
-	if gjson.GetBytes(data, "error").Exists() || gjson.GetBytes(data, "response.error").Exists() {
+	if openAIResponsesCompletedHasError(data) {
 		return false
 	}
-	if output := gjson.GetBytes(data, "response.output"); output.Exists() && output.IsArray() && len(output.Array()) > 0 {
-		return false
+	// 同时检查两种输出路径，未知或不规范的输出也保守地阻止重放。
+	for _, path := range []string{"response.output", "output"} {
+		output := gjson.GetBytes(data, path)
+		if !output.Exists() || output.Type == gjson.Null {
+			continue
+		}
+		if !output.IsArray() {
+			return false
+		}
+		for _, item := range output.Array() {
+			if !item.IsObject() || strings.TrimSpace(item.Get("type").String()) != "reasoning" {
+				return false
+			}
+		}
 	}
 	return true
+}
+
+// 成功终态可能包含空的 error 占位，只有非空错误才阻止空响应判定。
+func openAIResponsesCompletedHasError(data []byte) bool {
+	for _, path := range []string{"error", "response.error"} {
+		errValue := gjson.GetBytes(data, path)
+		if !errValue.Exists() {
+			continue
+		}
+		switch errValue.Type {
+		case gjson.Null:
+			continue
+		case gjson.JSON:
+			if errValue.IsObject() && len(errValue.Map()) == 0 {
+				continue
+			}
+			return true
+		case gjson.String:
+			if strings.TrimSpace(errValue.String()) == "" {
+				continue
+			}
+			return true
+		default:
+			return true
+		}
+	}
+	return false
 }
 
 // mergeHostedImageGenToolUsage 补齐 hosted image_generation 工具独立返回的图片 token。
@@ -1645,24 +1705,10 @@ func (s *OpenAIGatewayService) handleNonStreamingResponse(ctx context.Context, r
 	}
 	observeOpenAIServiceTierInContext(c, body, "response.completed")
 
-	// Detect SSE responses for ALL account types via Content-Type header.
-	// Some OpenAI-compatible upstreams (including other sub2api instances)
-	// may return SSE even when stream=false was requested.
-	if isEventStreamResponse(resp.Header) {
-		observeOpenAISSEBody(c, string(body))
-		return s.handleSSEToJSON(ctx, resp, c, account, body, originalModel, mappedModel)
-	}
-	// SSE framing 要求 data:/event: 字段位于物理行首。直接搜索整个 body 会误命中
-	// JSON 字符串里的普通文本，导致 Compact JSON 错走 SSE 转换并丢失用量。
+	// 兼容上游可能将完整 JSON 误标为 SSE，仅有明确事件行或无法提取 JSON 用量时走桥接。
 	bodyLooksLikeSSE := bodyHasSSEFraming(body)
-
-	// For OAuth accounts, also fall back to a body-content heuristic because
-	// the upstream may omit the Content-Type header while still sending SSE.
-	// This heuristic is NOT applied to API-key accounts to avoid false
-	// positives on JSON responses that coincidentally contain "data:" or
-	// "event:" in their text content.
-	if account.Type == AccountTypeOAuth && bodyLooksLikeSSE {
-		observeOpenAISSEBody(c, string(body))
+	declaredSSE := isEventStreamResponse(resp.Header)
+	if bodyLooksLikeSSE && (declaredSSE || account != nil && account.Type == AccountTypeOAuth) {
 		return s.handleSSEToJSON(ctx, resp, c, account, body, originalModel, mappedModel)
 	}
 	if account != nil && account.IsGrok() && isOpenAIResponsesCompactPath(c) {
@@ -1679,8 +1725,7 @@ func (s *OpenAIGatewayService) handleNonStreamingResponse(ctx context.Context, r
 		return nil, imageFailure
 	}
 	if !usageOK && imageFailure == nil {
-		if bodyLooksLikeSSE {
-			observeOpenAISSEBody(c, string(body))
+		if declaredSSE || bodyLooksLikeSSE {
 			return s.handleSSEToJSON(ctx, resp, c, account, body, originalModel, mappedModel)
 		}
 		return nil, fmt.Errorf("parse response: invalid json response")
@@ -1717,6 +1762,11 @@ func (s *OpenAIGatewayService) handleNonStreamingResponse(ctx context.Context, r
 
 	if imageFailure == nil || imageCount > 0 {
 		if !writeOpenAICompactSSEBridge(c, resp.StatusCode, body) {
+			if declaredSSE {
+				// Gin 保留已复制的上游类型，需显式覆盖错误的事件流声明。
+				contentType = "application/json"
+				c.Writer.Header().Set("Content-Type", contentType)
+			}
 			c.Data(resp.StatusCode, contentType, body)
 		}
 		if imageFailure != nil {
@@ -1862,6 +1912,7 @@ func (s *OpenAIGatewayService) handleSSEToJSON(ctx context.Context, resp *http.R
 			contentType = "text/event-stream"
 		}
 	}
+
 	if !writeOpenAICompactSSEBridge(c, resp.StatusCode, body) {
 		// 上游的 Content-Type（text/event-stream）已复制到响应头，而 c.Data 不会覆盖已存在的
 		// Content-Type，这里需显式设置为聚合后的类型。
@@ -1908,6 +1959,52 @@ func extractOpenAISSEErrorMessage(payload []byte) string {
 	return sanitizeUpstreamErrorMessage(strings.TrimSpace(extractUpstreamErrorMessage(payload)))
 }
 
+var openAISafetyReviewDetailPaths = []string{"response.error.misalignment", "error.misalignment"}
+
+// 向客户端转发前移除上游审核明细。
+func stripOpenAISafetyReviewDetailsForClient(payload []byte) ([]byte, bool) {
+	if !bytes.Contains(payload, []byte("misalignment")) {
+		return payload, true
+	}
+	return stripOpenAISafetyReviewDetailsForClientEvent(payload, gjson.GetBytes(payload, "type").String())
+}
+
+// 使用已解析的事件类型判断是否清理审核明细。
+func stripOpenAISafetyReviewDetailsForClientEvent(payload []byte, eventType string) ([]byte, bool) {
+	if eventType != "response.failed" && eventType != "error" {
+		return payload, true
+	}
+	if !bytes.Contains(payload, []byte("misalignment")) {
+		return payload, true
+	}
+	updated := payload
+	for _, path := range openAISafetyReviewDetailPaths {
+		if !gjson.GetBytes(updated, path).Exists() {
+			continue
+		}
+		next, err := sjson.DeleteBytes(updated, path)
+		if err != nil {
+			return payload, false
+		}
+		updated = next
+	}
+	return updated, true
+}
+
+// 只对失败响应清理审核明细，保留其他有效字段。
+func stripOpenAISafetyReviewDetailsFromFailedResponseForClient(payload []byte) []byte {
+	if !bytes.Contains(payload, []byte("misalignment")) ||
+		gjson.GetBytes(payload, "status").String() != "failed" ||
+		!gjson.GetBytes(payload, "error.misalignment").Exists() {
+		return payload
+	}
+	next, err := sjson.DeleteBytes(payload, "error.misalignment")
+	if err != nil {
+		return payload
+	}
+	return next
+}
+
 func sanitizeOpenAIResponseFailedEventForClient(payload []byte, eventType string, clientOutputStarted bool) ([]byte, bool) {
 	eventType = strings.TrimSpace(eventType)
 	isFailedEvent := eventType == "response.failed"
@@ -1921,6 +2018,11 @@ func sanitizeOpenAIResponseFailedEventForClient(payload []byte, eventType string
 	if rewritten, changed := sanitizeOpenAICapacityShedErrorCodeForClient(updated); changed {
 		updated = rewritten
 	}
+	next, ok := stripOpenAISafetyReviewDetailsForClientEvent(updated, eventType)
+	if !ok {
+		return payload, false
+	}
+	updated = next
 	if !isFailedEvent {
 		return updated, !bytes.Equal(updated, payload)
 	}

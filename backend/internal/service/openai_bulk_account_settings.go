@@ -11,6 +11,7 @@ import (
 
 // bulkOpenAISettings 描述批量 OpenAI API Key 配置中需要统一校验的字段。
 type bulkOpenAISettings struct {
+	tierOverride            bool
 	workloadCapabilities    bool
 	textRouteMode           bool
 	continuationSupported   bool
@@ -19,7 +20,7 @@ type bulkOpenAISettings struct {
 }
 
 func (s bulkOpenAISettings) any() bool {
-	return s.workloadCapabilities || s.textRouteMode || s.continuationSupported
+	return s.tierOverride || s.workloadCapabilities || s.textRouteMode || s.continuationSupported
 }
 
 // normalizeBulkOpenAISettings 严格校验批量配置，避免部分账号写入无法路由的组合。
@@ -30,6 +31,7 @@ func normalizeBulkOpenAISettings(input *BulkUpdateAccountsInput) (bulkOpenAISett
 		return settings, nil
 	}
 
+	_, settings.tierOverride = input.Extra[OpenAIIgnoreDefaultServiceTierDowngradeExtraKey]
 	if raw, exists := input.Credentials[openAIWorkloadCapabilitiesCredentialKey]; exists {
 		settings.workloadCapabilities = true
 		includeText, err := validateBulkOpenAIWorkloadCapabilities(raw)
@@ -214,6 +216,16 @@ func validateBulkOpenAISettingsTargets(input *BulkUpdateAccountsInput, settings 
 		}
 		if !isOpenAIAPIKeyAccount(account) {
 			return invalidBulkOpenAITarget(accountID, "workload capabilities, text route and continuation settings require an OpenAI API-key account")
+		}
+		if settings.tierOverride {
+			// 批量改地址时按本次提交后的地址验证，任一账号不满足则整批拒绝。
+			target := &Account{Platform: account.Platform, Type: account.Type, Credentials: account.Credentials}
+			if _, changed := input.Credentials["base_url"]; changed {
+				target.Credentials = input.Credentials
+			}
+			if err := validateTierOverride(target, input.Extra); err != nil {
+				return invalidBulkOpenAITarget(accountID, err.Error())
+			}
 		}
 		if settings.forcedTextRoute && !settings.capabilitiesIncludeText && !account.SupportsOpenAIEndpointCapability(OpenAIEndpointCapabilityTextGeneration) {
 			return invalidBulkOpenAITarget(accountID, "a forced text route requires the text_generation workload capability")

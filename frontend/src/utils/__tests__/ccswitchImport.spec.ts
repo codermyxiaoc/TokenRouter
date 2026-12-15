@@ -268,3 +268,19 @@ describe('ccswitchImport utils', () => {
     expect(params.get('model')).toBe('custom-codex-model')
   })
 })
+
+// 导出配置必须复用所选模型和规范化后的端点，不能在已有路径后再次追加版本号。
+it.each(['http', 'websocket'] as const)('按所选 %s 导出 Codex 导入配置', (codexTransport) => {
+  const link = buildCcSwitchImportDeeplink({
+    app: 'codex', codexTransport, baseUrl: 'https://example.com/proxy/v1/',
+    providerName: '示例站点', apiKey: 'test-key', usageScript: '', model: 'test-model'
+  })
+  const params = new URL(link).searchParams
+  const bytes = Uint8Array.from(atob(params.get('config') || ''), (c) => c.charCodeAt(0))
+  const { config } = JSON.parse(new TextDecoder().decode(bytes))
+  expect(config).toContain('supports_websockets = ' + String(codexTransport === 'websocket'))
+  expect(config).toContain('name = "示例站点"')
+  expect(config).toContain('model = "test-model"')
+  expect(config).toContain('base_url = "https://example.com/proxy/v1"')
+  expect(config).not.toContain('[features]')
+})

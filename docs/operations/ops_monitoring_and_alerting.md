@@ -34,6 +34,8 @@ Gemini 原生的 Google 错误体没有 OpenAI/Claude 的 `type` 字段，因此
 
 ## 实时与历史查询
 
+账号今日统计和历史趋势的 `upstream_errors` 统计 `ops_error_logs` 中归属上游且非业务限流的请求错误，按请求记录绑定的账号归属，故障转移的中间尝试不重复计数。开启监控且查询成功时，只有错误的日期也保留趋势点。监控关闭或错误计数查询失败时省略该指标，原有用量统计不受影响。请求错误详情可同时展示请求用户与上游账号，独立上游错误视图不补充请求用户。
+
 管理员 Ops API 提供 concurrency、user concurrency、account availability、realtime traffic、错误/上游错误/请求详情、入口拒绝、系统日志和 dashboard snapshot/trend/histogram/token stats。错误列表与详情弹窗必须共享当前时间范围；自定义范围使用同一组 `start_time` / `end_time` 半开区间，任一边界缺失时统一回退到 `1h`，不能把字面量 `custom` 传给后端。QPS WebSocket 用于短窗口实时展示，仍需管理员鉴权，不能视为长期审计源。
 
 请求详情的可选 `first_token_ms` 分别来自成功用量的 `first_token_ms` 和错误记录的 `time_to_first_token_ms`。TTFT 卡片使用 `ttft_desc` 排序并展示首 token 耗时；缺少观测显示为空，不能用总耗时替代，数据库排序将空值放在最后。错误详情表在弹窗内优先排列时间与响应摘要，完整错误展开与采集、恢复成功标记仍保持原有行为。

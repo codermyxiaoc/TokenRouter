@@ -714,6 +714,13 @@ func (c *openAIWSClientFrameConn) WriteFrame(ctx context.Context, msgType coderw
 		if normalized, changed := normalizeCompletedImageGenerationStatus(payload); changed {
 			payload = normalized
 		}
+		if stripped, ok := stripOpenAISafetyReviewDetailsForClient(payload); ok {
+			payload = stripped
+		}
+		// 仅改写发往客户端的降载帧，账号策略与重试预算仍读取上游原始提示。
+		if rewritten, changed := sanitizeOpenAICapacityShedErrorCodeForClient(payload); changed {
+			payload = rewritten
+		}
 		if c.restoreResponseModel != nil {
 			payload = c.restoreResponseModel(payload)
 		}
@@ -1000,6 +1007,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		upstreamConn, statusCode, handshakeHeaders, err = dialer.Dial(dialCtx, wsURL, headers, proxyURL, s.resolveOpenAITLSProfile(account, tlsRouterMatch))
 		cancelDial()
 		if err == nil {
+			recordOpenAIWSUpstreamMessageLimit(account.ID, handshakeHeaders)
 			break
 		}
 		var handshakeErr *openAIWSHandshakeError
@@ -1484,6 +1492,16 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				if (eventType == "error" || eventType == "response.failed") && markOpenAIWSV2PassthroughCyberPolicy(c, payload) {
 					return nil
 				}
+				// 首轮降载尚未写出时才可交给入口重放。后续轮次、已有用量或图片的错误仍照常下发。
+				retryCapacity := false
+				if !wroteDownstream && completedTurns.Load() == 0 && account.Platform == PlatformOpenAI &&
+					(eventType == "error" || eventType == "response.failed") && isOpenAIUpstreamCapacityShedEvent(payload) {
+					usage, _ := extractOpenAIUsageFromJSONBytes(payload)
+					if hooks == nil || !hooks.RetryCapacityBeforeOutput || openAIStreamHasBillableResult(&usage, countOpenAIResponseImageOutputsFromJSONBytes(payload)) {
+						return nil
+					}
+					retryCapacity = true
+				}
 				if eventType == "response.failed" {
 					terminalPolicy := s.handleOpenAIWSTerminalTransientFailure(ctx, account, routingModel, handshakeHeaders, payload)
 					if terminalPolicy.Decision.ShouldReturnGenericError() {
@@ -1492,7 +1510,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 					if !wroteDownstream && terminalPolicy.Decision.ShouldFailoverWithDefaults(
 						account,
 						terminalPolicy.StatusCode,
-						false,
+						retryCapacity && s.shouldFailoverOpenAIWSError(account, terminalPolicy.StatusCode, payload),
 						s.shouldFailoverOpenAIWSError(account, terminalPolicy.StatusCode, payload),
 					) {
 						return newOpenAIUpstreamFailoverError(
@@ -1518,7 +1536,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 					if errorStatus == 0 || !errorDecision.ShouldFailoverWithDefaults(
 						account,
 						errorStatus,
-						errorStatus == http.StatusTooManyRequests,
+						errorStatus == http.StatusTooManyRequests || (retryCapacity && defaultFailover),
 						defaultFailover,
 					) {
 						return nil

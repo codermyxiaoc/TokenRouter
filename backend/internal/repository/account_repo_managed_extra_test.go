@@ -91,8 +91,8 @@ func TestLockAndMergeAccountManagedExtraProtectsOllamaFields(t *testing.T) {
 
 			mock.ExpectQuery(`(?s)`+regexp.QuoteMeta("SELECT")+`.*`+regexp.QuoteMeta("FOR NO KEY UPDATE")).
 				WithArgs(int64(29), service.PlatformAnthropic, service.AccountTypeAPIKey, `{"api_key":"key","base_url":"https://ollama.com"}`, nil, sqlmock.AnyArg()).
-				WillReturnRows(sqlmock.NewRows([]string{"ollama_group_unchanged", "ollama_proxy_unchanged", "ollama_session", "ollama_auto", "ollama_snapshot", "probe_identity", "probe_enabled", "sync_enabled", "probe_snapshot", "rate", "grok_observed", "upstream_metadata"}).
-					AddRow(tt.groupIdentityMatches, tt.proxyIdentityMatches, []byte(`"local-ciphertext"`), []byte(`true`), []byte(`{"status":"ok"}`), true, nil, nil, nil, 1.0, nil, nil))
+				WillReturnRows(sqlmock.NewRows([]string{"ollama_group_unchanged", "ollama_proxy_unchanged", "ollama_session", "ollama_auto", "ollama_snapshot", "probe_identity", "probe_enabled", "sync_enabled", "group_sync", "name", "notes", "probe_snapshot", "rate", "grok_observed", "upstream_metadata"}).
+					AddRow(tt.groupIdentityMatches, tt.proxyIdentityMatches, []byte(`"local-ciphertext"`), []byte(`true`), []byte(`{"status":"ok"}`), true, nil, nil, nil, "test", nil, nil, 1.0, nil, nil))
 
 			account := &service.Account{
 				ID: 29, Platform: service.PlatformAnthropic, Type: service.AccountTypeAPIKey,
@@ -141,8 +141,8 @@ func TestLockAndMergeAccountManagedExtraKeepsCatalogSnapshots(t *testing.T) {
 			client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
 			t.Cleanup(func() { _ = client.Close() })
 			mock.ExpectQuery(`(?s)` + regexp.QuoteMeta("SELECT") + `.*` + regexp.QuoteMeta("extra -> 'grok_observed_models'") + `.*` + regexp.QuoteMeta("FOR NO KEY UPDATE")).
-				WillReturnRows(sqlmock.NewRows([]string{"ollama_group_unchanged", "ollama_proxy_unchanged", "ollama_session", "ollama_auto", "ollama_snapshot", "probe_identity", "probe_enabled", "sync_enabled", "probe_snapshot", "rate", "grok_observed", "upstream_metadata"}).
-					AddRow(false, false, nil, nil, nil, true, nil, nil, nil, 1.0, tt.observed, tt.metadata))
+				WillReturnRows(sqlmock.NewRows([]string{"ollama_group_unchanged", "ollama_proxy_unchanged", "ollama_session", "ollama_auto", "ollama_snapshot", "probe_identity", "probe_enabled", "sync_enabled", "group_sync", "name", "notes", "probe_snapshot", "rate", "grok_observed", "upstream_metadata"}).
+					AddRow(false, false, nil, nil, nil, true, nil, nil, nil, "test", nil, nil, 1.0, tt.observed, tt.metadata))
 			account := &service.Account{
 				ID: 31, Platform: service.PlatformGrok, Type: service.AccountTypeOAuth,
 				Credentials: map[string]any{"access_token": "token"},

@@ -33,6 +33,8 @@ Grok Responses 上游可能注入严格客户端不认识的 `event: ping` 帧�
 
 标准 Grok Responses 流若仅有前导和完全不含输出、用量、错误的成功终态，按静默拒绝触发输出前故障转移，不写成零用量成功记录；已有语义输出、usage 或明确错误的终态继续原有处理。
 
+Grok Responses 收到上游 HTTP 400 且错误明确包含 `[input_too_large]` 时，在未触发故障转移或管理员透传规则的情况下，返回 `invalid_request_error` 和 `context_length_exceeded`。上下文上限优先取上游 `X-Grok-Context-Window` 正整数，其次取错误正文中的明确 token 上限，均不可用时省略该响应头。普通参数错误不套用此映射。
+
 Responses WebSocket 是 Grok/OpenAI 的原生传输能力，不由兼容 Responses 开关扩展到其它平台。图片和视频继续使用独立媒体资格与分组策略，不受文本协议集合直接控制。
 
 <a id="grok_account_contract"></a>
@@ -65,6 +67,8 @@ JSON 图片编辑和视频生成请求可在 `image`、`images`、`reference_ima
 ## 媒体账号资格
 
 新的 Grok 图片或视频生成请求会执行媒体专用的账号资格检查。API Key 账号保持可用；OAuth 账号必须由 xAI 计费探测提供明确的付费资格证据。Free、禁止访问、缺少观测、观测格式错误或结论不明确的 OAuth 账号都不会承接新的媒体生成请求。尚无观测的 OAuth 账号会在第一次转发媒体请求前执行探测，导入账号时也会主动先执行计费探测。聊天请求和已有视频任务的状态查询不受这项隔离影响。当分组中没有合格账号时，媒体端点返回 HTTP `503`，错误类型为 `grok_media_no_eligible_account`。
+
+调度器在读取完整账号前就检查媒体资格。Grok OAuth 精简快照保留从当前 JWT 解析出的订阅档位及其来源标记，不复制访问令牌或刷新令牌。JWT 表明已降到 Free 或 X Basic 时，旧付费账单不能覆盖这一结果。无法解析 JWT 时沿用已保存的 `subscription_tier` 和账单判断。仅有付费档位仍须通过上述计费探测。
 
 管理员可通过账号创建或更新 API 的 `extra.grok_media_eligible` 覆盖自动判定：`false` 表示排除，`true` 表示强制允许；更新时传 `null` 可删除覆盖并恢复基于探测结果的自动判定，省略该字段则保留现有覆盖。仅出现每周用量周期不能作为付费层级证据。图片接口返回成功时必须包含至少一个实际图片输出；空的 HTTP `200` 响应会触发账号 failover，不会作为成功生成结果计数或返回。
 

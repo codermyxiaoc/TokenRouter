@@ -71,6 +71,9 @@ func (s *GatewayService) ForwardAsChatCompletions(
 	// 4. 模型映射：渠道映射已由 handler 写入 body，此处继续执行账号映射和平台规范化。
 	anthropicReq.Model = mappedModel
 
+	// 4. 为 Claude API Key 上游启用顶层自动提示词缓存。
+	applyChatCompletionsAnthropicAutoCache(account, mappedModel, body, anthropicReq)
+
 	logger.L().Debug("gateway forward_as_chat_completions: model mapping applied",
 		zap.Int64("account_id", account.ID),
 		zap.String("original_model", originalModel),
@@ -181,8 +184,33 @@ func (s *GatewayService) ForwardAsChatCompletions(
 			}
 		}
 
-		writeGatewayCCError(c, mapUpstreamStatusCode(resp.StatusCode), "server_error", upstreamMsg)
+		// 无需换号时保留运维状态，对客户端返回兼容错误。
+		setOpsUpstreamError(c, resp.StatusCode, upstreamMsg, "")
+		appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
+
+			Platform:           account.Platform,
+			AccountID:          account.ID,
+			AccountName:        account.Name,
+			UpstreamStatusCode: resp.StatusCode,
+			UpstreamRequestID:  resp.Header.Get("x-request-id"),
+			Kind:               "http_error",
+			Message:            upstreamMsg,
+		})
+		if status, errType, errMsg, matched := applyErrorPassthroughRule(
+			c, account.Platform, resp.StatusCode, respBody,
+			http.StatusBadGateway, "server_error", "Upstream request failed",
+		); matched {
+			writeGatewayCCError(c, status, errType, errMsg)
+			return nil, fmt.Errorf("upstream error: %d (passthrough rule matched)", resp.StatusCode)
+		}
+
+		statusCode, message := mapCompatClientError(resp.StatusCode, upstreamMsg)
+		writeGatewayCCError(c, statusCode, "server_error", message)
 		return nil, fmt.Errorf("upstream error: %d %s", resp.StatusCode, upstreamMsg)
+	}
+
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 && s.rateLimitService != nil && account.IsAnthropicOAuthOrSetupToken() {
+		s.rateLimitService.UpdateSessionWindow(ctx, account, resp.Header)
 	}
 
 	// 以账号归一化后的最终出站档位计费，避免按转换前的档位扣款。
@@ -490,30 +518,44 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 		c.Writer.Flush()
 	}
 
+	// 工具别名可能被拆到多个事件，必须在桥接转换前还原。
+	toolNameRestorer := newToolNameStreamRestorer(toolNameRewriteFromContext(c))
+eventLoop:
 	for {
 		eventType, payload, ok := stream.nextEvent()
 		if !ok {
 			break
 		}
-		var event apicompat.AnthropicStreamEvent
-		if err := json.Unmarshal([]byte(payload), &event); err != nil && eventType != "error" {
-			continue
+		var restored [2][]byte
+		n := 1
+		if toolNameRestorer == nil {
+			restored[0] = streamEventBytes(payload)
+		} else {
+			n = toolNameRestorer.restoreInto(streamEventBytes(payload), &restored)
 		}
-		observer.ObserveAnthropic([]byte(payload))
-		// SSE 错误标签是权威终态，不能被缺失或冲突的 JSON type 吞掉。
-		if eventType == "error" || event.Type == "" {
-			event.Type = eventType
-		}
+		for _, raw := range restored[:n] {
+			payload := string(raw)
+			var event apicompat.AnthropicStreamEvent
+			if err := json.Unmarshal([]byte(payload), &event); err != nil && eventType != "error" {
+				continue
+			}
+			observer.ObserveAnthropic([]byte(payload))
+			// SSE 错误标签是权威终态，不能被缺失或冲突的 JSON type 吞掉。
+			if eventType == "error" || event.Type == "" {
+				event.Type = eventType
+			}
 
-		// 转换前区分真实零用量与未提供用量；客户端选项不丢弃上游事实。
-		ccState.IncludeUsage = ccState.IncludeUsage || anthropicChatStreamHasUsage(&event, payload)
+			// 转换前区分真实零用量与未提供用量；客户端选项不丢弃上游事实。
+			ccState.IncludeUsage = ccState.IncludeUsage || anthropicChatStreamHasUsage(&event, payload)
 
-		stream.observe(&event, payload)
-		if stream.upstreamErrType != "" {
-			break
+			stream.observe(&event, payload)
+			if stream.upstreamErrType != "" {
+				break eventLoop
+			}
+			processAnthropicEvent(&event)
 		}
-		processAnthropicEvent(&event)
 	}
+	flushToolNameCarry(c, c.Writer.Size() != writerSizeBeforeStream, toolNameRestorer, processAnthropicEvent)
 
 	if failure := stream.failure(); failure != nil {
 		return finishAnthropicCompatStreamFailure(c, writerSizeBeforeStream, failure, resultWithUsage(), func() {

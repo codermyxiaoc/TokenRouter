@@ -11,7 +11,19 @@ import (
 
 // Ollama Cloud 的 OpenAI 兼容 /v1/chat/completions 把思维放在 reasoning / thinking，
 // 而 DeepSeek/OpenAI 客户端只认 reasoning_content。仅在 raw CC 直转路径上做 wire JSON
-// 双向补齐，不改 CC↔Responses / Anthropic / Grok 桥。
+// 双向补齐，不改 CC↔Responses / Anthropic / Grok 桥。vLLM、SGLang 等自托管上游同样
+// 返回 reasoning，其 OpenAI API Key 账号可通过 OpenAIChatReasoningContentExtraKey 启用
+// 同一套补齐。
+
+// OpenAIChatReasoningContentExtraKey 是账号 extra 中的可选开关，通过 admin 账号更新 API
+// 的 extra 字段设置。为 true 时，OpenAI API Key 账号在 raw CC 直转路径上启用与 Ollama
+// Cloud 相同的 reasoning 字段补齐。
+const OpenAIChatReasoningContentExtraKey = "openai_chat_reasoning_content"
+
+// OpenAI API Key 可明确启用这一转换，Ollama 仍以实际账号协议判断。
+func rawChatCompletionsReasoningCompatEnabled(account *Account) bool {
+	return isOllamaCloudRawChatCompletionsAccount(account) || account != nil && account.IsOpenAIApiKey() && account.getExtraBool(OpenAIChatReasoningContentExtraKey)
+}
 
 func isOllamaCloudRawChatCompletionsAccount(account *Account) bool {
 	if account == nil || account.Platform != PlatformOpenAI || account.Type != AccountTypeAPIKey {
@@ -50,23 +62,23 @@ func accountHasOllamaCloudUsageExtra(account *Account) bool {
 	return false
 }
 
-func applyOllamaCloudRawChatCompletionsRequest(account *Account, body []byte) []byte {
-	if !isOllamaCloudRawChatCompletionsAccount(account) || len(body) == 0 {
+func applyRawChatCompletionsReasoningCompatRequest(account *Account, body []byte) []byte {
+	if !rawChatCompletionsReasoningCompatEnabled(account) || len(body) == 0 {
 		return body
 	}
 	body = normalizeOllamaCloudChatCompletionsRequest(body)
 	return clampOllamaCloudMaxTokens(account, body)
 }
 
-func applyOllamaCloudRawChatCompletionsResponse(account *Account, body []byte) []byte {
-	if !isOllamaCloudRawChatCompletionsAccount(account) || len(body) == 0 {
+func applyRawChatCompletionsReasoningCompatResponse(account *Account, body []byte) []byte {
+	if !rawChatCompletionsReasoningCompatEnabled(account) || len(body) == 0 {
 		return body
 	}
 	return normalizeOllamaCloudChatCompletionsResponseJSON(body)
 }
 
-func applyOllamaCloudRawChatCompletionsSSELine(account *Account, line string) string {
-	if !isOllamaCloudRawChatCompletionsAccount(account) || line == "" {
+func applyRawChatCompletionsReasoningCompatSSELine(account *Account, line string) string {
+	if !rawChatCompletionsReasoningCompatEnabled(account) || line == "" {
 		return line
 	}
 	return normalizeOllamaCloudChatCompletionsSSELine(line)

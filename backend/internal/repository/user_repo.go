@@ -22,6 +22,7 @@ import (
 	"github.com/TokenFlux/TokenRouter/ent/userdisabledpublicgroup"
 	"github.com/TokenFlux/TokenRouter/ent/usersubscription"
 	"github.com/TokenFlux/TokenRouter/internal/pkg/pagination"
+	"github.com/TokenFlux/TokenRouter/internal/pkg/timezone"
 	"github.com/TokenFlux/TokenRouter/internal/service"
 	"github.com/lib/pq"
 
@@ -660,6 +661,9 @@ func userListOrder(params pagination.PaginationParams) []func(*entsql.Selector) 
 	if sortBy == "last_used_at" {
 		return userLastUsedAtOrder(sortOrder)
 	}
+	if platform, metric, ok := parseUserUsageSort(sortBy); ok {
+		return userUsageOrder(platform, metric, sortOrder, time.Now())
+	}
 
 	var field string
 	defaultField := true
@@ -718,6 +722,58 @@ func userListOrder(params pagination.PaginationParams) []func(*entsql.Selector) 
 	return []func(*entsql.Selector){dbent.Desc(field), dbent.Desc(dbuser.FieldID)}
 }
 
+// 仅允许已知的用量列参与聚合排序。
+func parseUserUsageSort(key string) (platform, metric string, ok bool) {
+	for _, period := range []string{"today", "total"} {
+		column, found := strings.CutSuffix(key, "_"+period)
+		if !found {
+			continue
+		}
+		switch column {
+		case "usage":
+			return "", period, true
+		case "usage_anthropic", "usage_openai", "usage_gemini", "usage_antigravity", "usage_qoder":
+			return strings.TrimPrefix(column, "usage_"), period, true
+		}
+	}
+	return "", "", false
+}
+
+func userUsageOrder(platform, metric, sortOrder string, now time.Time) []func(*entsql.Selector) {
+	return []func(*entsql.Selector){func(s *entsql.Selector) {
+		ul := entsql.Table("usage_logs").As("ul")
+		usage := entsql.Select(ul.C("user_id")).
+			AppendSelectExpr(entsql.Expr("SUM(ul.actual_cost) AS cost")).
+			From(ul).
+			Where(entsql.ExprP(usageLogSuccessFilterUL)).
+			GroupBy(ul.C("user_id"))
+		// 沿用原统计窗口和平台归属规则。
+		if metric == "today" {
+			usage.Where(entsql.GTE(ul.C("created_at"), timezone.Today()))
+		} else {
+			usage.Where(entsql.GTE(ul.C("created_at"), now.AddDate(0, 0, -30))).
+				Where(entsql.LT(ul.C("created_at"), now))
+		}
+		if platform != "" {
+			g, a := entsql.Table("groups").As("g"), entsql.Table("accounts").As("a")
+			usage.LeftJoin(g).On(g.C("id"), ul.C("group_id")).
+				LeftJoin(a).On(a.C("id"), ul.C("account_id")).
+				Where(entsql.P(func(b *entsql.Builder) {
+					b.WriteString(usageLogEffectivePlatformExpr + " = ").Arg(platform)
+				}))
+		}
+		usage.As("user_usage_sort")
+		s.LeftJoin(usage).On(s.C(dbuser.FieldID), usage.C("user_id"))
+		direction := "DESC"
+		if sortOrder == pagination.SortOrderAsc {
+			direction = "ASC"
+		}
+		// 先聚合再分页，保留没有用量的用户。
+		s.OrderExpr(entsql.Expr("COALESCE(" + usage.C("cost") + ", 0) " + direction))
+		s.OrderExpr(entsql.Expr(s.C(dbuser.FieldID) + " " + direction))
+	}}
+}
+
 func (r *userRepository) GetLatestUsedAtByUserIDs(ctx context.Context, userIDs []int64) (map[int64]*time.Time, error) {
 	result := make(map[int64]*time.Time, len(userIDs))
 	if len(userIDs) == 0 {
@@ -727,11 +783,17 @@ func (r *userRepository) GetLatestUsedAtByUserIDs(ctx context.Context, userIDs [
 		return nil, fmt.Errorf("sql executor is not configured")
 	}
 
+	// 按用户通过索引查找最近用量时间。
 	const query = `
-		SELECT user_id, MAX(created_at) AS last_used_at
-		FROM usage_logs
-		WHERE user_id = ANY($1)
-		GROUP BY user_id
+		SELECT u.user_id, latest.created_at
+		FROM unnest($1::bigint[]) AS u(user_id)
+		CROSS JOIN LATERAL (
+			SELECT created_at
+			FROM usage_logs
+			WHERE user_id = u.user_id
+			ORDER BY created_at DESC
+			LIMIT 1
+		) AS latest
 	`
 
 	rows, err := r.sql.QueryContext(ctx, query, pq.Array(userIDs))

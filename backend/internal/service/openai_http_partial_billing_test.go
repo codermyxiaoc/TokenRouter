@@ -144,7 +144,14 @@ func TestOpenAIHTTPPartialBillingEmptyAttemptStillFailsOver(t *testing.T) {
 				require.ErrorAs(t, err, &failover)
 				require.Nil(t, result)
 				require.Empty(t, rec.Body.String())
-				require.Len(t, upstream.requests, 1)
+				if !passthrough && errors.Is(readErr, io.ErrUnexpectedEOF) {
+					// 普通转发遇到连接重置时，无输出且无消耗的请求先在同一账号重试一次。
+					require.Len(t, upstream.requests, 2)
+					require.Equal(t, upstream.requests[0].URL.String(), upstream.requests[1].URL.String())
+					require.Equal(t, upstream.bodies[0], upstream.bodies[1])
+				} else {
+					require.Len(t, upstream.requests, 1, "正常 EOF 或透传路径直接交给调度层")
+				}
 			})
 		}
 	}

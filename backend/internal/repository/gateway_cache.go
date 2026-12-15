@@ -85,6 +85,48 @@ func (c *gatewayCache) SetSessionOwnerGroupID(ctx context.Context, userID int64,
 	return written == 1, err
 }
 
+// 仅当绑定未变化或已过期时写入本次服务账号。
+var compareAndBindStickySessionScript = redis.NewScript(`
+local current = redis.call('GET', KEYS[1])
+if current == ARGV[1] then
+  redis.call('PEXPIRE', KEYS[1], ARGV[2])
+  return 1
+end
+if current == false then
+  redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
+  return 1
+end
+for i = 3, #ARGV do
+  if current == ARGV[i] then
+    redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
+    return 1
+  end
+end
+return 0
+`)
+
+func (c *gatewayCache) CompareAndBindSessionAccountID(ctx context.Context, groupID int64, sessionHash string, accountID int64, replaceableAccountIDs []int64, ttl time.Duration) (bool, error) {
+	if c == nil || c.rdb == nil {
+		return false, errors.New("gateway cache unavailable")
+	}
+	if strings.TrimSpace(sessionHash) == "" || ttl <= 0 {
+		return false, errors.New("invalid sticky session bind")
+	}
+	// Redis 中的账号 ID 按十进制字符串比较。
+	args := make([]any, 0, 2+len(replaceableAccountIDs))
+	args = append(args, strconv.FormatInt(accountID, 10), ttl.Milliseconds())
+	for _, replaceableAccountID := range replaceableAccountIDs {
+		args = append(args, strconv.FormatInt(replaceableAccountID, 10))
+	}
+	n, err := compareAndBindStickySessionScript.Run(
+		ctx,
+		c.rdb,
+		[]string{buildSessionKey(groupID, sessionHash)},
+		args...,
+	).Int()
+	return n == 1, err
+}
+
 var claimOpenAIResponsesSessionWindowScript = redis.NewScript(`
 local previous = redis.call('GET', KEYS[1])
 redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
@@ -175,6 +217,7 @@ func (c *gatewayCache) CompareAndDeleteOpenAIResponsesSessionWindow(ctx context.
 }
 
 var _ service.OpenAIWSSessionPreemptionCache = (*gatewayCache)(nil)
+var _ service.GatewayStickySessionCompareCache = (*gatewayCache)(nil)
 
 const (
 	grokVideoPendingBillingPrefix = "grok_video_pending:"
@@ -287,6 +330,44 @@ func (c *gatewayCache) ReleaseGrokVideoBilled(ctx context.Context, key string) e
 
 var _ service.CyberSessionBlockStore = (*gatewayCache)(nil)
 var _ service.LiveCallStore = (*gatewayCache)(nil)
+var _ service.GeminiResponsesStateCache = (*gatewayCache)(nil)
+
+const (
+	geminiResponsesStatePrefix     = "gemini_responses_state:"
+	geminiResponsesStateDefaultTTL = 24 * time.Hour
+)
+
+func (c *gatewayCache) SetGeminiResponsesState(ctx context.Context, responseID string, payload []byte, ttl time.Duration) error {
+	if c == nil || c.rdb == nil {
+		return errors.New("gateway cache unavailable")
+	}
+	responseID = strings.TrimSpace(responseID)
+	if responseID == "" || len(payload) == 0 {
+		return nil
+	}
+	if ttl <= 0 {
+		ttl = geminiResponsesStateDefaultTTL
+	}
+	return c.rdb.Set(ctx, geminiResponsesStatePrefix+responseID, payload, ttl).Err()
+}
+
+func (c *gatewayCache) GetGeminiResponsesState(ctx context.Context, responseID string) ([]byte, error) {
+	if c == nil || c.rdb == nil {
+		return nil, errors.New("gateway cache unavailable")
+	}
+	responseID = strings.TrimSpace(responseID)
+	if responseID == "" {
+		return nil, service.ErrGeminiResponsesStateNotFound
+	}
+	val, err := c.rdb.Get(ctx, geminiResponsesStatePrefix+responseID).Bytes()
+	if err != nil {
+		if errors.Is(err, redis.Nil) {
+			return nil, service.ErrGeminiResponsesStateNotFound
+		}
+		return nil, err
+	}
+	return val, nil
+}
 
 const reasoningContentPrefix = "reasoning_content:"
 

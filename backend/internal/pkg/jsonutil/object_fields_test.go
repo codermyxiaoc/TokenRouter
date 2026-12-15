@@ -29,6 +29,28 @@ func TestRoutingModelRejectsAmbiguousNames(t *testing.T) {
 	}
 }
 
+// 只有严格合法的原始 JSON 对象可跳过后续语法校验，非标准空白不能绕过判重。
+func TestRoutingModelJSONValidationResult(t *testing.T) {
+	for _, tc := range []struct {
+		body             string
+		valid, duplicate bool
+	}{
+		{" \n{\"model\":\"m\"}\t", true, false},
+		{"\u00a0{\"model\":\"m\"}", false, false},
+		{"\u00a0{\"model\":\"m\",\"Model\":\"y\"}", false, true},
+		{`{"prompt_cache_key":"a","\u0070rompt_cache_key":"b"}`, false, true},
+		{`{"previous_response_id":"resp_a","Previous_Response_ID":"resp_b"}`, false, true},
+		{`{"model":`, false, false},
+		{`[]`, false, false},
+		{"", false, false},
+	} {
+		valid, err := ValidateRoutingModelAndCheckJSON([]byte(tc.body))
+		if valid != tc.valid || errors.Is(err, ErrDuplicateField) != tc.duplicate || (!tc.duplicate && err != nil) {
+			t.Errorf("路由判重和 JSON 校验不符合预期 %q: valid=%v err=%v", tc.body, valid, err)
+		}
+	}
+}
+
 func TestUniqueFieldsRejectsAmbiguousUsage(t *testing.T) {
 	for _, body := range []string{`{"input_tokens":0,"input_tokens":100}`, `{"usage":{},"Usage":{}}`, `[]`, `null`, `{"usage":}`} {
 		if err := ValidateUniqueFields([]byte(body)); err == nil {

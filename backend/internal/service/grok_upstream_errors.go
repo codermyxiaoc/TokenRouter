@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -301,6 +303,60 @@ func (s *OpenAIGatewayService) applyGrokForbiddenPolicy(ctx context.Context, acc
 		s.tempUnscheduleGrok(ctx, account, cooldown, "grok configured forbidden rule")
 	}
 	return true
+}
+
+// grokContextLengthExceededMarker 是 xAI 超过上下文窗口的明确标识，普通 invalid-argument 不代表输入过长。
+const grokContextLengthExceededMarker = "[input_too_large]"
+
+const grokContextLengthExceededMessage = "The prompt is too long for this model's context window"
+
+// grokContextWindowHeader 将上游声明的上下文上限传给客户端，用于压缩历史后重试。
+const grokContextWindowHeader = "X-Grok-Context-Window"
+
+var reGrokContextWindowTokens = regexp.MustCompile(`\((\d+)\s+tokens\s*>\s*(\d+)\s+tokens\)`)
+
+// grokContextLengthExceeded 描述明确的上下文过长拒绝，未知窗口大小为零。
+type grokContextLengthExceeded struct {
+	Message string
+	Window  int64
+}
+
+// detectGrokContextLengthExceeded 只识别上游明确的输入过长错误，缺少可信计数时不推测具体数值。
+func detectGrokContextLengthExceeded(statusCode int, body []byte) (grokContextLengthExceeded, bool) {
+	if statusCode != http.StatusBadRequest || len(body) == 0 {
+		return grokContextLengthExceeded{}, false
+	}
+	for _, candidate := range grokStructuredErrorMessageCandidates(body) {
+		if !strings.Contains(strings.ToLower(candidate), grokContextLengthExceededMarker) {
+			continue
+		}
+		result := grokContextLengthExceeded{Message: grokContextLengthExceededMessage}
+		if m := reGrokContextWindowTokens.FindStringSubmatch(candidate); len(m) == 3 {
+			actual, errA := strconv.ParseInt(m[1], 10, 64)
+			limit, errB := strconv.ParseInt(m[2], 10, 64)
+			if errA == nil && errB == nil && limit > 0 {
+				result.Message += " (" + strconv.FormatInt(actual, 10) + " tokens > " + strconv.FormatInt(limit, 10) + " tokens)"
+				result.Window = limit
+			}
+		}
+		return result, true
+	}
+	return grokContextLengthExceeded{}, false
+}
+
+// grokContextWindowForClient 优先使用上游响应头，再使用错误正文中的上限，缺少正整数时不输出响应头。
+func grokContextWindowForClient(upstreamHeaders http.Header, statedWindow int64) int64 {
+	if upstreamHeaders != nil {
+		if raw := strings.TrimSpace(upstreamHeaders.Get(grokContextWindowHeader)); raw != "" {
+			if window, err := strconv.ParseInt(raw, 10, 64); err == nil && window > 0 {
+				return window
+			}
+		}
+	}
+	if statedWindow > 0 {
+		return statedWindow
+	}
+	return 0
 }
 
 // grokUpstreamErrorMessage 在共享提取器基础上补充 xAI 扁平错误体 {"code":"...","error":"..."}。

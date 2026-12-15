@@ -35,7 +35,7 @@ func ResolveThinkingProtocol(modelID string) ThinkingProtocol {
 		strings.HasPrefix(id, "glm-"),
 		// Kimi Code 的官方 bare ID 必须精确匹配，不能用宽泛的 k3- 前缀。
 		id == "k3",
-		id == "k3-256k":
+		id == "k3-256k" || isKimiK31Model(id):
 		return ThinkingProtocolPassbackRequired
 	}
 	if strings.HasPrefix(id, "minimax-m") {

@@ -212,6 +212,7 @@ var duplicateAccountDiscardedExtraKeys = map[string]struct{}{
 	"codex_7d_window_minutes":                 {},
 	"codex_7d_reset_at":                       {},
 	UpstreamBillingProbeExtraKey:              {},
+	UpstreamBillingGroupSyncEnabledExtraKey:   {},
 }
 
 func duplicateAccountExtra(value map[string]any) (map[string]any, error) {
@@ -519,6 +520,9 @@ func normalizeGrokMediaEligibilityUpdateExtra(account *Account, input *UpdateAcc
 }
 
 func buildAccountForCreate(input *CreateAccountInput, accountExtra map[string]any) (*Account, error) {
+	if err := ValidateHeaderOverrideVariableUsage(input.Type, input.Credentials); err != nil {
+		return nil, err
+	}
 	if err := normalizeAccountQuotaLimits(accountExtra); err != nil {
 		return nil, err
 	}
@@ -603,6 +607,7 @@ func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccou
 		return nil, switchErr
 	}
 	accountExtra := maps.Clone(input.Extra)
+	delete(accountExtra, UpstreamBillingGroupSyncEnabledExtraKey)
 	if err := normalizeAccountQuotaLimits(accountExtra); err != nil {
 		return nil, err
 	}
@@ -657,8 +662,15 @@ func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccou
 	if err := validateQoderCosyCredentials(ctx, account, s.httpUpstream, s.tlsFPProfileService); err != nil {
 		return nil, err
 	}
+	probeEnabled, groupSyncEnabled, err := normalizeBillingGroupSync(probeEnabled, input.UpstreamBillingGroupSyncEnabled)
+	if err != nil {
+		return nil, err
+	}
 	if err := applyBillingProbeSwitches(account, probeEnabled, rateSyncEnabled); err != nil {
 		return nil, err
+	}
+	if groupSyncEnabled != nil && IsUpstreamBillingProbeIdentity(account.Platform, account.Type) {
+		account.Extra[UpstreamBillingGroupSyncEnabledExtraKey] = *groupSyncEnabled
 	}
 	if err := s.accountRepo.Create(ctx, account); err != nil {
 		return nil, err
@@ -770,6 +782,7 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 	if input.Notes != nil {
 		account.Notes = normalizeAccountNotes(input.Notes)
 	}
+	previousTierEndpoint := account.GetCredential("base_url")
 	if account.IsCredentialShadow() && input.Credentials != nil {
 		account.Credentials = sanitizeSparkShadowCredentials(input.Credentials)
 	} else if len(input.Credentials) > 0 {
@@ -854,7 +867,7 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 			}
 		}
 		// 旧客户端整份 Extra 不能重新开启或关闭未明确编辑的倍率开关。
-		for _, key := range []string{UpstreamBillingProbeEnabledExtraKey, UpstreamBillingRateSyncEnabledExtraKey} {
+		for _, key := range []string{UpstreamBillingProbeEnabledExtraKey, UpstreamBillingRateSyncEnabledExtraKey, UpstreamBillingGroupSyncEnabledExtraKey} {
 			delete(normalizedExtra, key)
 			if value, ok := previousBillingExtra[key]; ok {
 				normalizedExtra[key] = value
@@ -898,6 +911,15 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 	if err := normalizeCNProviderCredentials(account, false); err != nil {
 		return nil, err
 	}
+	// 即使只改账号类型也必须校验已有模板，防止旧变量随凭据转移到 OAuth。
+	if err := ValidateHeaderOverrideVariableUsage(account.Type, account.Credentials); err != nil {
+		return nil, err
+	}
+	// 旧客户端更换中转地址时不得继承之前的计费豁免。
+	if _, explicit := input.Extra[OpenAIIgnoreDefaultServiceTierDowngradeExtraKey]; !explicit && previousTierEndpoint != account.GetCredential("base_url") {
+		account.Extra = maps.Clone(account.Extra)
+		delete(account.Extra, OpenAIIgnoreDefaultServiceTierDowngradeExtraKey)
+	}
 	if err := normalizeOpenAIAPIKeyConfiguration(account); err != nil {
 		return nil, err
 	}
@@ -920,8 +942,15 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 	if input.Priority != nil {
 		account.Priority = *input.Priority
 	}
+	probeEnabled, groupSyncEnabled, err := normalizeBillingGroupSync(probeEnabled, input.UpstreamBillingGroupSyncEnabled)
+	if err != nil {
+		return nil, err
+	}
 	if err := applyBillingProbeSwitches(account, probeEnabled, rateSyncEnabled); err != nil {
 		return nil, err
+	}
+	if groupSyncEnabled != nil && IsUpstreamBillingProbeIdentity(account.Platform, account.Type) {
+		account.Extra[UpstreamBillingGroupSyncEnabledExtraKey] = *groupSyncEnabled
 	}
 	if input.RateMultiplier != nil && upstreamBillingRateSyncEnabled(account) && *input.RateMultiplier != previousBillingRate {
 		return nil, ErrUpstreamBillingRateSyncConflict
@@ -989,7 +1018,10 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 		persistCtx = WithChanshuiManualAccountState(ctx)
 	}
 	if writer, ok := s.accountRepo.(accountBillingSettingsWriter); ok {
-		persistErr = writer.UpdateWithAccountBillingSettings(persistCtx, account, probeEnabled, rateSyncEnabled, input.RateMultiplier)
+		persistErr = writer.UpdateWithAccountBillingSettings(persistCtx, account, AccountBillingSettingsUpdate{
+			ProbeEnabled: probeEnabled, RateSyncEnabled: rateSyncEnabled, GroupSyncEnabled: groupSyncEnabled, RateMultiplier: input.RateMultiplier,
+			SetName: input.Name != "", SetNotes: input.Notes != nil,
+		})
 	} else {
 		persistErr = s.accountRepo.Update(persistCtx, account)
 	}
@@ -1028,6 +1060,7 @@ func (s *adminServiceImpl) UpdateAccountExtra(ctx context.Context, id int64, upd
 	}
 	delete(updates, UpstreamBillingProbeEnabledExtraKey)
 	delete(updates, UpstreamBillingRateSyncEnabledExtraKey)
+	delete(updates, UpstreamBillingGroupSyncEnabledExtraKey)
 
 	DiscardDeprecatedAccountExtra(updates)
 	if err := NormalizeUpstreamUsageExtra(updates); err != nil {
@@ -1047,6 +1080,9 @@ func (s *adminServiceImpl) UpdateAccountExtra(ctx context.Context, id int64, upd
 				"OPENAI_CONFIGURATION_TARGET_INVALID",
 				"OpenAI text protocol and continuation configuration only applies to OpenAI API Key accounts",
 			)
+		}
+		if err := validateTierOverride(account, updates); err != nil {
+			return err
 		}
 		if err := normalizeOpenAIAPIKeyConfigurationPatch(nil, updates); err != nil {
 			return err
@@ -1071,6 +1107,7 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 	}
 	delete(input.Extra, UpstreamBillingProbeEnabledExtraKey)
 	delete(input.Extra, UpstreamBillingRateSyncEnabledExtraKey)
+	delete(input.Extra, UpstreamBillingGroupSyncEnabledExtraKey)
 
 	if probeEnabled != nil || rateSyncEnabled != nil {
 		input.Extra = maps.Clone(input.Extra)
@@ -1231,6 +1268,14 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 	}
 
 	// 校验并规范化请求头覆写配置（批量路径为 JSONB 顶层 key 合并，直接校验增量即可）
+	// 混合类型的批量操作必须逐个验证，防止变量落入订阅账号。
+	for _, target := range cachedTargets {
+		if target != nil {
+			if err := ValidateHeaderOverrideVariableUsage(target.Type, input.Credentials); err != nil {
+				return nil, err
+			}
+		}
+	}
 	if err := NormalizeHeaderOverrideCredentials(input.Credentials); err != nil {
 		return nil, err
 	}

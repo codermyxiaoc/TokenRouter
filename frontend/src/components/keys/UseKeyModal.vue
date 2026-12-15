@@ -1117,9 +1117,9 @@ model = "${OPENAI_CODEX_DEFAULT_MODEL}"
 review_model = "${OPENAI_CODEX_DEFAULT_MODEL}"
 web_search = "live"
 model_reasoning_effort = "xhigh"
-disable_response_storage = true
-network_access = "enabled"
-windows_wsl_setup_acknowledged = true
+
+[sandbox_workspace_write]
+network_access = true
 
 [model_providers.OpenAI]
 name = "OpenAI"
@@ -1235,7 +1235,6 @@ function generateCompatibleCodexFiles(
   const configContent = `model_provider = "${config.provider}"
 model = "${config.model}"
 model_context_window = ${config.contextWindow}
-disable_response_storage = true
 
 [model_providers.${config.provider}]
 name = "${config.name}"
@@ -1590,6 +1589,18 @@ function generateOpenCodeConfig(
     // GPT-6.2 Sol/Astra 与 6.1 Sol 一样只提供 low 到 max，不提供不受支持的 none/minimal 档位。
     'gpt-6.2-sol': {
       name: 'GPT-6.2 Sol',
+      limit: { context: 1050000, output: 128000 },
+      options: { store: false, reasoningEffort: 'medium' },
+      variants: {
+        low: { reasoningEffort: 'low' },
+        medium: { reasoningEffort: 'medium' },
+        high: { reasoningEffort: 'high' },
+        xhigh: { reasoningEffort: 'xhigh' },
+        max: { reasoningEffort: 'max' }
+      }
+    },
+    'gpt-6.3-astra': {
+      name: 'GPT-6.3 Astra',
       limit: { context: 1050000, output: 128000 },
       options: { store: false, reasoningEffort: 'medium' },
       variants: {

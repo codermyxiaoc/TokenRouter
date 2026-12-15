@@ -117,3 +117,15 @@ func TestBillingProbeStaleExtraCannotReenableSwitches(t *testing.T) {
 		require.Equal(t, explicit, upstreamBillingProbeEnabled(account))
 	}
 }
+
+// 文案同步和倍率同步互相独立，但必须依附探测。
+func TestBillingGroupSyncRequiresExplicitConsent(t *testing.T) {
+	probe, syncGroup, err := normalizeBillingGroupSync(nil, probeBool(true))
+	require.NoError(t, err)
+	require.True(t, *probe && *syncGroup)
+	_, _, err = normalizeBillingGroupSync(probeBool(false), probeBool(true))
+	require.Error(t, err)
+	_, syncGroup, err = normalizeBillingGroupSync(probeBool(false), nil)
+	require.NoError(t, err)
+	require.False(t, *syncGroup)
+}

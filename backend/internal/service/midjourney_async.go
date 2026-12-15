@@ -192,7 +192,7 @@ func (s *OpenAIGatewayService) resolveMidjourneyAsyncResponse(ctx context.Contex
 				req.Header.Add(key, value)
 			}
 		}
-		account.ApplyHeaderOverrides(req.Header)
+		account.ApplyHeaderOverrides(req.Context(), req.Header)
 		return s.doOpenAIUpstream(req, proxyURL, account, s.resolveOpenAITLSProfile(account, tlsRouterMatch...))
 	})
 	if errors.Is(err, errMidjourneyTaskFailed) {

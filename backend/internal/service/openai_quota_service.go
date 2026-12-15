@@ -311,9 +311,12 @@ func (s *OpenAIQuotaService) ResetCredit(ctx context.Context, accountID int64) (
 		return nil, infraerrors.Newf(http.StatusInternalServerError, "OPENAI_QUOTA_REDEEM_ID_FAILED", "failed to generate redeem id: %v", err)
 	}
 
-	raw, err := s.postJSON(ctx, accountCtx, chatGPTRateLimitResetPath, map[string]any{
-		"redeem_request_id": redeemRequestID,
-	})
+	payload := map[string]any{"redeem_request_id": redeemRequestID}
+	// 明细齐全时优先消耗最早到期的卡；明细不可用时保留上游自动选择。
+	if id := earliestOpenAIResetCreditID(s.queryResetCreditDetails(ctx, accountCtx)); id != "" {
+		payload["credit_id"] = id
+	}
+	raw, err := s.postJSON(ctx, accountCtx, chatGPTRateLimitResetPath, payload)
 	if err != nil {
 		return nil, err
 	}

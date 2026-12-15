@@ -46,7 +46,7 @@ func (e *CreativeExecutor) executeGrokAudio(ctx context.Context, run CreativeRun
 	if account.IsGrokOAuth() && isGrokCLIProxyTarget(target) {
 		applyGrokCLIHeaders(req.Header)
 	}
-	account.ApplyHeaderOverrides(req.Header)
+	account.ApplyHeaderOverrides(req.Context(), req.Header)
 	resp, err := e.gateway.httpUpstream.Do(req, accountProxyURL(account), account.ID, account.Concurrency)
 	if err != nil {
 		return nil, creativeResultUnconfirmedError()

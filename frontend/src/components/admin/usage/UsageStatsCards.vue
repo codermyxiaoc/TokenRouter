@@ -25,29 +25,29 @@
             <span>/</span>
             <span class="whitespace-nowrap">{{ t('usage.out') }}: {{ formatTokens(stats?.total_output_tokens || 0) }}</span>
             <span>/</span>
-            <span class="group relative inline-flex cursor-help items-center gap-0.5 whitespace-nowrap" tabindex="0">
-              <span>{{ cacheLabel() }}: {{ formatTokens(stats?.total_cache_tokens || 0) }}</span>
-              <Icon name="infoCircle" size="xs" class="text-gray-400" :stroke-width="2" />
-              <span
-                class="pointer-events-none absolute left-1/2 top-full z-30 mt-2 hidden w-56 -translate-x-1/2 rounded-lg border border-gray-200 bg-white p-3 text-left text-xs text-gray-700 shadow-lg group-hover:block group-focus:block dark:border-dark-600 dark:bg-dark-800 dark:text-dark-200"
-              >
-                <span class="mb-2 block font-medium text-gray-900 dark:text-white">
-                  {{ cacheDetailLabel() }}
-                </span>
-                <span class="flex items-center justify-between gap-3">
-                  <span>{{ t('usage.cacheCreationTokensLabel') }}</span>
-                  <span class="tabular-nums">
-                    {{ formatTokens(stats?.total_cache_creation_tokens || 0) }}
-                  </span>
-                </span>
-                <span class="mt-1 flex items-center justify-between gap-3">
-                  <span>{{ t('usage.cacheReadTokensLabel') }}</span>
-                  <span class="tabular-nums">
-                    {{ formatTokens(stats?.total_cache_read_tokens || 0) }}
-                  </span>
+            <HelpTooltip trigger="both" placement="bottom" width-class="w-56" :closable="false">
+              <template #trigger>
+                <button type="button" class="inline-flex cursor-help items-center gap-0.5 whitespace-nowrap">
+                  <span>{{ cacheLabel() }}: {{ formatTokens(stats?.total_cache_tokens || 0) }}</span>
+                  <Icon name="infoCircle" size="xs" class="text-gray-400" :stroke-width="2" />
+                </button>
+              </template>
+              <span class="mb-2 block font-medium">
+                {{ cacheDetailLabel() }}
+              </span>
+              <span class="flex items-center justify-between gap-3">
+                <span>{{ t('usage.cacheCreationTokensLabel') }}</span>
+                <span class="tabular-nums">
+                  {{ formatTokens(stats?.total_cache_creation_tokens || 0) }}
                 </span>
               </span>
-            </span>
+              <span class="mt-1 flex items-center justify-between gap-3">
+                <span>{{ t('usage.cacheReadTokensLabel') }}</span>
+                <span class="tabular-nums">
+                  {{ formatTokens(stats?.total_cache_read_tokens || 0) }}
+                </span>
+              </span>
+            </HelpTooltip>
           </p>
         </div>
       </div>
@@ -92,6 +92,7 @@
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { AdminUsageStatsResponse } from '@/api/admin/usage'
+import HelpTooltip from '@/components/common/HelpTooltip.vue'
 import BalanceIcon from '@/components/common/BalanceIcon.vue'
 import type { UsageStatsResponse } from '@/types'
 import Icon from '@/components/icons/Icon.vue'

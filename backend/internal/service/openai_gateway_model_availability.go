@@ -3,8 +3,7 @@ package service
 import (
 	"context"
 	"strings"
-
-	"github.com/TokenFlux/TokenRouter/internal/config"
+	"time"
 )
 
 // DiagnoseModelAvailabilityForPlatform 判断请求模型是否被分组内指定 OpenAI 兼容平台账号配置支持。
@@ -52,33 +51,43 @@ func (s *OpenAIGatewayService) DiagnoseRoutingModelAvailabilityForPlatform(
 	platform = NormalizeOpenAICompatiblePlatform(platform)
 	queryGroupID := groupID
 	includeGrouped := false
-	if s.cfg != nil && s.cfg.RunMode == config.RunModeSimple {
+	if s.cfg.UsesSharedSimpleModePool() && !isSmartRoutingScoped(ctx) {
 		queryGroupID = nil
 		includeGrouped = true
 	}
-	accounts, err := s.accountRepo.ListModelAvailabilityCandidates(
-		ctx,
-		queryGroupID,
-		[]string{platform},
-		includeGrouped,
-	)
-	if err != nil {
-		// 查询失败时保守返回 503 分支，避免临时查询错误误判为 404 model_not_found。
-		return ModelAvailabilityDiagnosis{HasAccountsInPool: true, HasModelSupport: true}
-	}
+	return s.modelAvailabilityDiagCache.diagnose(ctx, groupID, platform, routingModel, includeGrouped, func() (ModelAvailabilityDiagnosis, bool) {
+		accounts, err := s.accountRepo.ListModelAvailabilityCandidates(
+			ctx,
+			queryGroupID,
+			[]string{platform},
+			includeGrouped,
+		)
+		if err != nil {
+			// 查询失败时保守返回 503 分支，避免临时查询错误误判为 404 model_not_found。
+			return ModelAvailabilityDiagnosis{HasAccountsInPool: true, HasModelSupport: true}, false
+		}
 
-	diag := ModelAvailabilityDiagnosis{}
-	for i := range accounts {
-		diag.HasAccountsInPool = true
-		if isRetiredOpenAISubscriptionModel(&accounts[i], resolveOpenAIAccountUpstreamModelForRequest(&accounts[i], routingModel, false)) {
-			diag.HasRetiredSubscriptionModel = true
+		diag := ModelAvailabilityDiagnosis{}
+		var earliestRecovery time.Duration
+		for i := range accounts {
+			diag.HasAccountsInPool = true
+			if isRetiredOpenAISubscriptionModel(&accounts[i], resolveOpenAIAccountUpstreamModelForRequest(&accounts[i], routingModel, false)) {
+				diag.HasRetiredSubscriptionModel = true
+			}
+			// 与账号选择时的候选过滤保持一致：空 model_mapping 表示允许全部模型；
+			// 否则必须命中显式映射或通配符映射。
+			if openAIAccountSupportsRoutingModel(ctx, &accounts[i], routingModel) {
+				diag.HasModelSupport = true
+				remaining := accountCooldownRemaining(ctx, &accounts[i], routingModel)
+				if remaining <= 0 {
+					return diag, true
+				}
+				if earliestRecovery == 0 || remaining < earliestRecovery {
+					earliestRecovery = remaining
+				}
+			}
 		}
-		// 与账号选择时的候选过滤保持一致：空 model_mapping 表示允许全部模型；
-		// 否则必须命中显式映射或通配符映射。
-		if openAIAccountSupportsRoutingModel(ctx, &accounts[i], routingModel) {
-			diag.HasModelSupport = true
-			return diag
-		}
-	}
-	return diag
+		diag.RetryAfterSeconds = ceilRetryAfterSeconds(earliestRecovery, DownstreamRetryAfterMaxSeconds(s.cfg))
+		return diag, true
+	})
 }

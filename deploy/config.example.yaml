@@ -97,6 +97,8 @@ webauthn:
 run_mode: "standard"
 # 默认保持旧行为：创建默认分组，不执行密钥消费窗口限额。
 simple_mode:
+  # 开启后只选密钥绑定分组的账号，未绑定密钥仅使用未分组账号。
+  group_isolation: false
   auto_create_default_groups: true
 simple_mode_key_rate_limit_enabled: false
 
@@ -236,8 +238,7 @@ gateway:
   # OpenAI/Codex upstream response header timeout (seconds, 0=disabled)
   # OpenAI/Codex 等待上游响应头超时时间（秒，0=禁用本地响应头超时）
   openai_response_header_timeout: 0
-  # Opt out of the fixed 10-minute account cooldown for persistent OpenAI transport failures (DNS/proxy/network).
-  # 关闭 OpenAI 持久传输层故障（DNS/代理/网络）触发的固定 10 分钟账号冷却；默认 false 保留保护。
+  # 关闭 OpenAI 传输故障冷却。默认 false 保留网络不可达 30 秒、代理认证失败 10 分钟的保护。
   # 环境变量：GATEWAY_DISABLE_OPENAI_TRANSPORT_ERROR_COOLDOWN=true。
   # 错误/Ops 记录与请求内有界 failover 保持不变；HTTP 401/403/429、额度/模型限制、流超时和 token 刷新冷却不变，
   # 已有冷却和管理员暂停不会被清除。共享出口仍故障时后续请求会继续重试，该开关不修复 DNS/代理。
@@ -257,6 +258,8 @@ gateway:
   openai_high_effort_first_output_timeout_seconds: 0
   # Max request body size in bytes (default: 256MB)
   # 请求体最大字节数（默认 256MB）
+  # 仅指定主机启用 JSON 请求体 gzip 压缩，默认关闭。
+  upstream_gzip_request_hosts: []
   max_body_size: 268435456
   # Pure-text endpoint body limit (embeddings and alpha/search), default 32 MiB.
   # 纯文本端点请求体上限（embeddings、alpha/search），默认 32 MiB。
@@ -335,6 +338,8 @@ gateway:
     # ingress 默认模式：off|ctx_pool|passthrough|http_bridge（仅 mode_router_v2_enabled=true 生效；关闭时账号级 WS mode 被忽略）
     # 兼容旧值：shared/dedicated 会按 ctx_pool 处理。
     ingress_mode_default: ctx_pool
+    # HTTP 桥首帧阈值（字节）。0 跟随上游握手上限，未知时使用 15 MiB。正值限制最大阈值。
+    http_bridge_threshold_bytes: 0
     # 完整读取并解压首条客户端消息的总超时（秒）；大请求或慢链路可调高到 120-300。
     client_first_message_timeout_seconds: 30
     # 客户端在已完成轮次之间保持空闲的最长时间（秒），0 表示关闭。
@@ -351,7 +356,7 @@ gateway:
     force_http: false
     # 允许在 WSv2 下按策略恢复 store=true（默认 false）
     allow_store_recovery: false
-    # ingress 模式收到 previous_response_not_found 时，自动去掉 previous_response_id 重试一次（默认 true）
+    # ingress 模式收到 previous_response_not_found 时，仅在可恢复完整历史的情况下去掉父 ID 重试一次
     ingress_previous_response_recovery_enabled: true
     # store=false 且无可复用会话连接时的策略：
     # strict=强制新建连接（隔离优先），adaptive=仅在高风险失败后强制新建，off=尽量复用（性能优先）
@@ -488,6 +493,15 @@ gateway:
   # Concurrency slot expiration time (minutes)
   # 并发槽位过期时间（分钟）
   concurrency_slot_ttl_minutes: 30
+  # On Antigravity Gemini Chat Completions and Responses streams, let the upstream decide
+  # whether to return thought summaries. Long silent thinking periods may hit the stream timeout.
+  # 让上游决定是否返回思考摘要。长时间没有数据的思考阶段可能触发流超时。
+  # Env: GATEWAY_ANTIGRAVITY_GEMINI_OMIT_INCLUDE_THOUGHTS
+  antigravity_gemini_omit_include_thoughts: false
+  # Antigravity cooldown (minutes) after a 429 that carries no reset time.
+  # GATEWAY_ANTIGRAVITY_FALLBACK_COOLDOWN_SECONDS, when set to a positive value, overrides it in seconds.
+  # Antigravity 上游 429 未带重置时间时的冷却分钟数；环境变量 GATEWAY_ANTIGRAVITY_FALLBACK_COOLDOWN_SECONDS 为正数时按秒覆盖。
+  antigravity_fallback_cooldown_minutes: 1
   # Stream data interval timeout (seconds), 0=disable
   # 流数据间隔超时（秒），0=禁用
   stream_data_interval_timeout: 180
@@ -529,6 +543,9 @@ gateway:
   # Max bytes to log from upstream error body
   # 记录上游错误响应体的最大字节数
   log_upstream_error_body_max_bytes: 2048
+  # Cap for the downstream Retry-After header in seconds (default: 300)
+  # 下发 Retry-After 的最大秒数，避免客户端按超长上游恢复时间长时间挂起（默认：300）
+  retry_after_max_seconds: 300
   # Auto inject anthropic-beta header for API-key accounts when needed (default: off)
   # 需要时自动为 API-key 账户注入 anthropic-beta 头（默认：关闭）
   inject_beta_for_apikey: false

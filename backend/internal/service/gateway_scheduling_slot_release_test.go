@@ -21,7 +21,7 @@ func TestGatewayServiceNewSelectionResultReleasesSlotOnHydrationError(t *testing
 	}
 
 	released := 0
-	selection, err := svc.newSelectionResult(context.Background(), &Account{ID: 42}, true, func() { released++ }, nil)
+	selection, err := svc.newSelectionResult(context.Background(), nil, &Account{ID: 42}, true, func() { released++ }, nil)
 
 	require.Error(t, err)
 	require.Nil(t, selection)
@@ -39,7 +39,7 @@ func TestGatewayServiceNewSelectionResultKeepsReleaseOnSuccess(t *testing.T) {
 	}
 
 	released := 0
-	selection, err := svc.newSelectionResult(context.Background(), account, true, func() { released++ }, nil)
+	selection, err := svc.newSelectionResult(context.Background(), nil, account, true, func() { released++ }, nil)
 
 	require.NoError(t, err)
 	require.NotNil(t, selection)

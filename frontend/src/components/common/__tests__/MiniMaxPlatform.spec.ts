@@ -9,7 +9,7 @@ import { CN_BASE_URL_PRESETS, cnBalanceCellVisible, cnQuotaCellVisible } from '@
 describe('MiniMax 平台目录', () => {
   it('使用供应商自己的模型目录，保留 Qoder 路由别名', () => {
     expect(getModelsByPlatform('minimax')).toEqual([
-      'MiniMax-M3', 'MiniMax-M2.7', 'MiniMax-M2.7-highspeed',
+      'MiniMax-M4', 'MiniMax-M3', 'MiniMax-M2.7', 'MiniMax-M2.7-highspeed',
       'MiniMax-M2.5', 'MiniMax-M2.5-highspeed', 'MiniMax-M2.1',
       'MiniMax-M2.1-highspeed', 'MiniMax-M2'
     ])

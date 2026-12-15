@@ -405,7 +405,7 @@ func (s *VideoUpstreamService) forward(ctx context.Context, account *Account, ta
 	if target.Endpoint == VideoEndpointWan && method == http.MethodPost {
 		req.Header.Set("X-DashScope-Async", "enable")
 	}
-	account.ApplyHeaderOverrides(req.Header)
+	account.ApplyHeaderOverrides(req.Context(), req.Header)
 	var release func()
 	if method != http.MethodPost && s.gateway.concurrencyService != nil {
 		slot, slotErr := s.gateway.concurrencyService.AcquireAccountSlot(ctx, account.ID, account.Concurrency)

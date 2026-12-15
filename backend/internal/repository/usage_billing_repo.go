@@ -1849,7 +1849,7 @@ func normalizeBatchImageBalanceAmount(amount float64) float64 {
 // guardBatchImageSettlementExclusive 保证创作台与批量图片的同一笔预占只结清一次：捕获与释放使用不同去重键，
 // 仅靠 request_id 去重无法阻止“先捕获、很久之后又释放”。检查位于付款用户行锁之后，
 // 并发的对向动作会等待前者提交后再读到其去重记录。视频由任务状态守卫互斥，不走这里。
-// @project-doc docs/domains/media_tasks.md#batch_image_settlement_exclusive
+// @project-doc docs/domains/batch_image_jobs.md#batch_image_settlement_exclusive
 func guardBatchImageSettlementExclusive(ctx context.Context, tx *sql.Tx, cmd *service.BatchImageBalanceHoldCommand, operation batchImageAllowanceOperation) error {
 	if cmd == nil || cmd.VideoEntity {
 		return nil

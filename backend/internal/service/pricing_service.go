@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/TokenFlux/TokenRouter/internal/config"
+	"github.com/TokenFlux/TokenRouter/internal/domain"
 	"github.com/TokenFlux/TokenRouter/internal/pkg/claude"
 	"github.com/TokenFlux/TokenRouter/internal/pkg/logger"
 	"github.com/TokenFlux/TokenRouter/internal/pkg/openai"
@@ -751,7 +752,7 @@ func (s *PricingService) parsePricingData(body []byte) (map[string]*LiteLLMModel
 			continue
 		}
 
-		preserveCatalogPrices := isOpenAIGPT62Model(modelName) || isOpenAIGPT61SolModel(modelName) || isOpenAIGPT61TerraModel(modelName) || isOpenAIGPT6SolModel(modelName) || isOpenAIGPT6LunaModel(modelName)
+		preserveCatalogPrices := openAIAstraOrSolModelID(modelName) != "" || isOpenAIGPT61SolModel(modelName) || isOpenAIGPT61TerraModel(modelName) || isOpenAIGPT6SolModel(modelName) || isOpenAIGPT6LunaModel(modelName)
 		pricing := &LiteLLMModelPricing{
 			priceOverrides:                              priceOverrides[modelName],
 			LiteLLMProvider:                             entry.LiteLLMProvider,
@@ -1781,11 +1782,12 @@ func (s *PricingService) matchOpenAIModel(model string) *LiteLLMModelPricing {
 		}
 	}
 	// 同产品目录价（包括日期快照对应的基名）优先于静态价，显式零价也必须保留。
-	// 仅登记的 2.5 型号使用固定兜底价；未知未来快照沿用既有价格解析规则。
+	// 仅在确切型号及快照基名均未命中时使用 2.6 系列兜底价。
+	if isGPTImage26Model(sameModel) {
+		return openAIGPTImage25FallbackPricing
+	}
 	switch model {
-	case "gpt-image-2.5-flare", "gpt-image-2.5-sunburst", "gpt-image-2.5-flare-2026-09-08", "gpt-image-2.5-sunburst-2026-09-08",
-		// 2.6 与 2.5 官方 token 费率相同，远端价格表缺失时同样兜底。
-		"gpt-image-2.6-flare", "gpt-image-2.6-sunburst":
+	case "gpt-image-2.5-flare", "gpt-image-2.5-sunburst", "gpt-image-2.5-flare-2026-09-08", "gpt-image-2.5-sunburst-2026-09-08":
 		return openAIGPTImage25FallbackPricing
 	}
 	// 裸 GPT-5.6 不注册为内置型号，缺少显式目录时不得借用 Sol 或默认 GPT 价格。
@@ -1807,6 +1809,8 @@ func (s *PricingService) matchOpenAIModel(model string) *LiteLLMModelPricing {
 	case openAIGPT62ModelID(sameModel) == "gpt-6.2-sol":
 		// GPT-6.2 Sol 与 6.1 Sol 公布价相同。
 		product, fallback = "gpt-6.2-sol", openAIGPT61SolPricing
+	case isOpenAIGPT63Model(sameModel):
+		product, fallback = "gpt-6.3-astra", openAIGPT62AstraPricing
 	case openAIGPT62ModelID(sameModel) == "gpt-6.2-astra":
 		product, fallback = "gpt-6.2-astra", openAIGPT62AstraPricing
 	case isOpenAIGPT61SolModel(sameModel):
@@ -1947,13 +1951,19 @@ func (s *PricingService) getHashFilePath() string {
 // ListModelNamesByProvider 返回指定 provider 在定价目录中的全部模型名
 // provider 匹配不区分大小写，返回结果按字母序排序。
 func (s *PricingService) ListModelNamesByProvider(provider string) []string {
+	return s.ListModelNamesForChannel(provider, "")
+}
+
+// ListModelNamesForChannel 仅在反重力渠道补充具备实际默认映射的 Gemini 型号。
+func (s *PricingService) ListModelNamesForChannel(provider, platform string) []string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
 	provider = strings.ToLower(strings.TrimSpace(provider))
 	names := make([]string, 0)
 	for name, p := range s.pricingData {
-		if strings.ToLower(p.LiteLLMProvider) == provider {
+		_, mappedGemini := domain.DefaultAntigravityModelMapping[name]
+		if strings.ToLower(p.LiteLLMProvider) == provider || (platform == domain.PlatformAntigravity && strings.HasPrefix(name, "gemini-") && mappedGemini) {
 			names = append(names, name)
 		}
 	}

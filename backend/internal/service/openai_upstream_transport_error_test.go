@@ -284,16 +284,28 @@ func TestTempUnscheduleOpenAITransportError_DisabledPreservesExistingState(t *te
 	repo := &openAITransportAccountRepoStub{}
 	svc := &OpenAIGatewayService{accountRepo: repo, cfg: &config.Config{}}
 	account := &Account{ID: 8542, Platform: PlatformOpenAI, Status: StatusActive, Schedulable: true}
-	svc.tempUnscheduleOpenAITransportError(context.Background(), account, "previous failure")
+	svc.tempUnscheduleOpenAITransportError(context.Background(), account, "previous failure", openAITransportErrorTempUnschedDuration)
 	require.Len(t, repo.tempUnschedCalls, 1)
 	previousCall := repo.tempUnschedCalls[0]
 	previousAccount := *account
 	require.True(t, svc.isOpenAIAccountRuntimeBlocked(account))
 
 	svc.cfg.Gateway.DisableOpenAITransportErrorCooldown = true
-	svc.tempUnscheduleOpenAITransportError(context.Background(), account, "new failure")
+	svc.tempUnscheduleOpenAITransportError(context.Background(), account, "new failure", openAITransportReachabilityCooldown)
 
 	require.Equal(t, []tempUnschedCall{previousCall}, repo.tempUnschedCalls)
 	require.Equal(t, previousAccount, *account)
 	require.True(t, svc.isOpenAIAccountRuntimeBlocked(account))
+}
+
+// 连接拒绝只隔离 30 秒，认证错误仍由长冷却用例覆盖。
+func TestOpenAIReachabilityCooldown(t *testing.T) {
+	repo := &openAITransportAccountRepoStub{}
+	svc := &OpenAIGatewayService{accountRepo: repo}
+	c, _ := newOpenAITransportErrTestContext()
+	before := time.Now()
+	err := svc.handleOpenAIUpstreamTransportError(context.Background(), c, &Account{ID: 126, Platform: PlatformOpenAI}, errors.New("connection refused"), false)
+	require.Error(t, err)
+	require.Len(t, repo.tempUnschedCalls, 1)
+	require.WithinRange(t, repo.tempUnschedCalls[0].until, before.Add(30*time.Second), time.Now().Add(30*time.Second))
 }

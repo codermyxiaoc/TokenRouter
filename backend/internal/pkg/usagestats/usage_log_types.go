@@ -363,13 +363,15 @@ type BatchAPIKeyUsageStats struct {
 
 // AccountUsageHistory represents daily usage history for an account
 type AccountUsageHistory struct {
-	Date       string  `json:"date"`
-	Label      string  `json:"label"`
-	Requests   int64   `json:"requests"`
-	Tokens     int64   `json:"tokens"`
-	Cost       float64 `json:"cost"`        // 标准计费（total_cost）
-	ActualCost float64 `json:"actual_cost"` // 账号口径费用（账号成本基数 * account_rate_multiplier）
-	UserCost   float64 `json:"user_cost"`   // 用户口径费用（actual_cost，受分组倍率影响）
+	// 未启用监控或查询失败时不显示数值。
+	UpstreamErrors *int64  `json:"upstream_errors,omitempty"`
+	Date           string  `json:"date"`
+	Label          string  `json:"label"`
+	Requests       int64   `json:"requests"`
+	Tokens         int64   `json:"tokens"`
+	Cost           float64 `json:"cost"`        // 标准计费（total_cost）
+	ActualCost     float64 `json:"actual_cost"` // 账号口径费用（账号成本基数 * account_rate_multiplier）
+	UserCost       float64 `json:"user_cost"`   // 用户口径费用（actual_cost，受分组倍率影响）
 }
 
 // AccountUsageSummary represents summary statistics for an account
@@ -386,7 +388,10 @@ type AccountUsageSummary struct {
 	AvgDailyRequests  float64 `json:"avg_daily_requests"`
 	AvgDailyTokens    float64 `json:"avg_daily_tokens"`
 	AvgDurationMs     float64 `json:"avg_duration_ms"`
-	Today             *struct {
+	// 上游错误次数；运维监控关闭时为 nil。
+	TotalUpstreamErrors *int64 `json:"total_upstream_errors,omitempty"`
+	TodayUpstreamErrors *int64 `json:"today_upstream_errors,omitempty"`
+	Today               *struct {
 		Date     string  `json:"date"`
 		Cost     float64 `json:"cost"`
 		UserCost float64 `json:"user_cost"`

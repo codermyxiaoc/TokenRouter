@@ -2,7 +2,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent } from 'vue'
 import { flushPromises, mount } from '@vue/test-utils'
 
-const { updateAccountMock, checkMixedChannelRiskMock, getWebSearchEmulationConfigMock, getSettingsMock, listTLSProfilesMock, authIsSimpleMode } = vi.hoisted(() => ({
+const { previewUpstreamGroup, updateAccountMock, checkMixedChannelRiskMock, getWebSearchEmulationConfigMock, getSettingsMock, listTLSProfilesMock, authIsSimpleMode } = vi.hoisted(() => ({
+  previewUpstreamGroup: vi.fn(),
   updateAccountMock: vi.fn(),
   checkMixedChannelRiskMock: vi.fn(),
   getWebSearchEmulationConfigMock: vi.fn(),
@@ -39,6 +40,7 @@ vi.mock('@/api/admin', () => ({
       getWebSearchEmulationConfig: getWebSearchEmulationConfigMock
     },
     accounts: {
+      previewUpstreamGroup,
       update: updateAccountMock,
       checkMixedChannelRisk: checkMixedChannelRiskMock
     },
@@ -358,6 +360,44 @@ describe('EditAccountModal', () => {
     listTLSProfilesMock.mockResolvedValue([])
   })
 
+  // 已开启压缩的账号仅编辑名称时，不能把原设置静默清除。
+  it.each(['oauth', 'setup-token'])('编辑 %s 账号时保留已开启的 Codex 压缩', async (type) => {
+    const account = buildOpenAIOAuthAccount()
+    account.type = type
+    account.extra = { codex_request_compression: true }
+    updateAccountMock.mockResolvedValue(account)
+    const wrapper = mountModal(account)
+    await flushPromises()
+    expect(wrapper.get('[data-testid="edit-codex-request-compression-toggle"]').attributes('aria-checked')).toBe('true')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra.codex_request_compression).toBe(true)
+    wrapper.unmount()
+  })
+
+  // 官方直连始终服从上游的档位声明，第三方中转须显式开启。
+  it('切换中转地址后清除旧地址的计费豁免', async () => {
+    const account = buildAccount()
+    account.credentials.base_url = 'https://relay.example/v1'
+    account.extra = { openai_ignore_default_service_tier_downgrade: true }
+    updateAccountMock.mockResolvedValue(account)
+    const wrapper = mountModal(account)
+    await flushPromises()
+    const selector = '[data-testid="ignore-default-service-tier-downgrade"]'
+    expect((wrapper.get(selector).element as HTMLInputElement).checked).toBe(true)
+    const baseUrl = wrapper.findAll('input').find(input => input.element.value === account.credentials.base_url)
+    expect(baseUrl).toBeDefined()
+    await baseUrl!.setValue('https://next-relay.example/v1')
+    expect((wrapper.get(selector).element as HTMLInputElement).checked).toBe(false)
+    await baseUrl!.setValue('https://api.openai.com/v1')
+    expect(wrapper.find(selector).exists()).toBe(false)
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updateAccountMock).toHaveBeenCalledOnce()
+    expect(updateAccountMock.mock.calls[0][1].extra ?? {}).not.toHaveProperty('openai_ignore_default_service_tier_downgrade')
+    wrapper.unmount()
+  })
+
   // 透传账号可显式开启按模型过滤；关闭透传时清除该开关。
   it.each(['apikey', 'oauth'])('can opt a passthrough %s account into model filtering without changing groups', async (type) => {
     const account = buildAccount()
@@ -456,6 +496,22 @@ describe('EditAccountModal', () => {
     await wrapper.get('form#edit-account-form').trigger('submit.prevent')
     await flushPromises()
     expect(updateAccountMock.mock.calls[0][1]).toMatchObject({ upstream_billing_probe_enabled: field === 'sync', upstream_billing_rate_sync_enabled: false })
+    wrapper.unmount()
+  })
+
+  it('keeps saved credentials bound and only saves previewed names after confirmation', async () => {
+    const account = buildAccount()
+    const wrapper = mountModal(account)
+    await flushPromises()
+    previewUpstreamGroup.mockResolvedValueOnce({ name: '上游展示名', notes: '分组说明' })
+    const syncButton = wrapper.findAll('button').find(item => item.text().includes('admin.accounts.upstreamBilling.syncGroup'))!
+    await syncButton.trigger('click')
+    await flushPromises()
+    expect(previewUpstreamGroup).toHaveBeenCalledWith({ account_id: account.id }, expect.any(AbortSignal))
+    expect(updateAccountMock).not.toHaveBeenCalled()
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updateAccountMock.mock.calls[0][1]).toMatchObject({ name: '上游展示名', notes: '分组说明' })
     wrapper.unmount()
   })
 

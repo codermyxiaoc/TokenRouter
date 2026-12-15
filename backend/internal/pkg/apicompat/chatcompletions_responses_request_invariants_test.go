@@ -176,3 +176,38 @@ func TestNormalize_DropsOrphanToolReply(t *testing.T) {
 		require.NotEqualf(t, "tool", m.Role, "orphan tool reply should have been dropped")
 	}
 }
+
+// 覆盖助手说明消息与工具调用同时出现的输入。
+func TestGolden_AssistantCommentaryAfterFunctionCall(t *testing.T) {
+	msgs := convertGolden(t, `[
+		{"type":"message","role":"user","content":[{"type":"input_text","text":"check relay"}]},
+		{"type":"reasoning","summary":[{"type":"summary_text","text":"running ssh"}]},
+		{"type":"function_call","call_id":"call_1","name":"exec_command","arguments":"{}"},
+		{"type":"message","role":"assistant","content":[{"type":"output_text","text":"/relay returned 426"}]},
+		{"type":"function_call_output","call_id":"call_1","output":"ok"}
+	]`)
+	assertChatInvariants(t, msgs)
+	require.Equal(t, "tool", msgs[len(msgs)-1].Role)
+	require.Equal(t, "call_1", msgs[len(msgs)-1].ToolCallID)
+	asst := msgs[len(msgs)-2]
+	require.Equal(t, "assistant", asst.Role)
+	require.Len(t, asst.ToolCalls, 1)
+	require.Equal(t, "/relay returned 426", chatMessageContentText(asst.Content))
+	require.Equal(t, "running ssh", asst.ReasoningContent)
+}
+
+func TestGolden_AssistantCommentaryBeforeAndAfterFunctionCall(t *testing.T) {
+	msgs := convertGolden(t, `[
+		{"type":"message","role":"user","content":[{"type":"input_text","text":"check relay"}]},
+		{"type":"message","role":"assistant","content":[{"type":"output_text","text":"before"}]},
+		{"type":"function_call","call_id":"call_1","name":"exec_command","arguments":"{}"},
+		{"type":"message","role":"assistant","content":[{"type":"output_text","text":"after"}]},
+		{"type":"function_call_output","call_id":"call_1","output":"ok"}
+	]`)
+	assertChatInvariants(t, msgs)
+	require.Equal(t, "tool", msgs[len(msgs)-1].Role)
+	asst := msgs[len(msgs)-2]
+	require.Equal(t, "assistant", asst.Role)
+	require.Len(t, asst.ToolCalls, 1)
+	require.Equal(t, "before\n\nafter", chatMessageContentText(asst.Content))
+}

@@ -33,9 +33,9 @@ Zen 默认根地址为 `https://opencode.ai/zen/v1`，GO 为 `https://opencode.a
 <a id="opencode_session_and_billing"></a>
 ## 缓存会话、错误与计费
 
-推理请求派生 `X-OpenCode-Session`，顺序为调用方 OpenCode/已有会话头、原始入站 `prompt_cache_key` 或 `metadata.user_id`、账号覆写。协议转换前保存原始请求，防止转换后丢失会话字段。GO 在全部线索缺失时为同一次请求生成稳定随机回退值；持续缓存命中仍需要客户端提供稳定会话。OpenCode 会话按本站 API Key 隔离，两个用户的同名会话不会共用上游标识。
+推理请求派生 `X-OpenCode-Session`，顺序为调用方 OpenCode/已有会话头、原始入站 `prompt_cache_key` 或 `metadata.user_id`、账号覆写。协议转换前只提取并保存清理后的会话标识，避免为恢复会话而保留完整请求。GO 在全部线索缺失时为同一次请求生成稳定随机回退值；持续缓存命中仍需要客户端提供稳定会话。OpenCode 会话按本站 API Key 隔离，两个用户的同名会话不会共用上游标识。
 
-官方 OpenCode 请求默认使用 `opencode/1.0.0` User-Agent，官方 CommandCode 默认使用项目的 Codex 客户端身份；管理员配置的 TLS 路由 UA、账号 UA 继续优先，账号显式 Header Override 最后应用。Cloudflare 1010 仍记录请求失败，但不会累加账号级 403 惩罚。
+官方 OpenCode 请求和 GO 账号默认使用 `opencode/1.19.6` User-Agent。启动时可用 `OPENCODE_USER_AGENT_VERSION` 覆盖版本，仅接受以点分隔的三段数字，空值或无效值回退默认版本。官方 CommandCode 默认使用项目的 Codex 客户端身份。管理员配置的 TLS 路由 UA、账号 UA 继续优先，账号显式 Header Override 最后应用。Cloudflare 1010 仍记录请求失败，但不会累加账号级 403 惩罚。
 
 GO 自定义中继可接收该会话头；Zen 与历史普通兼容账号沿官方 `https://opencode.ai` 主机边界。真实上游端点写入请求上下文和用量结果，错误日志不再依靠入站 URL 推测。输出前的可重试错误继续交给当前账号故障转移及智能路由协调器；已经产生输出或用量后不重放。后台错误记录和用户最终错误沿原有规则保留。
 

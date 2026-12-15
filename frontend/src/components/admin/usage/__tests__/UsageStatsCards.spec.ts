@@ -58,6 +58,7 @@ describe('UsageStatsCards', () => {
       },
       global: {
         stubs: {
+          Teleport: true,
           BalanceIcon: true,
           Icon: true,
         },
@@ -71,6 +72,7 @@ describe('UsageStatsCards', () => {
     expect(text).toContain('12')
     expect(text).toContain('Cache Read')
     expect(text).toContain('22')
+    wrapper.unmount()
   })
 
   it('keeps the cache tooltip out of the layout while it is hidden', () => {
@@ -80,17 +82,16 @@ describe('UsageStatsCards', () => {
       },
       global: {
         stubs: {
+          Teleport: true,
           BalanceIcon: true,
           Icon: true,
         },
       },
     })
 
-    const tooltip = wrapper.findAll('span').find((el) => el.classes().includes('group-hover:block'))
-
-    expect(tooltip).toBeDefined()
-    // `opacity-0` 仅隐藏视觉内容，固定宽度仍会撑开窄屏；`hidden` 会把提示框移出布局流。
-    expect(tooltip?.classes()).toContain('hidden')
-    expect(tooltip?.classes()).not.toContain('opacity-0')
+    const tooltip = wrapper.get('[role="tooltip"]')
+    expect(tooltip.classes()).toContain('fixed')
+    expect((tooltip.element as HTMLElement).style.display).toBe('none')
+    wrapper.unmount()
   })
 })

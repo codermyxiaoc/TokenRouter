@@ -210,3 +210,12 @@ func TestNormalizeCodexBootstrapPrecheck(t *testing.T) {
 		})
 	}
 }
+
+// 仅有真实历史锚点的心跳可复用对话，非心跳的旧格式仍受原限制。
+func TestCodexHeartbeatWithHistoricalCall(t *testing.T) {
+	body := []byte(`{"previous_response_id":"resp_old","input":[{"type":"function_call","call_id":"call_1"},{"type":"function_call_output","namespace":"codex_app","name":"automation_update","output":"<heartbeat><automation_id>wiki</automation_id></heartbeat>"}]}`)
+	result, changed := normalizeCodexAutomationBootstrap(body)
+	require.True(t, changed)
+	require.Contains(t, string(result), `"role":"user"`)
+	require.Contains(t, string(result), `"previous_response_id":"resp_old"`)
+}

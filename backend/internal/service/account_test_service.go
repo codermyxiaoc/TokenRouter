@@ -631,7 +631,7 @@ func (s *AccountTestService) testCNProviderAccountConnection(
 	}
 	applyAccountTestUserAgent(req)
 	applyOpenCodeUpstreamUserAgent(account, req.URL.String(), req.Header)
-	account.ApplyHeaderOverrides(req.Header)
+	account.ApplyHeaderOverrides(withoutHeaderOverrideRequestScope(req.Context()), req.Header)
 	applyOpenCodeSessionHeader(c, account, apiURL, req.Header, payloadBytes)
 
 	proxyURL := ""
@@ -703,7 +703,7 @@ func (s *AccountTestService) testOpenCodeSystemOneConnection(c *gin.Context, acc
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(apiKey))
 	applyOpenCodeUpstreamUserAgent(account, req.URL.String(), req.Header)
-	account.ApplyHeaderOverrides(req.Header)
+	account.ApplyHeaderOverrides(withoutHeaderOverrideRequestScope(req.Context()), req.Header)
 	proxyURL := ""
 	if account.ProxyID != nil && account.Proxy != nil {
 		proxyURL = account.Proxy.URL()
@@ -839,7 +839,7 @@ func (s *AccountTestService) testClaudeAccountConnection(c *gin.Context, account
 
 	// 账号级请求头覆写：测试请求与真实转发保持一致的最终头
 	applyOpenCodeUpstreamUserAgent(account, req.URL.String(), req.Header)
-	account.ApplyHeaderOverrides(req.Header)
+	account.ApplyHeaderOverrides(withoutHeaderOverrideRequestScope(req.Context()), req.Header)
 
 	// Get proxy URL
 	proxyURL := ""
@@ -1199,7 +1199,7 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 
 	// 账号级请求头覆写：测试请求与真实转发保持一致的最终头
 	applyOpenCodeUpstreamUserAgent(credentialAccount, req.URL.String(), req.Header)
-	credentialAccount.ApplyHeaderOverrides(req.Header)
+	credentialAccount.ApplyHeaderOverrides(withoutHeaderOverrideRequestScope(req.Context()), req.Header)
 
 	// Get proxy URL
 	proxyURL := ""
@@ -1338,7 +1338,7 @@ func (s *AccountTestService) testGrokAccountConnection(c *gin.Context, account *
 	applyAccountTestUserAgent(req)
 	// 连通性测试与真实转发保持同一套账号级请求头覆写。
 	applyOpenCodeUpstreamUserAgent(account, req.URL.String(), req.Header)
-	account.ApplyHeaderOverrides(req.Header)
+	account.ApplyHeaderOverrides(withoutHeaderOverrideRequestScope(req.Context()), req.Header)
 
 	proxyURL := ""
 	if account.ProxyID != nil && account.Proxy != nil {
@@ -1433,7 +1433,7 @@ func (s *AccountTestService) testGrokImageGeneration(c *gin.Context, ctx context
 		applyGrokCLIHeaders(req.Header)
 	}
 	applyOpenCodeUpstreamUserAgent(account, req.URL.String(), req.Header)
-	account.ApplyHeaderOverrides(req.Header)
+	account.ApplyHeaderOverrides(withoutHeaderOverrideRequestScope(req.Context()), req.Header)
 
 	proxyURL := ""
 	if account.ProxyID != nil && account.Proxy != nil {
@@ -1538,7 +1538,7 @@ func (s *AccountTestService) testOpenAIChatCompletionsConnection(
 
 	// 账号级请求头覆写：测试请求与真实转发保持一致的最终头
 	applyOpenCodeUpstreamUserAgent(account, req.URL.String(), req.Header)
-	account.ApplyHeaderOverrides(req.Header)
+	account.ApplyHeaderOverrides(withoutHeaderOverrideRequestScope(req.Context()), req.Header)
 
 	proxyURL := ""
 	if account.ProxyID != nil && account.Proxy != nil {
@@ -1667,7 +1667,7 @@ func (s *AccountTestService) testOpenAINativeCompactionV2Connection(c *gin.Conte
 
 	// 账号覆盖先执行，再补 V2 协商头，保证探测和真实转发有相同的协议契约。
 	applyOpenCodeUpstreamUserAgent(account, req.URL.String(), req.Header)
-	account.ApplyHeaderOverrides(req.Header)
+	account.ApplyHeaderOverrides(withoutHeaderOverrideRequestScope(req.Context()), req.Header)
 	ensureOpenAIRemoteCompactionV2BetaFeature(req.Header)
 
 	proxyURL := ""
@@ -1824,7 +1824,7 @@ func (s *AccountTestService) testOpenAILegacyCompactConnection(c *gin.Context, a
 
 	// 账号级请求头覆写：测试请求与真实转发保持一致的最终头
 	applyOpenCodeUpstreamUserAgent(account, req.URL.String(), req.Header)
-	account.ApplyHeaderOverrides(req.Header)
+	account.ApplyHeaderOverrides(withoutHeaderOverrideRequestScope(req.Context()), req.Header)
 
 	proxyURL := ""
 	if account.ProxyID != nil && account.Proxy != nil {
@@ -2801,7 +2801,7 @@ func (s *AccountTestService) testOpenAIImageAPIKey(c *gin.Context, ctx context.C
 
 	// 账号级请求头覆写：测试请求与真实转发保持一致的最终头
 	applyOpenCodeUpstreamUserAgent(account, req.URL.String(), req.Header)
-	account.ApplyHeaderOverrides(req.Header)
+	account.ApplyHeaderOverrides(withoutHeaderOverrideRequestScope(req.Context()), req.Header)
 
 	proxyURL := ""
 	if account.ProxyID != nil && account.Proxy != nil {

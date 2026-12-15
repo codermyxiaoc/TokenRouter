@@ -29,8 +29,8 @@ func applyOpenAICompatModelNormalization(req *apicompat.AnthropicRequest) {
 		return
 	}
 
-	normalizedModel, derivedEffort, hasReasoningSuffix := splitOpenAICompatReasoningModel(originalModel)
-	if hasReasoningSuffix && normalizedModel != "" {
+	normalizedModel, derivedEffort, recognized := splitOpenAICompatReasoningModel(originalModel)
+	if recognized && normalizedModel != "" {
 		req.Model = normalizedModel
 	}
 
@@ -39,8 +39,12 @@ func applyOpenAICompatModelNormalization(req *apicompat.AnthropicRequest) {
 	}
 
 	claudeEffort := openAIReasoningEffortToClaudeOutputEffort(derivedEffort)
+	// Astra 6.3 区分 xhigh 和 max，保留别名中的原始档位，避免桥接后升档。
+	if derivedEffort == "xhigh" && isOpenAIGPT63Model(originalModel) {
+		claudeEffort = derivedEffort
+	}
 	// 保留不受支持的原始档位，让最终模型校验明确拒绝，避免隐式变成默认档位。
-	if (isOpenAIGPT61SolModel(originalModel) || isOpenAIGPT62Model(originalModel)) && (derivedEffort == "none" || derivedEffort == "minimal") {
+	if (isOpenAIGPT61SolModel(originalModel) || openAIAstraOrSolModelID(originalModel) != "") && (derivedEffort == "none" || derivedEffort == "minimal") {
 		claudeEffort = derivedEffort
 	}
 	// 新型号明确支持关闭推理，模型后缀也不能意外回落到桥接默认 medium。
@@ -61,6 +65,9 @@ func splitOpenAICompatReasoningModel(model string) (normalizedModel string, reas
 	trimmed := strings.TrimSpace(model)
 	if trimmed == "" {
 		return "", "", false
+	}
+	if id, effort, matched := splitOpenAIGPT63Model(trimmed); matched {
+		return id, effort, true
 	}
 
 	modelID := trimmed
@@ -88,11 +95,11 @@ func splitOpenAICompatReasoningModel(model string) (normalizedModel string, reas
 	last := strings.NewReplacer("-", "", "_", "", " ", "").Replace(parts[len(parts)-1])
 	switch last {
 	case "none":
-		if isOpenAIGPT61SolModel(modelID) || isOpenAIGPT62Model(modelID) || isOpenAIGPT61TerraModel(modelID) || isOpenAIGPT6SolModel(modelID) || isOpenAIGPT6LunaModel(modelID) {
+		if isOpenAIGPT61SolModel(modelID) || openAIAstraOrSolModelID(modelID) != "" || isOpenAIGPT61TerraModel(modelID) || isOpenAIGPT6SolModel(modelID) || isOpenAIGPT6LunaModel(modelID) {
 			reasoningEffort = "none"
 		}
 	case "minimal":
-		if isOpenAIGPT61SolModel(modelID) || isOpenAIGPT62Model(modelID) {
+		if isOpenAIGPT61SolModel(modelID) || openAIAstraOrSolModelID(modelID) != "" {
 			reasoningEffort = "minimal"
 		}
 	case "low", "medium", "high":
@@ -129,7 +136,17 @@ func openAIReasoningEffortToClaudeOutputEffort(effort string) string {
 // openAICompatAnthropicReasoningEffort 在最终上游模型确定后重新裁定 Messages 桥接的推理强度。
 // Anthropic 的 max 通常转换为 OpenAI xhigh，但 GPT-5.6 支持原生 max，不能因客户端别名而降级。
 func openAICompatAnthropicReasoningEffort(req *apicompat.AnthropicRequest, upstreamModel, convertedEffort string) string {
-	if req == nil || req.OutputConfig == nil || !strings.EqualFold(strings.TrimSpace(req.OutputConfig.Effort), "max") {
+	if convertedEffort == "none" {
+		return convertedEffort
+	}
+	if req == nil || req.OutputConfig == nil || strings.TrimSpace(req.OutputConfig.Effort) == "" {
+		// DeepSeek 不接受默认 medium，未指定时采用原生 high。
+		if convertedEffort == "medium" && strings.HasPrefix(strings.ToLower(lastOpenAIModelSegment(upstreamModel)), "deepseek-") {
+			return "high"
+		}
+		return convertedEffort
+	}
+	if !strings.EqualFold(strings.TrimSpace(req.OutputConfig.Effort), "max") {
 		return convertedEffort
 	}
 	if normalized := normalizeOpenAIReasoningEffortForModel(req.OutputConfig.Effort, upstreamModel); normalized != "" {

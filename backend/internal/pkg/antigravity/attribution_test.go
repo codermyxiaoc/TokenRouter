@@ -177,3 +177,12 @@ func TestTransformClaudeToGemini_IdentitySystemBlock(t *testing.T) {
 	}
 	require.Equal(t, userText, got.Request.Contents[0].Parts[0].Text)
 }
+
+// 仅匹配完整的无版本 SDK 开场句，保留后续用户指令。
+func TestVersionlessOpener(t *testing.T) {
+	const pre = "You are Codex, a coding agent."
+	require.Equal(t, "You are an AI agent. Rest.", neutralizeClaudeIdentity(pre+" Rest."))
+	for _, line := range []string{pre + "example", "Example: " + pre, "You are Codex, a coding agent helping with tests."} {
+		require.Equal(t, line, neutralizeClaudeIdentity(line))
+	}
+}

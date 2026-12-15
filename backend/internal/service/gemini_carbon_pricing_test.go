@@ -4,7 +4,6 @@ package service
 
 import (
 	"testing"
-	"time"
 
 	"github.com/TokenFlux/TokenRouter/internal/config"
 	"github.com/stretchr/testify/require"
@@ -29,44 +28,24 @@ func TestGeminiCarbonPricingAliases(t *testing.T) {
 	require.Equal(t, "gemini-4-carbon-cyber", normalizeGeminiThinkingTierAlias("gemini-4-carbon-cyber"))
 }
 
-// Carbon 推广期兜底价：$2/$10/$0.10，Priority 1.8 倍。
+// Carbon 正式兜底价为 $4/$20/$0.20，Priority 1.8 倍。
 func TestGeminiCarbonFallbackBilling(t *testing.T) {
-	original := gemini4CarbonStandardPriceFrom
-	gemini4CarbonStandardPriceFrom = time.Now().Add(time.Hour)
-	t.Cleanup(func() { gemini4CarbonStandardPriceFrom = original })
 	svc := NewBillingService(&config.Config{}, nil)
 	tokens := UsageTokens{InputTokens: 1_000_000, OutputTokens: 1_000_000, CacheReadTokens: 1_000_000}
 	for _, model := range []string{"gemini-4-carbon", "gemini-4-carbon-low", "gemini-4-carbon-medium", "gemini-4-carbon-high", "models/gemini-4-carbon", "projects/p/locations/global/publishers/google/models/gemini-4-carbon"} {
 		t.Run(model, func(t *testing.T) {
 			cost, err := svc.CalculateCost(model, tokens, 1)
 			require.NoError(t, err)
-			require.InDelta(t, 2, cost.InputCost, 1e-12)
-			require.InDelta(t, 10, cost.OutputCost, 1e-12)
-			require.InDelta(t, 0.1, cost.CacheReadCost, 1e-12)
-			require.InDelta(t, 12.1, cost.TotalCost, 1e-12)
+			require.InDelta(t, 4, cost.InputCost, 1e-12)
+			require.InDelta(t, 20, cost.OutputCost, 1e-12)
+			require.InDelta(t, 0.2, cost.CacheReadCost, 1e-12)
+			require.InDelta(t, 24.2, cost.TotalCost, 1e-12)
 			priority, err := svc.CalculateCostWithServiceTier(model, tokens, 1, "priority")
 			require.NoError(t, err)
-			require.InDelta(t, 12.1*1.8, priority.TotalCost, 1e-12)
+			require.InDelta(t, 24.2*1.8, priority.TotalCost, 1e-12)
 			require.Zero(t, svc.CacheStoragePricePerTokenHour(model))
 		})
 	}
-}
-
-// 2026-12-01 起 Carbon 官方价翻倍，兜底价必须同步切换，避免低估费用。
-func TestGeminiCarbonFallbackSwitchesToStandardPrice(t *testing.T) {
-	original := gemini4CarbonStandardPriceFrom
-	gemini4CarbonStandardPriceFrom = time.Now().Add(-time.Hour)
-	t.Cleanup(func() { gemini4CarbonStandardPriceFrom = original })
-	svc := NewBillingService(&config.Config{}, nil)
-	tokens := UsageTokens{InputTokens: 1_000_000, OutputTokens: 1_000_000, CacheReadTokens: 1_000_000}
-	cost, err := svc.CalculateCost("gemini-4-carbon-high", tokens, 1)
-	require.NoError(t, err)
-	require.InDelta(t, 4, cost.InputCost, 1e-12)
-	require.InDelta(t, 20, cost.OutputCost, 1e-12)
-	require.InDelta(t, 0.2, cost.CacheReadCost, 1e-12)
-	priority, err := svc.CalculateCostWithServiceTier("gemini-4-carbon", tokens, 1, "priority")
-	require.NoError(t, err)
-	require.InDelta(t, 24.2*1.8, priority.TotalCost, 1e-12)
 }
 
 // Hydrogen 与 Qwen3 向量/重排模型的兜底价；未知档位不猜测计价。

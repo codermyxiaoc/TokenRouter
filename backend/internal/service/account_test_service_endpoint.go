@@ -267,7 +267,7 @@ func (s *AccountTestService) testSelectedAPIKeyEndpoint(c *gin.Context, account 
 	}
 	applyAccountTestUserAgent(req)
 	applyOpenCodeUpstreamUserAgent(account, apiURL, req.Header)
-	account.ApplyHeaderOverrides(req.Header)
+	account.ApplyHeaderOverrides(withoutHeaderOverrideRequestScope(req.Context()), req.Header)
 	applyOpenCodeSessionHeader(c, account, apiURL, req.Header, body)
 	s.sendEvent(c, TestEvent{Type: "test_start", Model: modelID})
 	s.sendEvent(c, TestEvent{Type: "status", Text: "Testing endpoint: " + req.URL.Path})

@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"strings"
@@ -483,7 +484,7 @@ func applyOpenAIReasoningEffortPolicyForGLMFromContext(ctx context.Context, body
 	if maxRank, hasMax := reasoningEffortRank(maxEffort); hasMax {
 		legalCeiling := ""
 		for _, effort := range []string{"low", "high", "max"} {
-			if effort == "low" && !isGLM53Model(model) {
+			if effort == "low" && !isGLMThreeTierForcedThinkingModel(model) {
 				continue
 			}
 			if rank, _ := reasoningEffortRank(effort); rank <= maxRank {
@@ -565,8 +566,11 @@ func applyOpenAIReasoningEffortPolicy(body []byte, maxEffort string, mappings []
 	}
 	deny := hasMax && NormalizeMaxReasoningEffortOverLimit(overLimit) == ReasoningEffortOverLimitDeny
 	canonicalMax := NormalizeMaxReasoningEffort(maxEffort)
-	result := body
-	changed := false
+	result, limitErr := limitGPT63Persistent(body, requestModel, maxEffort, overLimit)
+	if limitErr != nil {
+		return body, false, limitErr
+	}
+	changed := !bytes.Equal(result, body)
 	paths := []string{"reasoning.effort", "reasoning_effort", "output_config.effort"}
 	// 限制本轮会生效的配置更新，保留历史轮次的缓存前缀。
 	if _, index := latestResponsesInputEffort(body); index >= 0 {
@@ -578,6 +582,10 @@ func applyOpenAIReasoningEffortPolicy(body []byte, maxEffort string, mappings []
 			continue
 		}
 		original := strings.TrimSpace(field.String())
+		// 持久推理降档后已经得到本组上限，不能再次把它当成客户端原始档位映射。
+		if changed && isOpenAIGPT63Model(requestModel) && original != gjson.GetBytes(body, path).String() {
+			continue
+		}
 		if original == "" {
 			continue
 		}

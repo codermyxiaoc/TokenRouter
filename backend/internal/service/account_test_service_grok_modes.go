@@ -131,7 +131,7 @@ func (s *AccountTestService) applyGrokTestRequestHeaders(req *http.Request, acco
 		applyGrokCLIHeaders(req.Header)
 	}
 	applyAccountTestUserAgent(req)
-	account.ApplyHeaderOverrides(req.Header)
+	account.ApplyHeaderOverrides(withoutHeaderOverrideRequestScope(req.Context()), req.Header)
 }
 
 // grokTestRequest 复用正式出站传输、账号代理和 TLS 指纹；所有响应都先有界读取。
@@ -458,7 +458,7 @@ func (s *AccountTestService) testGrokRealtime(c *gin.Context, ctx context.Contex
 	if account.IsGrokOAuth() && isGrokCLIProxyTarget(target.String()) {
 		applyGrokCLIHeaders(headers)
 	}
-	account.ApplyHeaderOverrides(headers)
+	account.ApplyHeaderOverrides(context.Background(), headers)
 	dialer := newDefaultOpenAIWSClientDialer()
 	if s.openAIGatewayService != nil {
 		dialer = s.openAIGatewayService.getOpenAIWSPassthroughDialer()

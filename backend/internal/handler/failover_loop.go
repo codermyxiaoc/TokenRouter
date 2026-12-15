@@ -45,8 +45,15 @@ const (
 	singleAccountBackoffDelay = 2 * time.Second
 )
 
-// sameAccountRetryDelayFor 为请求级瞬时错误计算有上限的指数退避；
-// 其它同账号错误继续使用固定 500ms，保持既有重试时延。
+// 保留上游原始等待建议，便于区分直接换号和按预算缩短的同号等待。
+func appendUpstreamRetryAfterField(fields []zap.Field, failoverErr *service.UpstreamFailoverError) []zap.Field {
+	if failoverErr != nil && failoverErr.UpstreamRetryAfter > 0 {
+		return append(fields, zap.Duration("upstream_retry_after", failoverErr.UpstreamRetryAfter))
+	}
+	return fields
+}
+
+// 为请求级瞬时错误计算有上限的指数退避，其它同账号错误继续使用固定间隔。
 func sameAccountRetryDelayFor(failoverErr *service.UpstreamFailoverError, retryCount int) time.Duration {
 	if failoverErr != nil && failoverErr.SameAccountRetryDelay > 0 {
 		return failoverErr.SameAccountRetryDelay
@@ -63,6 +70,19 @@ func sameAccountRetryDelayFor(failoverErr *service.UpstreamFailoverError, retryC
 		delay *= 2
 	}
 	return delay
+}
+
+// 仅对有截止时间的限流或请求级瞬时故障沿用同号重试预算。
+// 429 deadline or a request-scoped transient failure may use the existing
+// 调用方须先确认本轮允许重放。
+func wsSameAccountRetryAllowed(account *service.Account, failoverErr *service.UpstreamFailoverError, retryCount int) bool {
+	if account == nil || failoverErr == nil {
+		return false
+	}
+	if (failoverErr.StatusCode != http.StatusTooManyRequests || failoverErr.SameAccountRetryDeadline.IsZero()) && !failoverErr.RequestScopedTransient {
+		return false
+	}
+	return sameAccountRetryAllowed(failoverErr, retryCount, effectiveSameAccountRetryLimit(failoverErr, account))
 }
 
 func sameAccountRetryAllowed(failoverErr *service.UpstreamFailoverError, retryCount, retryLimit int) bool {
@@ -101,6 +121,40 @@ func effectiveSameAccountRetryLimit(failoverErr *service.UpstreamFailoverError, 
 		return failoverErr.SameAccountRetryMax
 	}
 	return limit
+}
+
+// 按时间窗重试的请求没有次数上限，日志以 -1 表示，并记录剩余时间。
+func sameAccountRetryDeadlineBound(failoverErr *service.UpstreamFailoverError) bool {
+	return failoverErr != nil &&
+		failoverErr.SameAccountRetryMax <= 0 &&
+		!failoverErr.SameAccountRetryDeadline.IsZero()
+}
+
+func sameAccountRetryLogLimit(failoverErr *service.UpstreamFailoverError, retryLimit int) int {
+	if sameAccountRetryDeadlineBound(failoverErr) {
+		return -1
+	}
+	if failoverErr == nil || failoverErr.SameAccountRetryMax <= 0 {
+		return retryLimit
+	}
+	if retryLimit <= 0 {
+		return retryLimit
+	}
+	if failoverErr.SameAccountRetryMax < retryLimit {
+		return failoverErr.SameAccountRetryMax
+	}
+	return retryLimit
+}
+
+func sameAccountRetryBudgetRemaining(failoverErr *service.UpstreamFailoverError) time.Duration {
+	if !sameAccountRetryDeadlineBound(failoverErr) {
+		return 0
+	}
+	remaining := time.Until(failoverErr.SameAccountRetryDeadline)
+	if remaining <= 0 {
+		return 0
+	}
+	return remaining
 }
 
 // sameAccountRetryDeadlineAllows 保证服务层提供的重试窗口未过期。
@@ -174,13 +228,15 @@ func (s *FailoverState) HandleFailoverError(
 	if sameAccountRetry {
 		s.SameAccountRetryCount[accountID]++
 		retryDelay := sameAccountRetryDelayFor(failoverErr, s.SameAccountRetryCount[accountID])
-		logger.FromContext(ctx).Warn("gateway.failover_same_account_retry",
+		retryFields := appendUpstreamRetryAfterField([]zap.Field{
 			zap.Int64("account_id", accountID),
 			zap.Int("upstream_status", failoverErr.StatusCode),
 			zap.Int("same_account_retry_count", s.SameAccountRetryCount[accountID]),
-			zap.Int("same_account_retry_max", retryLimit),
+			zap.Int("same_account_retry_max", sameAccountRetryLogLimit(failoverErr, retryLimit)),
 			zap.Duration("retry_delay", retryDelay),
-		)
+			zap.Duration("retry_budget_remaining", sameAccountRetryBudgetRemaining(failoverErr)),
+		}, failoverErr)
+		logger.FromContext(ctx).Warn("gateway.failover_same_account_retry", retryFields...)
 		if !sleepWithContext(ctx, retryDelay) {
 			return FailoverCanceled
 		}
@@ -202,12 +258,13 @@ func (s *FailoverState) HandleFailoverError(
 
 	// 递增切换计数
 	s.SwitchCount++
-	logger.FromContext(ctx).Warn("gateway.failover_switch_account",
+	switchFields := appendUpstreamRetryAfterField([]zap.Field{
 		zap.Int64("account_id", accountID),
 		zap.Int("upstream_status", failoverErr.StatusCode),
 		zap.Int("switch_count", s.SwitchCount),
 		zap.Int("max_switches", s.MaxSwitches),
-	)
+	}, failoverErr)
+	logger.FromContext(ctx).Warn("gateway.failover_switch_account", switchFields...)
 
 	// Antigravity 平台换号线性递增延时
 	if platform == service.PlatformAntigravity {

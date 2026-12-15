@@ -9,6 +9,9 @@ import (
 
 // openAIRateLimitResetCreditDetailPayload 保存上游重置次数明细的兼容字段。
 type openAIRateLimitResetCreditDetailPayload struct {
+	ID             string `json:"id,omitempty"`
+	CreditID       string `json:"credit_id,omitempty"`
+	CreditIDCamel  string `json:"creditId,omitempty"`
 	ExpiresAt      string `json:"expires_at,omitempty"`
 	ExpiresAtCamel string `json:"expiresAt,omitempty"`
 	ResetType      string `json:"reset_type,omitempty"`
@@ -27,7 +30,14 @@ type openAIRateLimitResetCreditDetailsPayload struct {
 }
 
 // openAIRateLimitResetCreditDetails 是经过筛选、可安全合并到 usage 的明细结果。
+// 卡号仅用于服务内兑换，不写入账号快照和管理端响应。
+type openAIAutoResetCreditCandidate struct {
+	ID        string
+	ExpiresAt string
+}
+
 type openAIRateLimitResetCreditDetails struct {
+	AutoResetCandidates  []openAIAutoResetCreditCandidate
 	AvailableCount       *int
 	AvailableCreditCount int
 	CreditListPresent    bool
@@ -68,6 +78,7 @@ func parseOpenAIRateLimitResetCreditDetails(body []byte) (openAIRateLimitResetCr
 	}
 
 	credits := make([]OpenAIRateLimitResetCreditDetail, 0, len(rawCredits))
+	var candidates []openAIAutoResetCreditCandidate
 	availableCreditCount := 0
 	for _, raw := range rawCredits {
 		if raw == nil {
@@ -91,11 +102,22 @@ func parseOpenAIRateLimitResetCreditDetails(body []byte) (openAIRateLimitResetCr
 		if expiresAt == "" {
 			continue
 		}
+		id := strings.TrimSpace(raw.ID)
+		if id == "" {
+			id = strings.TrimSpace(raw.CreditID)
+		}
+		if id == "" {
+			id = strings.TrimSpace(raw.CreditIDCamel)
+		}
+		if id != "" {
+			candidates = append(candidates, openAIAutoResetCreditCandidate{ID: id, ExpiresAt: expiresAt})
+		}
 		credits = append(credits, OpenAIRateLimitResetCreditDetail{ExpiresAt: expiresAt})
 	}
 	return openAIRateLimitResetCreditDetails{
 		AvailableCount:       availableCount,
 		AvailableCreditCount: availableCreditCount,
+		AutoResetCandidates:  candidates,
 		CreditListPresent:    creditListPresent,
 		Credits:              credits,
 	}, nil

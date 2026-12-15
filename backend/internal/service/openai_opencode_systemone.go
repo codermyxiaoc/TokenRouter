@@ -86,7 +86,7 @@ func (s *OpenAIGatewayService) ForwardOpenCodeSystemOne(
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 	applyOpenCodeUpstreamUserAgent(account, req.URL.String(), req.Header)
-	account.ApplyHeaderOverrides(req.Header)
+	account.ApplyHeaderOverrides(req.Context(), req.Header)
 
 	start := time.Now()
 	resp, err := s.doOpenAIUpstream(req, accountProxyURL(account), account, s.resolveOpenAITLSProfile(account))

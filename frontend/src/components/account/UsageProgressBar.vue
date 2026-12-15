@@ -41,8 +41,8 @@
           props.labelWidth === 'auto'
             ? 'max-w-[72px] truncate text-left'
             : wideLabel
-              ? 'w-[48px] whitespace-nowrap'
-              : 'w-[32px] whitespace-nowrap',
+              ? 'min-w-[48px] whitespace-nowrap'
+              : 'min-w-[32px] whitespace-nowrap',
           'shrink-0 rounded px-1 text-[10px] font-medium',
           props.labelWidth === 'auto' ? '' : 'text-center',
           labelClass
@@ -92,8 +92,9 @@ const props = withDefaults(
     showNowWhenIdle?: boolean
     remainingCapacity?: boolean
     wideLabel?: boolean
-    /** fixed 为定宽居中，auto 为限宽截断左对齐。 */
+    /** fixed 为最小宽度居中，auto 为限宽截断左对齐。 */
     labelWidth?: 'fixed' | 'auto'
+    precisePercent?: boolean
   }>(),
   { labelWidth: 'fixed' }
 )
@@ -187,6 +188,9 @@ const barWidth = computed(() => {
 // Display percentage (cap at 999% for readability)
 const displayPercent = computed(() => {
   if (props.utilizationUnknown) return '—'
+  if (props.precisePercent && props.utilization > 0 && props.utilization < 100) {
+    return props.utilization < 0.01 ? '<0.01%' : `${props.utilization.toFixed(2)}%`
+  }
   const percent = Math.round(
     props.remainingCapacity
       ? Math.min(Math.max(props.utilization, 0), 100)

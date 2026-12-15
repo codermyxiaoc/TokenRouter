@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/TokenFlux/TokenRouter/internal/pkg/apicompat"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -782,57 +783,37 @@ func TestCleanToolSchema_NormalizesConstAndExamplesAtNestedSchemaNodes(t *testin
 	require.NotContains(t, secondBranch, "examples")
 }
 
-func TestCleanToolSchema_TraversesRetainedSchemaValuedKeywords(t *testing.T) {
+func TestCleanToolSchema_DropsNonVertexSchemaValuedKeywordsIntoDescription(t *testing.T) {
 	schema := map[string]any{
 		"type": "object",
 		"additionalItems": map[string]any{
-			"type":     "string",
-			"const":    "additional",
-			"examples": []any{"additional example"},
+			"type":  "string",
+			"const": "additional",
 		},
 		"unevaluatedItems": map[string]any{
-			"type":     "string",
-			"const":    "unevaluated item",
-			"examples": []any{"item example"},
+			"type":  "string",
+			"const": "unevaluated item",
 		},
 		"unevaluatedProperties": map[string]any{
-			"type":     "string",
-			"const":    "unevaluated property",
-			"examples": []any{"property example"},
+			"type":  "string",
+			"const": "unevaluated property",
 		},
 		"dependencies": map[string]any{
-			"schema dependency": map[string]any{
-				"type":     "string",
-				"const":    "dependency",
-				"examples": []any{"dependency example"},
-			},
 			"required dependency": []any{"first", "second"},
 		},
 	}
 
 	cleaned, ok := cleanToolSchema(schema).(map[string]any)
 	require.True(t, ok)
-	expectedEnums := map[string][]any{
-		"additionalItems":       {"additional"},
-		"unevaluatedItems":      {"unevaluated item"},
-		"unevaluatedProperties": {"unevaluated property"},
+	for _, keyword := range []string{"additionalItems", "unevaluatedItems", "unevaluatedProperties", "dependencies"} {
+		require.NotContains(t, cleaned, keyword)
 	}
-	for keyword, expectedEnum := range expectedEnums {
-		child, ok := cleaned[keyword].(map[string]any)
-		require.True(t, ok)
-		require.Equal(t, expectedEnum, child["enum"])
-		require.NotContains(t, child, "const")
-		require.NotContains(t, child, "examples")
-	}
-
-	dependencies, ok := cleaned["dependencies"].(map[string]any)
-	require.True(t, ok)
-	dependencySchema, ok := dependencies["schema dependency"].(map[string]any)
-	require.True(t, ok)
-	require.Equal(t, []any{"dependency"}, dependencySchema["enum"])
-	require.NotContains(t, dependencySchema, "const")
-	require.NotContains(t, dependencySchema, "examples")
-	require.Equal(t, []any{"first", "second"}, dependencies["required dependency"])
+	require.Equal(t,
+		`[Constraint: additionalItems: {"const":"additional","type":"string"}, `+
+			`dependencies: {"required dependency":["first","second"]}, `+
+			`unevaluatedItems: {"const":"unevaluated item","type":"string"}, `+
+			`unevaluatedProperties: {"const":"unevaluated property","type":"string"}]`,
+		cleaned["description"])
 }
 
 func TestCleanToolSchema_IntersectsStringConstWithEnum(t *testing.T) {
@@ -892,7 +873,7 @@ func TestCleanToolSchema_DropsNonStringConstAndRetainsExistingTypeAndEnum(t *tes
 	require.Equal(t, []any{"8"}, cleaned["enum"])
 }
 
-func TestCleanToolSchema_PreservesNestedOneOfCombinator(t *testing.T) {
+func TestCleanToolSchema_MapsNestedOneOfToAnyOf(t *testing.T) {
 	schema := map[string]any{
 		"type": "object",
 		"properties": map[string]any{
@@ -911,12 +892,13 @@ func TestCleanToolSchema_PreservesNestedOneOfCombinator(t *testing.T) {
 	require.True(t, ok)
 	valueSchema, ok := properties["value"].(map[string]any)
 	require.True(t, ok)
-	oneOf, ok := valueSchema["oneOf"].([]any)
+	require.NotContains(t, valueSchema, "oneOf")
+	anyOf, ok := valueSchema["anyOf"].([]any)
 	require.True(t, ok)
-	require.Len(t, oneOf, 2)
-	firstBranch, ok := oneOf[0].(map[string]any)
+	require.Len(t, anyOf, 2)
+	firstBranch, ok := anyOf[0].(map[string]any)
 	require.True(t, ok)
-	secondBranch, ok := oneOf[1].(map[string]any)
+	secondBranch, ok := anyOf[1].(map[string]any)
 	require.True(t, ok)
 	require.Equal(t, []any{"a"}, firstBranch["enum"])
 	require.Equal(t, []any{"b"}, secondBranch["enum"])
@@ -1428,6 +1410,58 @@ func TestExtractGeminiUsage(t *testing.T) {
 			if got.CacheReadInputTokens != tt.wantUsage.CacheReadInputTokens {
 				t.Errorf("CacheReadInputTokens: 期望 %d，实际 %d", tt.wantUsage.CacheReadInputTokens, got.CacheReadInputTokens)
 			}
+			require.Equal(t, tt.wantUsage.ImageOutputTokens, got.ImageOutputTokens)
+		})
+	}
+}
+
+func TestGeminiStreamsRetainUsageAfterEmptyMetadata(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	const model = "gemini-2.5-flash"
+	const measured = `data: {"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":13,"cachedContentTokenCount":3,"candidatesTokenCount":4,"thoughtsTokenCount":1}}` + "\n\n"
+	want := ClaudeUsage{InputTokens: 10, OutputTokens: 5, CacheReadInputTokens: 3}
+
+	for _, trailer := range []struct{ name, payload string }{
+		{"empty object", `{"usageMetadata":{}}`},
+		{"null", `{"usageMetadata":null}`},
+	} {
+		t.Run(trailer.name, func(t *testing.T) {
+			stream := measured + "data: " + trailer.payload + "\n\ndata: [DONE]\n\n"
+			newResponse := func() *http.Response {
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(stream))}
+			}
+			newContext := func(rec *httptest.ResponseRecorder) *gin.Context {
+				c, _ := gin.CreateTestContext(rec)
+				c.Request = httptest.NewRequest(http.MethodPost, "/", nil)
+				return c
+			}
+			svc := &GeminiMessagesCompatService{}
+
+			t.Run("Chat Completions", func(t *testing.T) {
+				rec := httptest.NewRecorder()
+				result, err := svc.handleOpenAICompatStreamingResponseFromGemini(newContext(rec), newResponse(), time.Now(), model, false, true, geminiOpenAICompatChatCompletions, apicompat.ResponsesClientToolMapping{}, nil)
+				require.NoError(t, err)
+				require.Equal(t, &want, result.usage)
+				require.Contains(t, rec.Body.String(), "data: [DONE]")
+			})
+			t.Run("Messages", func(t *testing.T) {
+				result, err := svc.handleStreamingResponse(newContext(httptest.NewRecorder()), newResponse(), time.Now(), model)
+				require.NoError(t, err)
+				require.Equal(t, &want, result.usage)
+			})
+			t.Run("Gemini native", func(t *testing.T) {
+				rec := httptest.NewRecorder()
+				result, err := svc.handleNativeStreamingResponse(newContext(rec), newResponse(), time.Now(), false, nil, "")
+				require.NoError(t, err)
+				require.Equal(t, &want, result.usage)
+				require.Equal(t, stream, rec.Body.String())
+			})
+			t.Run("collected stream", func(t *testing.T) {
+				_, usage, err := collectGeminiSSE(strings.NewReader(stream), false)
+				require.NoError(t, err)
+				require.Equal(t, &want, usage)
+			})
 		})
 	}
 }

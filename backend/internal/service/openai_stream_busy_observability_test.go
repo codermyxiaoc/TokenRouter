@@ -119,6 +119,28 @@ func TestOpenAIStreamBusy_ConservativePreludeRecordsFinalFailure(t *testing.T) {
 	}
 }
 
+// 输出后只有裸错误、或随后还有失败终态，均由排水收尾登记一次。
+func TestOpenAIStreamBusy_AfterOutputFailureRecordedOnce(t *testing.T) {
+	for _, passthrough := range []bool{false, true} {
+		for _, terminal := range []bool{false, true} {
+			c, _, svc, account := busyTestContext()
+			account.Type = AccountTypeOAuth
+			events := []string{`{"type":"response.output_text.delta","delta":"hello"}`, streamBusyEvent}
+			if terminal {
+				events = append(events, streamBusyFailedEvent)
+			}
+			_, err := runBusyTestStream(svc, c, account, passthrough, busyTestResponse(busyTestSSE(events...)))
+			require.Error(t, err)
+			var failover *UpstreamFailoverError
+			require.False(t, errors.As(err, &failover))
+			recorded := busyTestUpstreamEvents(c)
+			require.Len(t, recorded, 1)
+			require.Equal(t, openAIStreamFailedAfterOutputKind, recorded[0].Kind)
+			require.Len(t, GetOpsStreamErrors(c), 1)
+		}
+	}
+}
+
 func TestOpenAIStreamBusy_FailureWithUsageCannotReplay(t *testing.T) {
 	for _, passthrough := range []bool{false, true} {
 		c, _, svc, account := busyTestContext()

@@ -64,7 +64,7 @@ func (a *Account) isOpenAIOAuthServableModel(upstreamModel string) bool {
 		return true
 	}
 	// Kimi Code 官方 bare model ID 没有厂商前缀，前缀黑名单无法识别。
-	if model == "k3" || model == "k3-256k" {
+	if model == "k3" || model == "k3-256k" || isKimiK31Model(model) {
 		return false
 	}
 	for _, prefix := range openAIOAuthForeignModelPrefixes {
@@ -73,6 +73,12 @@ func (a *Account) isOpenAIOAuthServableModel(upstreamModel string) bool {
 		}
 	}
 	return true
+}
+
+// Kimi Coding 的短 ID 以末段精确区分，避免误匹配自定义型号。
+func isKimiK31Model(model string) bool {
+	id := strings.ToLower(lastOpenAIModelSegment(model))
+	return id == "k3.1-pro" || id == "k3.1-pro-highspeed"
 }
 
 // deepseekServableModels 使用同步自上游 v0.2.5 的默认模型快照；管理员显式映射/白名单可扩展。

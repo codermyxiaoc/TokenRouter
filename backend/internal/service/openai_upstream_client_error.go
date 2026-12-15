@@ -23,6 +23,17 @@ func isOpenAIDeterministicClientError(statusCode int, shouldFailover bool) bool 
 // writeOpenAIUpstreamClientError 以 OpenAI 错误信封回写确定性客户端错误。
 // message 已由调用方完成身份脱敏和敏感查询参数清洗；这里只保留诊断必需字段，
 // 不直接透传上游完整正文，避免把扩展字段或内部调试信息暴露给客户端。
+// writeOpenAIContextLengthExceededError 将上下文过长错误按 Responses 协议返回，以便客户端压缩历史。
+func writeOpenAIContextLengthExceededError(c *gin.Context, statusCode int, message string) {
+	c.JSON(statusCode, gin.H{
+		"error": gin.H{
+			"type":    "invalid_request_error",
+			"code":    "context_length_exceeded",
+			"message": message,
+		},
+	})
+}
+
 func writeOpenAIUpstreamClientError(c *gin.Context, statusCode int, body []byte, upstreamMsg string) {
 	errorPayload := gin.H{"type": openAIUpstreamClientErrorFallbackType}
 	if errType := strings.TrimSpace(gjson.GetBytes(body, "error.type").String()); errType != "" {

@@ -16,7 +16,8 @@ const (
 	openAIWSUpstreamMessageLimitTTL = 24 * time.Hour
 	// 为转发前的字段补充和编码预留空间。
 	openAIWSUpstreamMessageLimitMargin int64 = 1024 * 1024
-	// 拒绝明显不合理的上限。
+	// 限制握手提示影响自动桥接的范围，管理员仍可显式设置更小的本地阈值。
+	openAIWSUpstreamMessageLimitMin int64 = 64 << 10
 	openAIWSUpstreamMessageLimitMax int64 = 1 << 30
 )
 
@@ -52,7 +53,7 @@ func parseOpenAIWSMaxMessageBytes(headers http.Header) (int64, bool) {
 		return 0, false
 	}
 	value, err := strconv.ParseInt(raw, 10, 64)
-	if err != nil || value <= 0 || value > openAIWSUpstreamMessageLimitMax {
+	if err != nil || value < openAIWSUpstreamMessageLimitMin || value > openAIWSUpstreamMessageLimitMax {
 		return 0, false
 	}
 	return value, true
@@ -100,9 +101,13 @@ func (s *OpenAIGatewayService) openAIWSHTTPBridgeThreshold(account *Account) (in
 	upstream := int64(0)
 	if account != nil {
 		if limit, ok := openAIWSUpstreamMessageLimits.lookup(account.ID, time.Now()); ok {
-			upstream = limit - openAIWSUpstreamMessageLimitMargin
-			if upstream <= 0 {
-				upstream = limit
+			upstream = limit
+			if limit > openAIWSUpstreamMessageLimitMargin {
+				// 略高于预留量的声明也不能把桥接阈值压到几个字节。
+				upstream = limit - openAIWSUpstreamMessageLimitMargin
+				if upstream < openAIWSUpstreamMessageLimitMin {
+					upstream = openAIWSUpstreamMessageLimitMin
+				}
 			}
 		}
 	}

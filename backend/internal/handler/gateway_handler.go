@@ -211,6 +211,11 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 	if !h.checkClaudeCodeVersion(c) {
 		return
 	}
+	if !h.allowsMessagesFallback(c, apiKey) {
+		service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalPolicyDenied)
+		h.errorResponse(c, http.StatusForbidden, "permission_error", service.ErrClaudeCodeOnly.Error())
+		return
+	}
 
 	// 在请求上下文中记录 thinking 状态，供 Antigravity 最终模型 key 推导/模型维度限流使用
 	c.Request = c.Request.WithContext(service.WithThinkingEnabled(c.Request.Context(), parsedReq.ThinkingEnabled, h.metadataBridgeEnabled()))
@@ -1034,12 +1039,12 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 							_ = h.antigravityGatewayService.WriteMappedClaudeError(c, account, promptTooLongErr.StatusCode, promptTooLongErr.RequestID, promptTooLongErr.Body)
 							return
 						}
-						if fallbackGroup.Platform != service.PlatformAnthropic ||
+						if fallbackGroup == nil || fallbackGroup.ID != *fallbackGroupID ||
+							!service.CanUseGatewayFallbackGroup(apiKey, currentSubscription, fallbackGroup) ||
+							!fallbackGroup.AllowsClientProtocol(service.GroupClientProtocolAnthropicMessages) ||
+							fallbackGroup.Platform != service.PlatformAnthropic ||
 							fallbackGroup.FallbackGroupIDOnInvalidRequest != nil {
-							reqLog.Warn("gateway.fallback_group_invalid",
-								zap.Int64("fallback_group_id", fallbackGroup.ID),
-								zap.String("fallback_platform", fallbackGroup.Platform),
-							)
+							reqLog.Warn("gateway.fallback_group_invalid", zap.Int64("fallback_group_id", *fallbackGroupID))
 							_ = h.antigravityGatewayService.WriteMappedClaudeError(c, account, promptTooLongErr.StatusCode, promptTooLongErr.RequestID, promptTooLongErr.Body)
 							return
 						}
@@ -1049,6 +1054,14 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 							// 指定订阅的回退分组必须继续使用同一订阅，由资格检查再次验证套餐分组范围。
 							fallbackSubscription = currentSubscription
 						}
+						// 无效请求会真正切换分组；若新组也要求 Claude Code，按新组的授权链重新检查。
+						ctx := context.WithValue(c.Request.Context(), ctxkey.ForcePlatform, "")
+						ctx = context.WithValue(ctx, ctxkey.Group, fallbackGroup)
+						c.Request = c.Request.WithContext(ctx)
+						if !h.allowsMessagesFallback(c, fallbackAPIKey) {
+							_ = h.antigravityGatewayService.WriteMappedClaudeError(c, account, promptTooLongErr.StatusCode, promptTooLongErr.RequestID, promptTooLongErr.Body)
+							return
+						}
 						if err := h.billingCacheService.CheckBillingEligibility(c.Request.Context(), fallbackAPIKey.User, fallbackAPIKey, fallbackGroup, fallbackSubscription, service.PlatformFromAPIKey(fallbackAPIKey)); err != nil {
 							status, code, message, retryAfter := billingErrorDetails(err)
 							if retryAfter > 0 {
@@ -1057,11 +1070,6 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 							h.handleStreamingAwareError(c, status, code, message, streamStarted)
 							return
 						}
-						// 兜底重试按"直接请求兜底分组"处理：清除强制平台，允许按分组平台调度
-						ctx := context.WithValue(c.Request.Context(), ctxkey.ForcePlatform, "")
-						// 后续转发和用量计算必须读取兜底分组，而不是中间件写入的原分组。
-						ctx = context.WithValue(ctx, ctxkey.Group, fallbackGroup)
-						c.Request = c.Request.WithContext(ctx)
 						currentAPIKey = fallbackAPIKey
 						pendingModeration = pendingModeration.ForGroup(fallbackGroup)
 						currentSubscription = fallbackSubscription
@@ -2381,6 +2389,11 @@ func (h *GatewayHandler) CountTokens(c *gin.Context) {
 		c.Request = c.Request.WithContext(ctx)
 	}
 	SetClaudeCodeClientContext(c, body, parsedReq)
+	if !h.allowsMessagesFallback(c, apiKey) {
+		service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalPolicyDenied)
+		h.errorResponse(c, http.StatusForbidden, "permission_error", service.ErrClaudeCodeOnly.Error())
+		return
+	}
 	reqLog = reqLog.With(zap.String("model", parsedReq.Model), zap.Bool("stream", parsedReq.Stream))
 	// 在请求上下文中记录 thinking 状态，供 Antigravity 最终模型 key 推导/模型维度限流使用
 	c.Request = c.Request.WithContext(service.WithThinkingEnabled(c.Request.Context(), parsedReq.ThinkingEnabled, h.metadataBridgeEnabled()))

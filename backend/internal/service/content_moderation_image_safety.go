@@ -85,6 +85,8 @@ type ImageSafetyRecordInput struct {
 	RequestID         string
 	UserID            int64
 	UserEmail         string
+	BillingUserID     int64
+	TeamID            *int64
 	APIKeyID          int64
 	APIKeyName        string
 	GroupID           *int64
@@ -108,6 +110,15 @@ type ImageSafetyRecordInput struct {
 // group/model scope 约束，不受内容审核 Enabled/Mode/sample 约束（与
 // cyber_policy 记录一致）。
 func (s *ContentModerationService) RecordImageSafetyEvent(ctx context.Context, in ImageSafetyRecordInput) {
+	s.recordImageSafetyEvent(ctx, in, false)
+}
+
+// EnqueueImageSafetyEvent 与普通审核共用日志队列，容量不足时由队列记录丢弃次数。
+func (s *ContentModerationService) EnqueueImageSafetyEvent(ctx context.Context, in ImageSafetyRecordInput) {
+	s.recordImageSafetyEvent(ctx, in, true)
+}
+
+func (s *ContentModerationService) recordImageSafetyEvent(ctx context.Context, in ImageSafetyRecordInput, async bool) {
 	if s == nil || s.repo == nil {
 		return
 	}
@@ -126,6 +137,10 @@ func (s *ContentModerationService) RecordImageSafetyEvent(ctx context.Context, i
 	if in.UserID > 0 {
 		userID = &in.UserID
 	}
+	var payerID *int64
+	if in.BillingUserID > 0 {
+		payerID = &in.BillingUserID
+	}
 	var apiKeyID *int64
 	if in.APIKeyID > 0 {
 		apiKeyID = &in.APIKeyID
@@ -138,6 +153,8 @@ func (s *ContentModerationService) RecordImageSafetyEvent(ctx context.Context, i
 		RequestID:       in.RequestID,
 		UserID:          userID,
 		UserEmail:       in.UserEmail,
+		BillingUserID:   payerID,
+		TeamID:          cloneInt64Ptr(in.TeamID),
 		APIKeyID:        apiKeyID,
 		APIKeyName:      in.APIKeyName,
 		GroupID:         cloneInt64Ptr(in.GroupID),
@@ -153,6 +170,10 @@ func (s *ContentModerationService) RecordImageSafetyEvent(ctx context.Context, i
 		InputExcerpt:    trimRunes(redactContentModerationSecrets(strings.TrimSpace(in.Prompt)), maxModerationExcerptRunes),
 		Error:           trimRunes(redactContentModerationSecrets(formatImageSafetyUpstreamDetail(in)), maxModerationExcerptRunes*4),
 		CreatedAt:       time.Now(),
+	}
+	if async {
+		s.enqueueRecord(ContentModerationCheckInput{UserID: in.UserID, Endpoint: in.Endpoint}, runtimeSnapshot.config, log, "", false, false)
+		return
 	}
 	if err := s.repo.CreateLog(ctx, log); err != nil {
 		slog.Warn("content_moderation.image_safety_create_log_failed", "user_id", in.UserID, "endpoint", in.Endpoint, "error", err)

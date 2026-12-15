@@ -36,12 +36,12 @@ func antigravity429RetryAt(statusCode int, headers http.Header, body []byte) tim
 	}
 	if bodyReset := ParseGeminiRateLimitResetTime(body); bodyReset != nil {
 		if bodyDeadline := time.Unix(*bodyReset, 0); bodyDeadline.After(*retryAt) {
-			return bodyDeadline
+			return capRetryDeadline(now, bodyDeadline)
 		}
 	}
 	// 模型冷却按秒保存，向上取整避免实际等待不足。
 	if retryAt.Nanosecond() != 0 {
-		return retryAt.Truncate(time.Second).Add(time.Second)
+		return capRetryDeadline(now, retryAt.Truncate(time.Second).Add(time.Second))
 	}
 	return *retryAt
 }

@@ -348,7 +348,7 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 				// 统一图片尝试策略可能提前返回；只在确定的安全拒绝时记录一次。
 				var refusal *service.OpenAIImagesUpstreamError
 				if errors.As(err, &refusal) {
-					h.recordOpenAIImagesSafetyRefusal(c, apiKey, account, requestModel, parsed.Prompt, refusal)
+					h.recordOpenAIImagesSafetyRefusal(c, apiKey, subject, account, requestModel, parsed.Prompt, refusal)
 				}
 				if service.ImageAttemptHasPolicy(requestCtx) {
 					if h.retryImageOnDifferentAccount(c, requestCtx, account, finalImageModel, imageOperation, err, writerSizeBeforeForward) {

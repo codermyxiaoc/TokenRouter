@@ -60,7 +60,7 @@ func newOpenAIWSLocalRoutingRejectedError(model string, err error) error {
 
 // 本地模型拒绝、历史预算耗尽与会话抢占都不反映账号健康状态。
 func shouldReportOpenAIWSProxyAccountFailure(err error) bool {
-	if err == nil || errors.Is(err, errOpenAIWSLocalRoutingRejected) ||
+	if err == nil || errors.Is(err, errOpenAIWSLocalRoutingRejected) || errors.Is(err, errOpenAIWSTurnAdmission) ||
 		errors.Is(err, service.ErrResponsesWSBridgeHistoryLimit) || service.IsOpenAIWSSessionPreemptedError(err) {
 		return false
 	}
@@ -2770,7 +2770,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		return
 	}
 
-	// 长连接每轮获取槽位后复核简易模式密钥窗口，标准模式不重复增加 RPM。
+	// 账号准备和重试阶段只复核简易模式密钥窗口。标准模式在每个新轮次内计一次 RPM。
 	checkSimpleModeTurnBilling := func() error {
 		if h.cfg == nil || h.cfg.RunMode != config.RunModeSimple || !h.cfg.SimpleModeKeyRateLimitEnabled {
 			return nil
@@ -2854,7 +2854,8 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 	}
 
 	// HTTP 桥重放把失败轮提升为新连接的首轮，必须沿用已冻结的分组价卡和本轮定价时刻。
-	var replayBillingKey *service.APIKey
+	firstBilling := openAIWSTurnBillingSnapshot{key: apiKey, subscription: subscription}
+	aclIP := ip.GetSecurityClientIP(c, h.cfg != nil && h.cfg.TrustForwardedIPForAPIKeyACL())
 	for {
 		if ctx.Err() != nil {
 			return
@@ -3073,10 +3074,16 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 					model = clientReqModel
 				}
 				_, model = apiKeyModelRedirectContext(ctx, apiKey, model)
-				setOpenAICyberWarningRequestSnapshot(c, service.ContentModerationProtocolOpenAIResponses, payload)
-				setCyberPromptExcerpt(turn, currentOpenAICyberWarningPromptExcerpt(c), currentOpenAICyberWarningSnapshot(c))
+				// 会话更新可能与当前轮输出交错，单独审核且不覆盖生成请求的留证与重放快照。
+				contextInput := service.IsOpenAIWSContextInput(payload)
+				if !contextInput {
+					setOpenAICyberWarningRequestSnapshot(c, service.ContentModerationProtocolOpenAIResponses, payload)
+					setCyberPromptExcerpt(turn, currentOpenAICyberWarningPromptExcerpt(c), currentOpenAICyberWarningSnapshot(c))
+				}
 				turnModeration, decision := prepareContentModeration(c, reqLog, h.contentModerationService, apiKey, subject, service.ContentModerationProtocolOpenAIResponses, model, payload)
-				currentTurnModeration.Store(turnModeration)
+				if !contextInput {
+					currentTurnModeration.Store(turnModeration)
+				}
 				if turnModeration != nil {
 					decision = turnModeration.Blocked(ctx, account.ID)
 				}
@@ -3106,8 +3113,6 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				if turn == 1 {
 					return nil
 				}
-				// 同一连接的后续轮次采用最新分组定价，原连接与在途轮次保持各自快照。
-				turnBillingAPIKeys.begin(ctx, h.apiKeyService, turn, apiKey)
 				// 防御式清理：避免异常路径下旧槽位覆盖导致泄漏。
 				releaseTurnSlots()
 				// 非首轮 turn 需要重新抢占并发槽位，避免长连接空闲占槽。
@@ -3133,7 +3138,23 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				}
 				currentUserRelease = wrapReleaseOnDone(ctx, userReleaseFunc)
 				currentAccountRelease = wrapReleaseOnDone(ctx, accountReleaseFunc)
-				return checkSimpleModeTurnBilling()
+				// 在等待槽位后、发送本轮请求前复核。拒绝只针对客户端，不让账号背负上游故障。
+				if h.billingCacheService.IsSimpleMode() {
+					turnKey := apiKey
+					if h.apiKeyService != nil {
+						turnKey = refreshOpenAIWSTurnBillingAPIKey(ctx, h.apiKeyService, apiKey)
+					}
+					turnBillingAPIKeys.set(turn, openAIWSTurnBillingSnapshot{key: turnKey, subscription: subscription})
+					return checkSimpleModeTurnBilling()
+				}
+				snapshot, err := h.admitOpenAIWSTurn(ctx, apiKey, aclIP, service.QuotaPlatform(ctx, apiKey))
+				if err != nil {
+					releaseTurnSlots()
+					service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalPolicyDenied)
+					return err
+				}
+				turnBillingAPIKeys.set(turn, snapshot)
+				return nil
 			},
 			OnUpstreamError: func(turn int, originalModel string, statusCode int, responseBody []byte, warningText string) {
 				model := strings.TrimSpace(originalModel)
@@ -3144,13 +3165,12 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			},
 			AfterTurn: func(capture service.OpenAIWSTurnCapture) {
 				turn := capture.Turn
-				turnBillingAPIKey := turnBillingAPIKeys.forTurn(turn, apiKey)
-				if turn == 1 && replayBillingKey != nil {
-					turnBillingAPIKey = replayBillingKey
+				turnBilling := turnBillingAPIKeys.forTurn(turn, firstBilling)
+				if turn == 1 {
 					capture.StartedAt = firstTurnStartedAt
 				} else if turn > 1 && capture.PayloadSource == "http_bridge" && capture.Err != nil {
 					// 只有 HTTP 桥同步回调后才可能返回可重放的后续轮。此处只保存快照，重放资格由服务层判定。
-					replayBillingKey = turnBillingAPIKey
+					firstBilling = turnBilling
 					firstTurnStartedAt = capture.StartedAt
 				}
 				result := capture.Result
@@ -3169,9 +3189,9 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				}
 				cyberPolicyHandled := h.recordCyberPolicyIfMarked(
 					c,
-					apiKey,
+					turnBilling.key,
 					account,
-					subscription,
+					turnBilling.subscription,
 					turnModel,
 					turnErr != nil,
 					turnRequestBodyForCyber,
@@ -3220,10 +3240,10 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 					taskCtx = service.PropagateAPIKeyModelRedirectTrace(taskCtx, turnCtx)
 					if err := h.gatewayService.RecordUsage(taskCtx, &service.OpenAIRecordUsageInput{
 						Result:             result,
-						APIKey:             turnBillingAPIKey,
-						User:               apiKey.User,
+						APIKey:             turnBilling.key,
+						User:               turnBilling.key.User,
 						Account:            account,
-						Subscription:       subscription,
+						Subscription:       turnBilling.subscription,
 						InboundEndpoint:    inboundEndpoint,
 						UpstreamEndpoint:   upstreamEndpoint,
 						UserAgent:          userAgent,

@@ -243,7 +243,7 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 				Concurrency: apiKey.User.Concurrency,
 			})
 			c.Set(string(ContextKeyUserRole), apiKey.User.Role)
-			setGroupContext(c, apiKey.Group)
+			setGroupContext(c, apiKeyService, apiKey)
 			_ = apiKeyService.TouchLastUsed(c.Request.Context(), apiKey.ID)
 			c.Next()
 			return
@@ -350,7 +350,7 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 			Concurrency: apiKey.User.Concurrency,
 		})
 		c.Set(string(ContextKeyUserRole), apiKey.User.Role)
-		setGroupContext(c, apiKey.Group)
+		setGroupContext(c, apiKeyService, apiKey)
 		_ = apiKeyService.TouchLastUsed(c.Request.Context(), apiKey.ID)
 
 		c.Next()
@@ -559,7 +559,13 @@ func GetSubscriptionFromContext(c *gin.Context) (*service.UserSubscription, bool
 	return subscription, ok
 }
 
-func setGroupContext(c *gin.Context, group *service.Group) {
+func setGroupContext(c *gin.Context, keys *service.APIKeyService, key *service.APIKey) {
+	group := key.Group
+	if group != nil && group.ClaudeCodeOnly && group.FallbackGroupID != nil {
+		// 认证上下文保留用户权限和套餐范围，后续调度不可仅凭 fallback_group_id 选组。
+		subscription, _ := GetSubscriptionFromContext(c)
+		c.Request = c.Request.WithContext(keys.WithGatewayFallbackAccess(c.Request.Context(), key, subscription))
+	}
 	if !service.IsGroupContextValid(group) {
 		return
 	}

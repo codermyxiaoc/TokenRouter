@@ -29,6 +29,9 @@ type wsTurnMutableKeyRepo struct {
 func (r *wsTurnMutableKeyRepo) GetByKeyForAuth(context.Context, string) (*service.APIKey, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.key == nil {
+		return nil, service.ErrAPIKeyNotFound
+	}
 	copy := *r.key
 	return &copy, nil
 }

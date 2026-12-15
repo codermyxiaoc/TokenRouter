@@ -99,17 +99,17 @@ func TestRefreshOpenAIWSTurnBillingAPIKey(t *testing.T) {
 }
 
 func TestOpenAIWSTurnBillingAPIKeysKeepPreviousTurnUntilItIsRecorded(t *testing.T) {
-	conn := &service.APIKey{ID: 1}
-	turn2 := &service.APIKey{ID: 2}
-	turn3 := &service.APIKey{ID: 3}
+	conn := openAIWSTurnBillingSnapshot{key: &service.APIKey{ID: 1}}
+	turn2 := openAIWSTurnBillingSnapshot{key: &service.APIKey{ID: 2}, subscription: &service.UserSubscription{ID: 22}}
+	turn3 := openAIWSTurnBillingSnapshot{key: &service.APIKey{ID: 3}, subscription: &service.UserSubscription{ID: 33}}
 	var keys openAIWSTurnBillingAPIKeys
-	require.Same(t, conn, keys.forTurn(1, conn), "a turn without BeforeTurn bills with the connection snapshot")
+	require.Equal(t, conn, keys.forTurn(1, conn), "a turn without BeforeTurn bills with the connection snapshot")
 	keys.set(2, turn2)
 	keys.set(3, turn3) // 第三轮开始时，第二轮的用量尚未提交。
-	require.Same(t, turn2, keys.forTurn(2, conn))
-	require.Same(t, turn3, keys.forTurn(3, conn))
+	require.Equal(t, turn2, keys.forTurn(2, conn))
+	require.Equal(t, turn3, keys.forTurn(3, conn))
 	keys.set(4, conn)
-	require.Same(t, conn, keys.forTurn(2, conn), "only the current and previous turn are kept")
+	require.Equal(t, conn, keys.forTurn(2, conn), "only the current and previous turn are kept")
 	require.Len(t, keys.keys, 2)
 }
 

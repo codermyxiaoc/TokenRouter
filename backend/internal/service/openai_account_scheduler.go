@@ -1941,6 +1941,12 @@ func (s *OpenAIGatewayService) resolveOpenAISchedulerGroup(ctx context.Context, 
 	if forcePlatform, ok := ctx.Value(ctxkey.ForcePlatform).(string); ok && strings.TrimSpace(forcePlatform) != "" {
 		return ctx, groupID, nil
 	}
+	if chain, err := GatewayFallbackChain(ctx, groupID); err != nil {
+		return ctx, nil, err
+	} else if len(chain) > 0 {
+		target := chain[len(chain)-1]
+		return context.WithValue(ctx, ctxkey.Group, target), &target.ID, nil
+	}
 
 	currentID := *groupID
 	visited := map[int64]struct{}{}
@@ -1959,6 +1965,10 @@ func (s *OpenAIGatewayService) resolveOpenAISchedulerGroup(ctx context.Context, 
 				return ctx, nil, err
 			}
 			group = resolved
+		}
+		// 降级目标无法查证时不得直接使用目标 ID 取得账号。
+		if currentID != *groupID && !allowInternalFallback(ctx, group) {
+			return ctx, nil, ErrClaudeCodeOnly
 		}
 		if group == nil {
 			// 没有可用分组快照时保持已有选择语义；高级模式也会安全回退到基础路径。

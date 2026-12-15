@@ -139,6 +139,80 @@ func newOpenAIWSPassthroughHandlerHarness(t *testing.T, upstreamURL string, sett
 	}
 }
 
+// 使用本地上游确认控制帧与正常输入可通过，命中本地审核的会话输入在转发前被拒绝。
+func TestOpenAIResponsesWebSocketV2PassthroughContextModeration(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, tc := range []struct{ name, frame, model string }{
+		{"消息", `{"type":"conversation.item.create","item":{"type":"message","role":"user","content":[{"type":"input_text","text":"deny-test"}]}}`, "gpt-5.1"},
+		{"会话指令", `{"type":"session.update","session":{"model":"gpt-5.4","instructions":"deny-test"}}`, "gpt-5.4"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			received := make(chan string, 4)
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				defer close(received)
+				conn, err := coderws.Accept(w, r, nil)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				defer conn.CloseNow()
+				for {
+					_, frame, err := conn.Read(ctx)
+					if err != nil {
+						return
+					}
+					kind := gjson.GetBytes(frame, "type").String()
+					received <- kind
+					if kind == "response.create" {
+						if err := conn.Write(ctx, coderws.MessageText, []byte(`{"type":"response.completed","response":{"id":"resp_ok","model":"gpt-5.1","usage":{"input_tokens":1,"output_tokens":1}}}`)); err != nil {
+							t.Error(err)
+							return
+						}
+					}
+				}
+			}))
+			defer upstream.Close()
+			h := newOpenAIWSPassthroughHandlerHarness(t, upstream.URL, map[string]string{
+				service.SettingKeyContentModerationConfig: `{"enabled":true,"all_groups":true,"mode":"pre_block","blocked_keywords":["deny-test"],"keyword_blocking_mode":"keyword_only","account_exclusion_enabled":true,"excluded_account_ids":[4]}`,
+			})
+			defer h.handler.contentModerationService.Stop()
+			defer h.handler.billingCacheService.Stop()
+			defer h.clientConn.CloseNow()
+			send := func(frame string) {
+				t.Helper()
+				require.NoError(t, h.clientConn.Write(ctx, coderws.MessageText, []byte(frame)))
+			}
+			send(`{"type":"response.create","model":"gpt-5.1","input":"hello"}`)
+			_, result, err := h.clientConn.Read(ctx)
+			require.NoError(t, err)
+			require.Equal(t, "response.completed", gjson.GetBytes(result, "type").String())
+			send(`{"type":"session.update","session":{"model":"gpt-5.1"}}`)
+			send(`{"type":"conversation.item.create","item":{"type":"message","role":"user","content":"hello"}}`)
+			send(tc.frame)
+			_, event, err := h.clientConn.Read(ctx)
+			require.NoError(t, err)
+			require.Equal(t, "evt_content_moderation_blocked", gjson.GetBytes(event, "event_id").String())
+			_, _, err = h.clientConn.Read(ctx)
+			require.Equal(t, coderws.StatusPolicyViolation, coderws.CloseStatus(err))
+			var frames []string
+			for kind := range received {
+				frames = append(frames, kind)
+			}
+			require.Equal(t, []string{"response.create", "session.update", "conversation.item.create"}, frames)
+			require.Eventually(t, func() bool {
+				for _, log := range h.moderationRepo.logSnapshot() {
+					if log.Action == service.ContentModerationActionKeywordBlock && log.Model == tc.model {
+						return true
+					}
+				}
+				return false
+			}, time.Second, 10*time.Millisecond)
+		})
+	}
+}
+
 func TestOpenAIResponsesWebSocketV2PassthroughCyberMarkIsConsumedAfterTurn(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 

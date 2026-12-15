@@ -15,6 +15,32 @@ import (
 // 限制客户端等待提示的默认秒数。
 const defaultRetryAfterMaxSeconds = 300
 
+// 外部重试提示最多让模型停调一天，平台明确的周配额等独立窗口仍按各自规则处理。
+const maxRetryAfterCooldown = 24 * time.Hour
+
+// 先排除非有限数和非正数，再按原始单位限幅，最后转换成纳秒，避免转换时溢出。
+func boundedRetryDuration(raw string, unit, limit time.Duration) time.Duration {
+	value, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
+	if err != nil || math.IsNaN(value) || math.IsInf(value, 0) || value <= 0 {
+		return 0
+	}
+	nanos := value * float64(unit)
+	if nanos >= float64(limit) {
+		return limit
+	}
+	if nanos < 1 {
+		return time.Nanosecond
+	}
+	return time.Duration(nanos)
+}
+
+func capRetryDeadline(now, deadline time.Time) time.Time {
+	if latest := now.Add(maxRetryAfterCooldown); deadline.After(latest) {
+		return latest
+	}
+	return deadline
+}
+
 // 配置缺失或非正数时采用默认上限。
 func DownstreamRetryAfterMaxSeconds(cfg *config.Config) int {
 	if cfg != nil && cfg.Gateway.RetryAfterMaxSeconds > 0 {
@@ -40,14 +66,7 @@ func UpstreamRateLimitRetryAfterSeconds(statusCode int, headers http.Header, bod
 	if maxSeconds <= 0 {
 		maxSeconds = defaultRetryAfterMaxSeconds
 	}
-	seconds := int(math.Ceil(delay.Seconds()))
-	if seconds < 1 {
-		seconds = 1
-	}
-	if seconds > maxSeconds {
-		seconds = maxSeconds
-	}
-	return seconds, true
+	return ceilRetryAfterSeconds(delay, maxSeconds), true
 }
 
 // 将明确的上游限流时间转换成下游响应头。
@@ -84,14 +103,15 @@ func parseUpstreamRetryAfterDelay(headers http.Header, body []byte) (time.Durati
 		if raw == "" {
 			continue
 		}
+		unit := time.Second
 		if value.milliseconds {
-			if millis, err := strconv.ParseFloat(raw, 64); err == nil && millis > 0 {
-				return time.Duration(millis * float64(time.Millisecond)), true
-			}
-			continue
+			unit = time.Millisecond
 		}
-		if seconds, err := strconv.ParseFloat(raw, 64); err == nil && seconds > 0 {
-			return time.Duration(seconds * float64(time.Second)), true
+		if delay := boundedRetryDuration(raw, unit, math.MaxInt64); delay > 0 {
+			return delay, true
+		}
+		if value.milliseconds {
+			continue
 		}
 		if resetAt, err := http.ParseTime(raw); err == nil {
 			if delay := time.Until(resetAt); delay > 0 {
@@ -110,12 +130,5 @@ func ceilRetryAfterSeconds(delay time.Duration, maxSeconds int) int {
 	if maxSeconds <= 0 {
 		maxSeconds = defaultRetryAfterMaxSeconds
 	}
-	seconds := int(math.Ceil(delay.Seconds()))
-	if seconds < 1 {
-		seconds = 1
-	}
-	if seconds > maxSeconds {
-		seconds = maxSeconds
-	}
-	return seconds
+	return int(min(math.Ceil(delay.Seconds()), float64(maxSeconds)))
 }

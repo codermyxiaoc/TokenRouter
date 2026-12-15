@@ -195,6 +195,7 @@ func TestSmartRoutingReplayPolicyLocalErrorsDoNotCool(t *testing.T) {
 		localPolicy bool
 	}{
 		{"local_bad_request", http.StatusBadRequest, false, false},
+		{"local_reasoning_after_upstream", http.StatusBadRequest, true, false},
 		{"local_rate_limit", http.StatusTooManyRequests, false, false},
 		{"policy_after_upstream_failure", http.StatusTooManyRequests, true, true},
 	}
@@ -209,6 +210,9 @@ func TestSmartRoutingReplayPolicyLocalErrorsDoNotCool(t *testing.T) {
 				visits = append(visits, *selected.GroupID)
 				if tt.upstream {
 					service.SetOpsUpstreamError(c, http.StatusServiceUnavailable, "previous upstream failure", "")
+				}
+				if tt.name == "local_reasoning_after_upstream" {
+					service.MarkOpsRequestScopedError(c, "invalid_request_error")
 				}
 				if tt.localPolicy {
 					service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalPolicyDenied)

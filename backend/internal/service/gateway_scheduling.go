@@ -1124,6 +1124,12 @@ func (s *GatewayService) resolveGatewayGroup(ctx context.Context, groupID *int64
 	if groupID == nil {
 		return nil, nil, nil
 	}
+	if chain, err := GatewayFallbackChain(ctx, groupID); err != nil {
+		return nil, nil, err
+	} else if len(chain) > 0 {
+		target := chain[len(chain)-1]
+		return target, &target.ID, nil
+	}
 
 	currentID := *groupID
 	visited := map[int64]struct{}{}
@@ -1136,6 +1142,10 @@ func (s *GatewayService) resolveGatewayGroup(ctx context.Context, groupID *int64
 		group, err := s.resolveGroupByID(ctx, currentID)
 		if err != nil {
 			return nil, nil, err
+		}
+		// 无认证主体的内部调度不能借用专属或停用组，真实网关请求必须走上面的授权链。
+		if group == nil || (currentID != *groupID && !allowInternalFallback(ctx, group)) {
+			return nil, nil, ErrClaudeCodeOnly
 		}
 
 		if !group.ClaudeCodeOnly || IsClaudeCodeClient(ctx) {

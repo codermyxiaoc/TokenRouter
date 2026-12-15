@@ -63,7 +63,7 @@ OpenAI 隐私设置和 `chatgpt.com` 账号/套餐检查使用独立的 Firefox 
 
 ## Header 与凭据边界
 
-仅 API Key 账号支持管理员在覆写值中配置 `{{user_id}}`、`{{api_key_id}}`、`{{group_id}}` 或 `{{request_id}}`。这些变量会向指定上游披露对应标识，配置前需确认接收方。认证上下文缺失、变量无值或不允许解析时，整条头都不发送，同时移除客户端提供的同名头。请求 ID 会限制长度和字符范围，连接级握手不使用请求 ID。WebSocket 复用还要匹配上报身份，运维记录会遮蔽模板中的固定文字。
+仅 API Key 账号支持管理员在覆写值中配置 `{{user_id}}`、`{{api_key_id}}`、`{{group_id}}` 或 `{{request_id}}`。`{{group_id}}` 表示认证时 Key 绑定的分组，借用备用账号池或请求内临时切组时不覆盖这个身份，排查实际执行路径应核对调度记录。这些变量会向指定上游披露对应标识，配置前需确认接收方。认证上下文缺失、变量无值或不允许解析时，整条头都不发送，同时移除客户端提供的同名头。请求 ID 会限制长度和字符范围，连接级握手不使用请求 ID。WebSocket 复用还要匹配上报身份，运维记录会遮蔽模板中的固定文字。
 
 Header override 只对 Anthropic/OpenAI/Kimi/Zhipu/DeepSeek/MiniMax 的 API Key 账号，以及 Grok 的 API Key/OAuth 账号生效。保存时会规范化名称和值并拒绝重复或非法条目，读取旧数据时还会再次过滤。Authorization、API Key、Proxy-Authorization、Host、Cookie、会话隔离头、hop-by-hop 和 transport 控制头都在禁止名单中，不能通过账号字段覆盖。OpenAI 的 `x-codex-routing-hint` 也属于网关自有控制头：出站构造会先删除调用方与账号覆盖提供的所有大小写变体，再仅为 OAuth 请求按最终模型和有效服务层级生成，API Key 路径不得透传。
 

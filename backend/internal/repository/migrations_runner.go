@@ -262,6 +262,14 @@ func applyMigrationsFS(ctx context.Context, db *sql.DB, fsys fs.FS) error {
 			return fmt.Errorf("begin migration %s: %w", name, err)
 		}
 
+		// 334 给繁忙的用量表添加可空列。只限制这次迁移的锁等待，保持原 SQL 校验和与连接设置。
+		if name == "334_usage_logs_upstream_response_model.sql" {
+			if _, err := tx.ExecContext(ctx, `SET LOCAL lock_timeout = '5s'`); err != nil {
+				_ = tx.Rollback()
+				return fmt.Errorf("set lock timeout for migration %s: %w", name, err)
+			}
+		}
+
 		// 执行迁移 SQL
 		if _, err := tx.ExecContext(ctx, content); err != nil {
 			_ = tx.Rollback()

@@ -1233,13 +1233,19 @@ func (s *ContentModerationService) prepareCheck(ctx context.Context, input Conte
 			"protocol", input.Protocol)
 		return nil, allow, nil
 	}
+	// 借用账号池时保留原分组的审核范围；仅目标组受审时按已核准的目标归属审核。
+	input = runtimeSnapshot.withGatewayModerationGroup(ctx, input)
+	if canDefer && input.AccountID == 0 && input.FallbackGroupID != nil && *input.FallbackGroupID > 0 &&
+		!runtimeSnapshot.includesGroup(input.GroupID) && runtimeSnapshot.includesModel(input.Model) {
+		// 无效请求的兜底在上游响应后才决定。即使未配置账号豁免，也须保留原始载荷供切组后复查。
+		return newContentModerationAccountCheck(s, runtimeSnapshot, input), nil, nil
+	}
 	if compiled := runtimeSnapshot.compiled; compiled != nil && len(compiled.excludedAccounts) > 0 {
 		if _, excluded := compiled.excludedAccounts[input.AccountID]; excluded {
 			return nil, allow, nil
 		}
 		// 只有明确承诺在真正选号后复查的入口才允许暂缓。普通 Check 未知账号时仍须审核。
-		if canDefer && input.AccountID == 0 && runtimeSnapshot.includesModel(input.Model) &&
-			(runtimeSnapshot.includesGroup(input.GroupID) || runtimeSnapshot.includesGroup(input.FallbackGroupID)) {
+		if canDefer && input.AccountID == 0 && runtimeSnapshot.includesModel(input.Model) && runtimeSnapshot.includesGroup(input.GroupID) {
 			return newContentModerationAccountCheck(s, runtimeSnapshot, input), nil, nil
 		}
 	}

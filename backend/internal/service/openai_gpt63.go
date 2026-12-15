@@ -22,7 +22,8 @@ func limitGPT63Persistent(body []byte, model, maxEffort, overLimit string) ([]by
 	deny := NormalizeMaxReasoningEffortOverLimit(overLimit) == ReasoningEffortOverLimitDeny
 	maxEffort = NormalizeMaxReasoningEffort(maxEffort)
 	paths := []string{"reasoning.effort", "reasoning_effort", "output_config.effort"}
-	if _, index := latestResponsesInputEffort(body); index >= 0 {
+	_, index := latestResponsesInputEffort(body)
+	if index >= 0 {
 		paths = append(paths, fmt.Sprintf("input.%d.reasoning.effort", index))
 	}
 	for _, path := range paths {
@@ -38,23 +39,46 @@ func limitGPT63Persistent(body []byte, model, maxEffort, overLimit string) ([]by
 			return nil, err
 		}
 	}
-	if !gjson.GetBytes(body, "reasoning.experimental.persistent").IsObject() {
-		return body, nil
+	// 输入数组只处理本轮生效的配置。后续已有明确档位时，不改写早先的历史记录。
+	roots := []string{"reasoning"}
+	if input := gjson.GetBytes(body, "input"); input.IsArray() {
+		current := -1
+		input.ForEach(func(k, item gjson.Result) bool {
+			if int(k.Int()) >= index && item.Get("type").Str == responsesConfigurationUpdate &&
+				item.Get("reasoning.experimental.persistent").IsObject() {
+				current = int(k.Int())
+			}
+			return true
+		})
+		if current >= 0 {
+			roots = append(roots, fmt.Sprintf("input.%d.reasoning", current))
+		}
 	}
-	if deny {
-		return nil, &ReasoningEffortOverLimitError{Requested: "persistent", Max: maxEffort}
-	}
-	body, err := sjson.DeleteBytes(body, "reasoning.experimental.persistent")
-	if err != nil {
-		return nil, err
-	}
-	if len(gjson.GetBytes(body, "reasoning.experimental").Map()) == 0 {
-		body, err = sjson.DeleteBytes(body, "reasoning.experimental")
+	for _, root := range roots {
+		experimental := root + ".experimental"
+		if !gjson.GetBytes(body, experimental+".persistent").IsObject() {
+			continue
+		}
+		if deny {
+			return nil, &ReasoningEffortOverLimitError{Requested: "persistent", Max: maxEffort}
+		}
+		var err error
+		body, err = sjson.DeleteBytes(body, experimental+".persistent")
+		if err != nil {
+			return nil, err
+		}
+		if len(gjson.GetBytes(body, experimental).Map()) == 0 {
+			body, err = sjson.DeleteBytes(body, experimental)
+			if err != nil {
+				return nil, err
+			}
+		}
+		body, err = sjson.SetBytes(body, root+".effort", maxEffort)
 		if err != nil {
 			return nil, err
 		}
 	}
-	return sjson.SetBytes(body, "reasoning.effort", maxEffort)
+	return body, nil
 }
 
 // 保留日期快照及用户内容，只移除当前型号不接受的采样选项。
@@ -122,6 +146,9 @@ func prepareGPT63HTTP(ctx context.Context, c *gin.Context, account *Account, bod
 	if errors.As(err, &denied) {
 		status, kind = http.StatusForbidden, "permission_error"
 		MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalPolicyDenied)
+	} else {
+		// 本地参数错误必须覆盖此前账号留下的 429/5xx，防止智能路由换组或冷却。
+		MarkOpsRequestScopedError(c, kind)
 	}
 	if messages {
 		writeAnthropicError(c, status, kind, err.Error())

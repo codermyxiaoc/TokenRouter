@@ -560,12 +560,17 @@ func (s *BillingCacheService) IncrementUserPlatformQuotaUsage(userID int64, plat
 // 统一检查方法
 // ============================================
 
+// IsSimpleMode 使长连接每轮准入与建连时使用相同的计费模式。
+func (s *BillingCacheService) IsSimpleMode() bool {
+	return s != nil && s.cfg != nil && s.cfg.RunMode == config.RunModeSimple
+}
+
 // CheckBillingEligibility 检查用户是否有资格发起请求。
 // auto 模式保留订阅额度耗尽后回退余额的历史行为；指定订阅和仅余额模式严格遵循 Key 配置。
 // platform 为请求的目标平台（如 "anthropic"），传空串 "" 时跳过 user × platform quota 检查。
 func (s *BillingCacheService) CheckBillingEligibility(ctx context.Context, user *User, apiKey *APIKey, group *Group, subscription *UserSubscription, platform string) error {
 	// 简易模式只在显式启用时检查密钥窗口，保持其他计费检查豁免。
-	if s.cfg != nil && s.cfg.RunMode == config.RunModeSimple {
+	if s.IsSimpleMode() {
 		if s.cfg.SimpleModeKeyRateLimitEnabled {
 			return s.checkSimpleModeAPIKeyRateLimits(ctx, apiKey)
 		}

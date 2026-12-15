@@ -362,19 +362,26 @@ func (s *OpsCleanupService) runCleanupOnce(ctx context.Context) (opsCleanupDelet
 	now := time.Now().UTC()
 
 	// 优先释放快照空间，直接复用手动“清除全部”的 TRUNCATE。估算为零也表示本轮已处理。
-	if s.scheduledRequestCacheClearAll(ctx) {
+	clearAll := s.scheduledRequestCacheClearAll(ctx)
+	var clearErr error
+	if clearAll {
 		if s.opsRepo == nil {
-			return out, errors.New("request cache cleanup repository unavailable")
+			clearErr = errors.New("request cache cleanup repository unavailable")
+		} else {
+			clearCtx, cancel := context.WithTimeout(ctx, opsCleanupBatchTimeout)
+			estimated, err := s.opsRepo.DeleteRequestDataCache(clearCtx, "")
+			cancel()
+			if err != nil {
+				clearErr = fmt.Errorf("truncate scheduled request data cache: %w", err)
+			} else {
+				out.requestDetails = estimated
+				out.requestDetailsTruncated = true
+				out.batches++
+			}
 		}
-		clearCtx, cancel := context.WithTimeout(ctx, opsCleanupBatchTimeout)
-		estimated, err := s.opsRepo.DeleteRequestDataCache(clearCtx, "")
-		cancel()
-		if err != nil {
-			return out, fmt.Errorf("truncate scheduled request data cache: %w", err)
+		if clearErr != nil {
+			logger.LegacyPrintf("service.ops_cleanup", "[OpsCleanup] request cache cleanup failed, continuing other tables: %v", clearErr)
 		}
-		out.requestDetails = estimated
-		out.requestDetailsTruncated = true
-		out.batches++
 	}
 
 	targets := []opsCleanupTarget{
@@ -399,7 +406,7 @@ func (s *OpsCleanupService) runCleanupOnce(ctx context.Context) (opsCleanupDelet
 	}
 
 	for _, t := range targets {
-		if out.requestDetailsTruncated && t.table == "ops_request_details" {
+		if clearAll && t.table == "ops_request_details" {
 			continue
 		}
 		cutoff, truncate, ok := opsCleanupPlan(now, t.retentionDays)
@@ -408,7 +415,7 @@ func (s *OpsCleanupService) runCleanupOnce(ctx context.Context) (opsCleanupDelet
 		}
 		result, err := opsCleanupRunOne(ctx, s.db, truncate, cutoff, t.table, t.timeCol, t.castDate, t.filter, batchSize, batchPause)
 		if err != nil {
-			return out, err
+			return out, errors.Join(clearErr, err)
 		}
 		*t.counter = result.deleted
 		out.batches += result.batches
@@ -418,9 +425,9 @@ func (s *OpsCleanupService) runCleanupOnce(ctx context.Context) (opsCleanupDelet
 			t.table, result.deleted, result.batches, result.throttled.Milliseconds())
 	}
 
-	// 全清后不再对新写入的请求快照执行本轮的到期删除。
-	if out.requestDetailsTruncated {
-		return out, nil
+	// 全清失败也不回退到逐行删除，其他表处理完再将错误交给心跳。
+	if clearAll {
+		return out, clearErr
 	}
 	// 请求数据缓存按每条快照的 expires_at 过期，到期行在保留天数之外额外清理。
 	expired, err := deleteOldRowsByCTID(ctx, s.db, "ops_request_details", "expires_at", now, batchSize, batchPause, false)

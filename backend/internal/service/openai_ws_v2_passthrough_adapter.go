@@ -309,6 +309,19 @@ func openAIWSPassthroughRequestModelFromSessionFrame(payload []byte) string {
 	return strings.TrimSpace(gjson.GetBytes(payload, "session.model").String())
 }
 
+// IsOpenAIWSContextInput 标识会改变会话内容但不启动生成的客户端帧。
+// 仅更新会话模型等控制信息不需要内容审核。
+func IsOpenAIWSContextInput(payload []byte) bool {
+	switch strings.TrimSpace(gjson.GetBytes(payload, "type").String()) {
+	case "conversation.item.create":
+		return gjson.GetBytes(payload, "item").Exists()
+	case "session.update":
+		return gjson.GetBytes(payload, "session.instructions").Exists()
+	default:
+		return false
+	}
+}
+
 // replaceOpenAIWSPassthroughRequestModel 把已解析的最终模型 U 写入待转发帧。
 // session.update 使用嵌套字段，其余 response.create 使用顶层 model。
 func replaceOpenAIWSPassthroughRequestModel(payload []byte, eventType string, upstreamModel string) ([]byte, error) {
@@ -1198,10 +1211,15 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 			if turnNo < 2 {
 				turnNo = 2
 			}
-			if isResponseCreate && hooks != nil && hooks.BeforeRequest != nil {
+			// 透传的会话输入会直接写入上游，必须在写入前按实际账号审核。
+			// 不触发 BeforeTurn，也不更新当前生成轮次的档位、计费或并发槽。
+			if hooks != nil && hooks.BeforeRequest != nil && (isResponseCreate || IsOpenAIWSContextInput(payload)) {
 				requestModel := usageMeta.requestModelForFrame(payload)
-				if requestModel == "" {
-					requestModel = strings.TrimSpace(usageMeta.sessionRequestModel)
+				if !isResponseCreate {
+					requestModel = openAIWSPassthroughRequestModelFromSessionFrame(payload)
+					if requestModel == "" {
+						requestModel = loadCapturedModel(&capturedSessionRequestedModel)
+					}
 				}
 				previousResponseID := strings.TrimSpace(gjson.GetBytes(payload, "previous_response_id").String())
 				updatedPayload, err := hooks.BeforeRequest(turnNo, payload, requestModel, previousResponseID)

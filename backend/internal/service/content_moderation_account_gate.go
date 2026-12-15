@@ -19,9 +19,24 @@ type ContentModerationAccountCheck struct {
 	blocked  *ContentModerationDecision
 }
 
-// PrepareAccountModeration 默认沿用选号前同步判断；只有启用且名单非空时才返回待审对象。
+// PrepareAccountModeration 默认在选号前审核。账号豁免和可能切换到受审组的请求保留待审对象。
 func (s *ContentModerationService) PrepareAccountModeration(ctx context.Context, input ContentModerationCheckInput) (*ContentModerationAccountCheck, *ContentModerationDecision, error) {
 	return s.prepareCheck(ctx, input, true)
+}
+
+// 优先维持已命中的原组规则。其余请求按实际使用的降级账号池判断，避免同一轮重复处罚。
+func (s *contentModerationRuntimeSnapshot) withGatewayModerationGroup(ctx context.Context, input ContentModerationCheckInput) ContentModerationCheckInput {
+	if input.GroupID == nil || s.includesGroup(input.GroupID) {
+		return input
+	}
+	chain, err := GatewayFallbackChain(ctx, input.GroupID)
+	if err == nil && len(chain) > 0 {
+		group := chain[len(chain)-1]
+		if s.includesGroup(&group.ID) {
+			input.GroupID, input.GroupName, input.Provider = cloneInt64Ptr(&group.ID), group.Name, group.Platform
+		}
+	}
+	return input
 }
 
 func newContentModerationAccountCheck(s *ContentModerationService, snapshot *contentModerationRuntimeSnapshot, input ContentModerationCheckInput) *ContentModerationAccountCheck {
@@ -46,12 +61,14 @@ func (p *ContentModerationAccountCheck) Blocked(ctx context.Context, accountID i
 	if p == nil {
 		return nil
 	}
-	if _, excluded := p.snapshot.compiled.excludedAccounts[accountID]; excluded {
-		slog.Debug("content_moderation.skip_excluded_account", "request_id", p.input.RequestID, "account_id", accountID)
-		return nil
+	if compiled := p.snapshot.compiled; compiled != nil {
+		if _, excluded := compiled.excludedAccounts[accountID]; excluded {
+			slog.Debug("content_moderation.skip_excluded_account", "request_id", p.input.RequestID, "account_id", accountID)
+			return nil
+		}
 	}
 	p.once.Do(func() {
-		input := p.input
+		input := p.snapshot.withGatewayModerationGroup(ctx, p.input)
 		input.AccountID = accountID
 		decision, err := p.service.checkWithSnapshot(ctx, input, p.snapshot)
 		if err != nil {

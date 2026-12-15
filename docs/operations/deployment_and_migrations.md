@@ -139,6 +139,8 @@ PostgreSQL 连接探测、迁移和首个管理员创建共用连接参数构造
 <a id="migration_execution"></a>
 ## 迁移执行
 
+`334_usage_logs_upstream_response_model.sql` 添加可空列，不回填历史记录。即使只改表结构，PostgreSQL 仍需短暂取得独占锁。请尽量避开用量聚合和长事务。迁移器只在该迁移的事务内设置 5 秒锁等待上限，失败后回滚且不登记完成。待占锁任务结束后重新启动迁移，无需修改历史 SQL 或校验和。
+
 `backend/migrations/*.sql` 通过 `go:embed` 编入二进制，文件名是迁移身份并按字典序决定顺序。执行器使用固定 PostgreSQL advisory lock 串行化多实例迁移；`schema_migrations` 记录文件名、去除首尾空白后的 SHA-256 和应用时间。已有文件校验和不匹配时启动失败，只有 runner 中逐文件列出的历史兼容集合可以放行。
 
 普通 `*.sql` 在单个事务中执行，SQL 与迁移记录一起提交或回滚。包含 `CREATE INDEX CONCURRENTLY` 或 `DROP INDEX CONCURRENTLY` 的文件必须以 `_notx.sql` 结尾；该模式逐语句在事务外执行，只接受带 `IF NOT EXISTS`/`IF EXISTS` 的并发索引语句，也禁止 `BEGIN`、`COMMIT` 和 `ROLLBACK`。非事务迁移可能在 SQL 成功但记录写入前中断，因此每条语句必须可安全重放。

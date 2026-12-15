@@ -43,7 +43,7 @@ func (u *openAIImagesStaticHTTPUpstream) DoWithTLS(req *http.Request, proxy stri
 	return u.Do(req, proxy, accountID, slots)
 }
 
-func runOpenAIImagesWithUpstream(t *testing.T, status int, upstreamBody string) (*httptest.ResponseRecorder, *contentModerationHandlerTestRepo) {
+func runOpenAIImagesWithUpstream(t *testing.T, status int, upstreamBody string, team ...bool) (*httptest.ResponseRecorder, *contentModerationHandlerTestRepo) {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 	groupID := int64(8992)
@@ -88,13 +88,20 @@ func runOpenAIImagesWithUpstream(t *testing.T, status int, upstreamBody string) 
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
 	c.Request = req
-	c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{
+	key := &service.APIKey{
 		ID:      99,
 		Name:    "issue-key",
 		GroupID: &groupID,
 		Group:   &service.Group{ID: groupID, Name: "img-group", AllowImageGeneration: true},
 		User:    &service.User{ID: 100, Email: "user@example.com"},
-	})
+	}
+	if len(team) > 0 && team[0] {
+		id := int64(71)
+		key.TeamID = &id
+		key.UserID = 101
+		key.ActorUser = &service.User{ID: 101, Email: "actor@example.com"}
+	}
+	c.Set(string(middleware2.ContextKeyAPIKey), key)
 	c.Set(string(middleware2.ContextKeyUser), middleware2.AuthSubject{UserID: 100})
 
 	h.Images(c)
@@ -134,4 +141,18 @@ func TestOpenAIGatewayHandlerImages_NonSafety400NotRecorded(t *testing.T) {
 
 	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
 	require.Never(t, func() bool { return len(repo.logSnapshot()) > 0 }, 200*time.Millisecond, 10*time.Millisecond)
+}
+
+// 团队共用付款人，图片拒绝应记录成员身份，且始终只做事后留证。
+func TestOpenAIImagesSafetyTeamAttribution(t *testing.T) {
+	rec, repo := runOpenAIImagesWithUpstream(t, 400, `{"error":{"message":"Your request was rejected by the safety system.","code":"content_policy_violation"}}`, true)
+	require.Equal(t, 400, rec.Code)
+	require.Eventually(t, func() bool { return len(repo.logSnapshot()) == 1 }, 2*time.Second, 10*time.Millisecond)
+	log := repo.logSnapshot()[0]
+	require.Equal(t, int64(101), *log.UserID)
+	require.Equal(t, "actor@example.com", log.UserEmail)
+	require.Equal(t, int64(100), *log.BillingUserID)
+	require.Equal(t, int64(71), *log.TeamID)
+	require.NotNil(t, log.QueueDelayMS)
+	require.False(t, log.AutoBanned)
 }

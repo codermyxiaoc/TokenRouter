@@ -121,6 +121,18 @@ func ExtractContentModerationInput(protocol string, body []byte) ContentModerati
 		collectChatCurrentTurn(gjson.GetBytes(body, "messages"), builder)
 	case ContentModerationProtocolOpenAIResponses:
 		collectResponsesCurrentInput(gjson.GetBytes(body, "input"), builder)
+		// WS 上下文帧中的新增内容由客户端提交。即使显式指定 system 等角色，也不是服务端历史。
+		switch strings.TrimSpace(gjson.GetBytes(body, "type").String()) {
+		case "conversation.item.create":
+			item := gjson.GetBytes(body, "item")
+			if content := item.Get("content"); content.Exists() && !isResponsesToolOutputType(strings.ToLower(strings.TrimSpace(item.Get("type").String()))) {
+				collectContentValue(content, ContentModerationSourceUser, builder, false)
+			} else {
+				collectResponsesInputItem(item, builder)
+			}
+		case "session.update":
+			collectContentValue(gjson.GetBytes(body, "session.instructions"), ContentModerationSourceUser, builder, false)
+		}
 	case ContentModerationProtocolGemini:
 		collectGeminiCurrentTurn(gjson.GetBytes(body, "contents"), builder)
 	case ContentModerationProtocolOpenAIImages:

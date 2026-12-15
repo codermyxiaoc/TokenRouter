@@ -176,3 +176,29 @@ func TestDownstreamRetryAfterMaxSeconds(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, 60, seconds)
 }
+
+// 确认账号停调时间和下游等待提示分别遵循各自上限。
+func TestRetryAfterSafetyBounds(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	for _, raw := range []string{"NaN", "+Inf", "-Inf", "0", "-1", now.Add(-time.Minute).Format(http.TimeFormat)} {
+		h := http.Header{"Retry-After": {raw}, "Retry-After-Ms": {"1500"}}
+		require.Nil(t, parseRetryAfterResetTime(h, now), raw)
+		seconds, ok := UpstreamRateLimitRetryAfterSeconds(429, h, nil, 300)
+		require.True(t, ok)
+		require.Equal(t, 2, seconds, raw)
+	}
+	for _, raw := range []string{"86400000", "1e90", now.AddDate(5, 0, 0).Format(http.TimeFormat)} {
+		h := http.Header{"Retry-After": {raw}}
+		require.Equal(t, now.Add(24*time.Hour), *parseRetryAfterResetTime(h, now))
+		seconds, ok := UpstreamRateLimitRetryAfterSeconds(429, h, nil, 90)
+		require.True(t, ok)
+		require.Equal(t, 90, seconds)
+		require.WithinDuration(t, time.Now().Add(24*time.Hour), openAIImageRateLimitResetAt(h, nil), time.Second)
+	}
+	seconds, ok := UpstreamRateLimitRetryAfterSeconds(429, nil, []byte(`{"error":{"headers":{"retry-after-ms":"1e90"}}}`), 45)
+	require.True(t, ok)
+	require.Equal(t, 45, seconds)
+	body := []byte(`{"error":{"details":[{"metadata":{"quotaResetDelay":"720h"}}]}}`)
+	got := antigravity429RetryAt(429, http.Header{"Retry-After": {"5"}}, body)
+	require.WithinDuration(t, time.Now().Add(24*time.Hour), got, time.Second)
+}

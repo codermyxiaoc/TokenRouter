@@ -234,8 +234,20 @@ SELECT COALESCE((
 ), 0)`).Scan(&estimated); err != nil {
 		return 0, fmt.Errorf("estimate ops_request_details rows: %w", err)
 	}
-	if _, err := r.db.ExecContext(ctx, `TRUNCATE TABLE ops_request_details`); err != nil {
+	// 禁止整表清理长时间排在业务读写前。事务结束即恢复连接原有超时设置。
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, fmt.Errorf("begin request cache cleanup: %w", err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `SET LOCAL lock_timeout = '2s'`); err != nil {
+		return 0, fmt.Errorf("set request cache lock timeout: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `TRUNCATE TABLE ops_request_details`); err != nil {
 		return 0, fmt.Errorf("truncate ops_request_details: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("commit request cache cleanup: %w", err)
 	}
 	return estimated, nil
 }

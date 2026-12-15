@@ -246,7 +246,13 @@ func TestOpsCleanupScheduledRequestDataCacheErrors(t *testing.T) {
 	defer db.Close()
 	repo := &scheduledCacheRepo{err: errors.New("表锁超时")}
 	svc.db, svc.opsRepo = db, repo
+	svc.effective = config.OpsCleanupConfig{ErrorLogRetentionDays: -1, SystemLogRetentionDays: 7, MinuteMetricsRetentionDays: 1, HourlyMetricsRetentionDays: -1}
+	// 请求快照抢锁失败，系统日志和指标仍应按计划删除。
+	mock.ExpectExec("DELETE FROM ops_system_logs AS target").WillReturnResult(sqlmock.NewResult(0, 3))
+	mock.ExpectExec("DELETE FROM ops_system_metrics AS target").WillReturnResult(sqlmock.NewResult(0, 7))
 	counts, err := svc.runCleanupOnce(ctx)
+	require.EqualValues(t, 3, counts.systemLogs)
+	require.EqualValues(t, 7, counts.systemMetrics)
 	require.ErrorIs(t, err, repo.err)
 	require.Equal(t, []string{""}, repo.kinds)
 	require.False(t, counts.requestDetailsTruncated)

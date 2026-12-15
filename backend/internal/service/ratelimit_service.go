@@ -2703,12 +2703,13 @@ func parseRetryAfterResetTime(headers http.Header, now time.Time) *time.Time {
 	if raw == "" {
 		return nil
 	}
-	if seconds, err := strconv.ParseFloat(raw, 64); err == nil {
-		resetAt := now.Add(time.Duration(seconds * float64(time.Second)))
+	if delay := boundedRetryDuration(raw, time.Second, maxRetryAfterCooldown); delay > 0 {
+		resetAt := now.Add(delay)
 		return &resetAt
 	}
-	if parsed, err := http.ParseTime(raw); err == nil {
-		return &parsed
+	if parsed, err := http.ParseTime(raw); err == nil && parsed.After(now) {
+		resetAt := capRetryDeadline(now, parsed)
+		return &resetAt
 	}
 	return nil
 }
@@ -2721,17 +2722,13 @@ func parseOpenAIImageTryAgainCooldown(body []byte) time.Duration {
 	if len(match) != 3 {
 		return 0
 	}
-	value, err := strconv.ParseFloat(string(match[1]), 64)
-	if err != nil || value <= 0 {
-		return 0
-	}
 	switch strings.ToLower(string(match[2])) {
 	case "ms":
-		return time.Duration(value * float64(time.Millisecond))
+		return boundedRetryDuration(string(match[1]), time.Millisecond, maxRetryAfterCooldown)
 	case "s", "sec", "secs", "second", "seconds":
-		return time.Duration(value * float64(time.Second))
+		return boundedRetryDuration(string(match[1]), time.Second, maxRetryAfterCooldown)
 	case "m", "min", "mins", "minute", "minutes":
-		return time.Duration(value * float64(time.Minute))
+		return boundedRetryDuration(string(match[1]), time.Minute, maxRetryAfterCooldown)
 	default:
 		return 0
 	}

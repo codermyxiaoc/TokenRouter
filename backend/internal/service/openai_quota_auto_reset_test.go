@@ -1203,3 +1203,40 @@ func TestAutoResetAfterUsageSnapshot(t *testing.T) {
 	require.Eventually(t, func() bool { return len(repo.updateExtraCalls) == 2 }, 2*time.Second, 10*time.Millisecond)
 	require.Empty(t, s.queue)
 }
+
+// 不同实例的相对时间可能偏差一秒；没有上游提供的周期时间时禁止自动扣卡。
+func TestAutoResetRelativeDeadlineSkipsConsumption(t *testing.T) {
+	svc, repo, quota := newResetThresholdTestFixture(t, nil, 1)
+	quota.usage.RateLimit.SecondaryWindow.ResetAt = 0
+	quota.usage.autoResetCandidates = []openAIAutoResetCreditCandidate{{ID: "first", ExpiresAt: "2099-01-01T00:00:00Z"}}
+	require.Error(t, svc.evaluateAccount(context.Background(), 501))
+	require.Equal(t, "RESET_WINDOW_TIME_UNCONFIRMED", repo.stateForTest().ErrorCode)
+	require.Zero(t, quota.resetCalls.Load())
+}
+
+type transientAutoResetRecovery struct{ calls int }
+
+func (r *transientAutoResetRecovery) RecoverAccountState(context.Context, int64, AccountRecoveryOptions) (*SuccessfulTestRecoveryResult, error) {
+	r.calls++
+	if r.calls == 1 {
+		return nil, context.DeadlineExceeded
+	}
+	return &SuccessfulTestRecoveryResult{ClearedRateLimit: true}, nil
+}
+
+// 兑换成功后即便使用率已归零也应补恢复，且不能发起第二次兑换。
+func TestAutoResetFailedRecoveryRetriesOnlyRecovery(t *testing.T) {
+	svc, repo, quota := newResetThresholdTestFixture(t, nil, 1)
+	recovery := &transientAutoResetRecovery{}
+	svc.recoverer = recovery
+	quota.usage.autoResetCandidates = []openAIAutoResetCreditCandidate{{ID: "first", ExpiresAt: "2099-01-01T00:00:00Z"}}
+	require.ErrorIs(t, svc.evaluateAccount(context.Background(), 501), context.DeadlineExceeded)
+	require.Equal(t, "ACCOUNT_RECOVERY_FAILED", repo.stateForTest().ErrorCode)
+	repo.setExtraForTest("codex_7d_used_percent", 0.0)
+	quota.usage.RateLimit.SecondaryWindow.UsedPercent = 0
+	quota.usage.RateLimitResetCredits.AvailableCount = 0
+	require.NoError(t, svc.evaluateAccount(context.Background(), 501))
+	require.Equal(t, OpenAIAutoResetStatusSuccess, repo.stateForTest().Status)
+	require.Equal(t, 2, recovery.calls)
+	require.EqualValues(t, 1, quota.resetCalls.Load())
+}

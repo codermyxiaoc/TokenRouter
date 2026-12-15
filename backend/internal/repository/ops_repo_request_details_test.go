@@ -83,7 +83,10 @@ func TestDeleteRequestDataCacheBatchesByKind(t *testing.T) {
 	// 清除全部改为 TRUNCATE：先读估算行数，再整表清空，不走分批 DELETE。
 	mock.ExpectQuery(`(?s)reltuples.*ops_request_details`).
 		WillReturnRows(sqlmock.NewRows([]string{"estimated"}).AddRow(int64(42)))
+	mock.ExpectBegin()
+	mock.ExpectExec(`^SET LOCAL lock_timeout = '2s'$`).WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectExec(`^TRUNCATE TABLE ops_request_details$`).WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectCommit()
 	all, err := (&opsRepository{db: db}).DeleteRequestDataCache(context.Background(), "")
 	require.NoError(t, err)
 	require.Equal(t, int64(42), all)

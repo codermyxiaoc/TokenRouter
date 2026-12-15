@@ -4,22 +4,23 @@ package repository
 
 import (
 	"context"
+	"database/sql"
 	"os"
 	"strings"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"github.com/TokenFlux/TokenRouter/internal/service"
 	"github.com/TokenFlux/TokenRouter/migrations"
+	"github.com/google/uuid"
 	"github.com/lib/pq"
 	"github.com/stretchr/testify/require"
 	tcpostgres "github.com/testcontainers/testcontainers-go/modules/postgres"
 )
 
-func TestOpsRequestCacheTruncateReclaimsSpace(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
-
+func isolatedCleanupDB(t *testing.T, ctx context.Context, schema string) *sql.DB {
+	t.Helper()
 	// 不复用共享连接池。容器模式下测试框架不公开其连接串，单独启动测试实例。
 	dsn := strings.TrimSpace(os.Getenv("TOKENROUTER_TEST_POSTGRES_DSN"))
 	if dsn == "" || strings.TrimSpace(os.Getenv("TOKENROUTER_TEST_REDIS_ADDR")) == "" {
@@ -37,12 +38,20 @@ func TestOpsRequestCacheTruncateReclaimsSpace(t *testing.T) {
 		require.NoError(t, err)
 		dsn = parsed
 	}
-	db, err := openSQLWithRetry(ctx, dsn+" search_path=pg_temp", 30*time.Second)
+	db, err := openSQLWithRetry(ctx, dsn+" search_path="+schema, 30*time.Second)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, db.Close()) })
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 
+	return db
+}
+
+func TestOpsRequestCacheTruncateReclaimsSpace(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	db := isolatedCleanupDB(t, ctx, "pg_temp")
 	// 临时表使用与生产一致的快照列和独立序列，不复制公共表的数据或序列默认值。
 	for _, migration := range []string{"278_add_ops_request_details.sql", "328_ops_request_details_cache_scope.sql"} {
 		body, err := migrations.FS.ReadFile(migration)
@@ -82,9 +91,54 @@ func TestOpsRequestCacheTruncateReclaimsSpace(t *testing.T) {
 		return bytes
 	}
 	require.Positive(t, size(3))
-	_, err = repo.DeleteRequestDataCache(ctx, "")
+	_, err := repo.DeleteRequestDataCache(ctx, "")
 	require.NoError(t, err)
 	require.Zero(t, size(0))
 	write("after", service.RequestDataCacheKindNormal, &future)
 	require.Positive(t, size(1))
+}
+
+// 在独立模式模拟业务读锁。锁等待必须由数据库提前结束，失败后仍可在同一连接重试。
+func TestRequestCacheAndUsageMigrationLockTimeouts(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+	defer cancel()
+	schema := "locktest_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	db := isolatedCleanupDB(t, ctx, schema)
+	_, err := db.ExecContext(ctx, "CREATE SCHEMA "+schema)
+	require.NoError(t, err)
+	t.Cleanup(func() { _, err := db.Exec("DROP SCHEMA " + schema + " CASCADE"); require.NoError(t, err) })
+	_, err = db.ExecContext(ctx, "CREATE TABLE ops_request_details (id bigint); CREATE TABLE usage_logs(id bigint); INSERT INTO ops_request_details VALUES (1)")
+	require.NoError(t, err)
+	_, err = db.ExecContext(ctx, atlasSchemaRevisionsTableDDL)
+	require.NoError(t, err)
+	const name = "334_usage_logs_upstream_response_model.sql"
+	body, err := migrations.FS.ReadFile(name)
+	require.NoError(t, err)
+	scripts := fstest.MapFS{name: &fstest.MapFile{Data: body}}
+	// 使用第二个独立连接，只锁该测试创建的两张空业务表。
+	blocker := isolatedCleanupDB(t, ctx, schema)
+	tx, err := blocker.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	_, err = tx.ExecContext(ctx, "LOCK TABLE ops_request_details,usage_logs IN ACCESS SHARE MODE")
+	require.NoError(t, err)
+	var before, after string
+	require.NoError(t, db.QueryRowContext(ctx, "SHOW lock_timeout").Scan(&before))
+	repo := NewOpsRepository(db)
+	_, err = repo.DeleteRequestDataCache(ctx, "")
+	var pgErr *pq.Error
+	require.ErrorAs(t, err, &pgErr)
+	require.Equal(t, "55P03", string(pgErr.Code))
+	err = applyMigrationsFS(ctx, db, scripts)
+	require.ErrorAs(t, err, &pgErr)
+	require.Equal(t, "55P03", string(pgErr.Code))
+	require.NoError(t, tx.Rollback())
+	var remaining int
+	require.NoError(t, db.QueryRowContext(ctx, "SELECT COUNT(*) FROM ops_request_details").Scan(&remaining))
+	require.Equal(t, 1, remaining)
+	_, err = repo.DeleteRequestDataCache(ctx, "")
+	require.NoError(t, err)
+	require.NoError(t, applyMigrationsFS(ctx, db, scripts))
+	require.NoError(t, db.QueryRowContext(ctx, "SHOW lock_timeout").Scan(&after))
+	require.Equal(t, before, after)
 }

@@ -5,10 +5,13 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/TokenFlux/TokenRouter/internal/pkg/apicompat"
 	"github.com/TokenFlux/TokenRouter/internal/pkg/ctxkey"
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 )
@@ -155,4 +158,32 @@ func TestOpenAITierOverrideEffectiveAddress(t *testing.T) {
 	require.Error(t, validateBulkOpenAISettingsTargets(input, settings, targets))
 	input.Extra[OpenAIIgnoreDefaultServiceTierDowngradeExtraKey] = "true"
 	require.Error(t, validateTierOverride(a, input.Extra))
+}
+
+// 前一个账号留下的故障信息不应使下一次本地档位错误进入换组逻辑。
+func TestGPT63LocalErrorIsRequestScoped(t *testing.T) {
+	for _, messages := range []bool{true, false} {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		SetOpsUpstreamError(c, 429, "prior rate limit", "")
+		account := &Account{Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"model_mapping": map[string]any{"alias": "gpt-6.3-astra"}}}
+		_, err := prepareGPT63HTTP(context.Background(), c, account, []byte(`{"model":"alias","reasoning":{"effort":"minimal"}}`), "", messages)
+		require.Error(t, err)
+		require.Equal(t, http.StatusBadRequest, rec.Code)
+		require.True(t, IsOpsRequestScopedError(c))
+	}
+}
+
+func TestGPT63PersistentConfigurationUpdate(t *testing.T) {
+	raw := []byte(`{"input":[{"type":"configuration_update","reasoning":{"experimental":{"persistent":{}}}},{"type":"configuration_update","reasoning":{"experimental":{"persistent":{"deadline":"24h"},"other":true}}},{"type":"message","reasoning":{"experimental":{"persistent":{}}}}]}`)
+	_, err := limitGPT63Persistent(raw, "gpt-6.3-astra", "high", ReasoningEffortOverLimitDeny)
+	require.ErrorAs(t, err, new(*ReasoningEffortOverLimitError))
+	out, err := limitGPT63Persistent(raw, "gpt-6.3-astra", "high", ReasoningEffortOverLimitDowngrade)
+	require.NoError(t, err)
+	require.Equal(t, "high", gjson.GetBytes(out, "input.1.reasoning.effort").Str)
+	require.False(t, gjson.GetBytes(out, "input.1.reasoning.experimental.persistent").Exists())
+	require.True(t, gjson.GetBytes(out, "input.1.reasoning.experimental.other").Bool())
+	require.True(t, gjson.GetBytes(out, "input.0.reasoning.experimental.persistent").Exists())
+	require.True(t, gjson.GetBytes(out, "input.2.reasoning.experimental.persistent").Exists())
 }

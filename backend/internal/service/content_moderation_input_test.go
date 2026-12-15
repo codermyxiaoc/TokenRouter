@@ -153,6 +153,27 @@ func TestExtractContentModerationInput_ResponsesAgentToolLoopExtractsToolOutput(
 	require.Equal(t, ContentModerationSourceTool, input.Source)
 }
 
+// 客户端上下文帧独立提取本次新增内容，模型协商与取消不引入额外审核。
+func TestExtractContentModerationInput_WSContext(t *testing.T) {
+	text := []byte(`{"type":"conversation.item.create","item":{"type":"message","role":"user","content":[{"type":"input_text","text":"测试文本"},{"type":"input_image","image_url":"https://example.org/a.png"}]}}`)
+	input := ExtractContentModerationInput(ContentModerationProtocolOpenAIResponses, text)
+	require.Equal(t, "测试文本", input.Text)
+	require.Equal(t, []string{"https://example.org/a.png"}, input.Images)
+	require.Equal(t, ContentModerationSourceUser, input.Source)
+
+	tool := []byte(`{"type":"conversation.item.create","item":{"type":"function_call_output","output":"测试工具"}}`)
+	input = ExtractContentModerationInput(ContentModerationProtocolOpenAIResponses, tool)
+	require.Equal(t, "测试工具", input.Text)
+	require.Equal(t, ContentModerationSourceTool, input.Source)
+	session := []byte(`{"type":"session.update","session":{"instructions":"测试指令"}}`)
+	require.Equal(t, "测试指令", ExtractContentModerationText(ContentModerationProtocolOpenAIResponses, session))
+	for _, payload := range [][]byte{text, tool, session} {
+		require.True(t, IsOpenAIWSContextInput(payload))
+	}
+	require.False(t, IsOpenAIWSContextInput([]byte(`{"type":"session.update","session":{"model":"gpt-5.1"}}`)))
+	require.False(t, IsOpenAIWSContextInput([]byte(`{"type":"response.cancel"}`)))
+}
+
 func TestExtractContentModerationPromptExcerpt_ResponsesUsesCurrentToolOutput(t *testing.T) {
 	body := []byte(`{
 		"input":[

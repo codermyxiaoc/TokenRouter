@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -60,6 +61,38 @@ func (u *wsReplayBillingUpstream) DoWithTLS(req *http.Request, p string, id int6
 
 // 同一连接切换到 Key 别名并调价，第二轮故障转移必须按当轮型号选号，按发送前冻结的价格结算。
 func TestOpenAIWSHTTPBridgeReplayPreservesTurnModelAndBilling(t *testing.T) {
+	runWSReplayBilling(t, "")
+}
+
+// 首轮结束后更新权限或额度。第二轮应在发送上游之前结束，不能换号或再提交结算。
+func TestOpenAIWSTurnBillingRecheck(t *testing.T) {
+	for _, scenario := range []string{"密钥禁用", "密钥删除", "密钥过期", "密钥总额耗尽", "用户禁用", "分组停用", "取消专属权限", "余额耗尽", "指定订阅耗尽", "用户分钟限额"} {
+		t.Run(scenario, func(t *testing.T) { runWSReplayBilling(t, scenario) })
+	}
+}
+
+// 计数只反映首轮与新一轮准入，重放不会额外占用用户分钟额度。
+type wsTurnRPM struct {
+	service.UserRPMCache
+	count atomic.Int32
+}
+
+func (r *wsTurnRPM) IncrementUserRPM(context.Context, int64) (int, error) {
+	return int(r.count.Add(1)), nil
+}
+
+type wsTurnSubscriptionRepo struct {
+	service.UserSubscriptionRepository
+	current service.UserSubscription
+}
+
+func (s *wsTurnSubscriptionRepo) GetByID(context.Context, int64) (*service.UserSubscription, error) {
+	sub := s.current
+	return &sub, nil
+}
+
+func runWSReplayBilling(t *testing.T, scenario string) {
+	t.Helper()
 	gin.SetMode(gin.TestMode)
 	cfg := &config.Config{RunMode: config.RunModeStandard}
 	cfg.Default.RateMultiplier = 1
@@ -73,10 +106,22 @@ func TestOpenAIWSHTTPBridgeReplayPreservesTurnModelAndBilling(t *testing.T) {
 	group := &service.Group{ID: 4201, Platform: service.PlatformOpenAI, Status: service.StatusActive, Hydrated: true, RateMultiplier: 3}
 	key := &service.APIKey{
 		ID: 1801, Key: "ws-replay-billing", UserID: 1701, Status: service.StatusActive, GroupID: &group.ID, Group: group,
-		User: &service.User{ID: 1701, Status: service.StatusActive}, BillingMode: service.APIKeyBillingModeBalance,
+		User: &service.User{ID: 1701, Status: service.StatusActive, RPMLimit: 2}, BillingMode: service.APIKeyBillingModeBalance,
 		ModelMapping: map[string]string{"second-alias": "gpt-5.4"},
 	}
 	keys := &wsTurnMutableKeyRepo{key: key}
+	subs := &wsTurnSubscriptionRepo{}
+	var initialSub *service.UserSubscription
+	if scenario == "指定订阅耗尽" {
+		now, limit := time.Now(), 1.0
+		initialSub = &service.UserSubscription{
+			ID: 1501, UserID: key.User.ID, Status: service.SubscriptionStatusActive,
+			StartsAt: now.Add(-time.Hour), ExpiresAt: now.Add(time.Hour), DailyWindowStart: &now, DailyLimitUSD: &limit,
+			Plan: &service.SubscriptionPlan{GroupIDs: []int64{group.ID}},
+		}
+		key.BillingMode, key.PreferredSubscriptionID = service.APIKeyBillingModeSubscription, &initialSub.ID
+		subs.current = *initialSub
+	}
 	setRate := func(rate float64) {
 		nextKey, nextGroup := *key, *group
 		nextGroup.RateMultiplier = rate
@@ -97,7 +142,9 @@ func TestOpenAIWSHTTPBridgeReplayPreservesTurnModelAndBilling(t *testing.T) {
 	}}
 	logs := &openAIWSUsageHandlerUsageLogRepoStub{created: make(chan *service.UsageLog, 4)}
 	charges := &routingFocusBillingSink{}
-	billing := service.NewBillingCacheService(nil, &cachedBillingUserRepo{balance: 100}, nil, nil, nil, nil, cfg, nil)
+	users := &cachedBillingUserRepo{balance: 100}
+	rpm := &wsTurnRPM{}
+	billing := service.NewBillingCacheService(nil, users, nil, nil, rpm, nil, cfg, nil)
 	t.Cleanup(billing.Stop)
 	// 429 到达时再次调价，重放不得重新读取这个更晚的价格。
 	upstream := &wsReplayBillingUpstream{onLimit: func() { setRate(8) }}
@@ -108,12 +155,15 @@ func TestOpenAIWSHTTPBridgeReplayPreservesTurnModelAndBilling(t *testing.T) {
 		acquireAccountSlotFn: func(context.Context, int64, int, string) (bool, error) { return true, nil },
 	}
 	h := &OpenAIGatewayHandler{
-		cfg: cfg, gatewayService: gateway, billingCacheService: billing, apiKeyService: service.NewAPIKeyService(keys, nil, nil, nil, nil, nil, cfg),
+		cfg: cfg, gatewayService: gateway, billingCacheService: billing, apiKeyService: service.NewAPIKeyService(keys, nil, nil, subs, nil, nil, cfg),
 		concurrencyHelper: NewConcurrencyHelper(service.NewConcurrencyService(cache), SSEPingFormatNone, time.Second), maxAccountSwitches: 3,
 	}
 	router := gin.New()
 	router.GET("/v1/responses", func(c *gin.Context) {
 		c.Set(string(middleware.ContextKeyAPIKey), key)
+		if initialSub != nil {
+			c.Set(string(middleware.ContextKeySubscription), initialSub)
+		}
 		c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: key.UserID, Concurrency: 1})
 		h.ResponsesWebSocket(c)
 	})
@@ -126,11 +176,49 @@ func TestOpenAIWSHTTPBridgeReplayPreservesTurnModelAndBilling(t *testing.T) {
 	defer client.CloseNow()
 	for i, model := range []string{"gpt-5.2", "second-alias"} {
 		if i == 1 {
-			setRate(0.3)
+			next, user, nextGroup := *key, *key.User, *group
+			next.User, next.Group = &user, &nextGroup
+			switch scenario {
+			case "密钥禁用":
+				next.Status = service.StatusDisabled
+			case "用户分钟限额":
+				user.RPMLimit = 1
+			case "密钥过期":
+				expired := time.Now().Add(-time.Minute)
+				next.ExpiresAt = &expired
+			case "密钥总额耗尽":
+				next.Quota, next.QuotaUsed = 1, 1
+			case "用户禁用":
+				user.Status = service.StatusDisabled
+			case "分组停用":
+				nextGroup.Status = service.StatusDisabled
+			case "取消专属权限":
+				nextGroup.IsExclusive = true
+			case "余额耗尽":
+				users.balance = 0
+			case "指定订阅耗尽":
+				subs.current.DailyUsageUSD = 1
+			default:
+				nextGroup.RateMultiplier = 0.3
+			}
+			if scenario == "密钥删除" {
+				keys.set(nil)
+			} else {
+				keys.set(&next)
+			}
 		}
 		msg := fmt.Sprintf(`{"type":"response.create","model":%q,"input":[{"role":"user","content":"round-%d"}]}`, model, i+1)
 		require.NoError(t, client.Write(ctx, coderws.MessageText, []byte(msg)))
 		_, event, err := client.Read(ctx)
+		if i == 1 && scenario != "" {
+			require.Equal(t, coderws.StatusPolicyViolation, coderws.CloseStatus(err), "%s", event)
+			require.Equal(t, []string{"9901/gpt-5.2"}, upstream.trace())
+			require.Empty(t, logs.created)
+			charges.mu.Lock()
+			defer charges.mu.Unlock()
+			require.Len(t, charges.commands, 1)
+			return
+		}
 		require.NoError(t, err)
 		require.Equal(t, "response.completed", gjson.GetBytes(event, "type").String())
 		select {
@@ -143,6 +231,7 @@ func TestOpenAIWSHTTPBridgeReplayPreservesTurnModelAndBilling(t *testing.T) {
 		}
 	}
 	require.Equal(t, []string{"9901/gpt-5.2", "9901/gpt-5.4", "9902/gpt-5.4"}, upstream.trace())
+	require.EqualValues(t, 2, rpm.count.Load())
 	charges.mu.Lock()
 	defer charges.mu.Unlock()
 	require.Len(t, charges.commands, 2)

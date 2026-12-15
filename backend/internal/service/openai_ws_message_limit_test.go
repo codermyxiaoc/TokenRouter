@@ -53,6 +53,8 @@ func TestParseOpenAIWSMaxMessageBytes(t *testing.T) {
 		{name: "missing", headers: http.Header{}},
 		{name: "valid", headers: openAIWSLimitHeader("134217728"), want: 134217728, ok: true},
 		{name: "surrounding spaces", headers: openAIWSLimitHeader(" 1048576 "), want: 1048576, ok: true},
+		{name: "minimum", headers: openAIWSLimitHeader("65536"), want: 65536, ok: true},
+		{name: "below minimum", headers: openAIWSLimitHeader("65535")},
 		{name: "zero", headers: openAIWSLimitHeader("0")},
 		{name: "negative", headers: openAIWSLimitHeader("-1")},
 		{name: "not a number", headers: openAIWSLimitHeader("128MiB")},
@@ -109,6 +111,9 @@ func TestOpenAIWSHTTPBridgeThreshold(t *testing.T) {
 		{name: "configured caps upstream", configured: 20 * wsLimitTestMiB, upstream: 128 * wsLimitTestMiB, want: 20 * wsLimitTestMiB, wantSource: openAIWSBridgeThresholdSourceConfig},
 		{name: "upstream below configured", configured: 20 * wsLimitTestMiB, upstream: 10 * wsLimitTestMiB, want: 9 * wsLimitTestMiB, wantSource: openAIWSBridgeThresholdSourceUpstream},
 		{name: "upstream below margin", upstream: wsLimitTestMiB / 2, want: wsLimitTestMiB / 2, wantSource: openAIWSBridgeThresholdSourceUpstream},
+		{name: "tiny hint ignored", upstream: 1, want: openAIWSHTTPBridgeThresholdBytesDefault, wantSource: openAIWSBridgeThresholdSourceDefault},
+		{name: "margin keeps a usable threshold", upstream: wsLimitTestMiB + 1, want: 64 << 10, wantSource: openAIWSBridgeThresholdSourceUpstream},
+		{name: "local setting remains authoritative", configured: 4096, upstream: wsLimitTestMiB + 1, want: 4096, wantSource: openAIWSBridgeThresholdSourceConfig},
 	}
 	for i, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

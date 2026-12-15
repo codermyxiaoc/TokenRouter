@@ -1005,6 +1005,10 @@ func (s *AntigravityGatewayService) setAntigravityModelRateLimits(ctx context.Co
 	if account == nil || repo == nil {
 		return false
 	}
+	// 上游正文中的重试时间可能比响应头更晚，写入数据库和缓存前统一限幅。
+	if statusCode == http.StatusTooManyRequests {
+		resetAt = capRetryDeadline(time.Now(), resetAt)
+	}
 	keys := antigravityModelRateLimitKeys(account, modelName)
 	if len(keys) == 0 {
 		return false

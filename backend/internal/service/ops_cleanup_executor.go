@@ -29,28 +29,30 @@ type opsCleanupTarget struct {
 }
 
 type opsCleanupDeletedCounts struct {
-	errorLogs      int64
-	ingressRejects int64
-	alertEvents    int64
-	systemLogs     int64
-	logAudits      int64
-	requestDetails int64
-	systemMetrics  int64
-	hourlyPreagg   int64
-	dailyPreagg    int64
-	batches        int64
-	throttled      time.Duration
+	errorLogs               int64
+	ingressRejects          int64
+	alertEvents             int64
+	systemLogs              int64
+	logAudits               int64
+	requestDetails          int64
+	requestDetailsTruncated bool
+	systemMetrics           int64
+	hourlyPreagg            int64
+	dailyPreagg             int64
+	batches                 int64
+	throttled               time.Duration
 }
 
 func (c opsCleanupDeletedCounts) String() string {
 	return fmt.Sprintf(
-		"error_logs=%d ingress_rejects=%d alert_events=%d system_logs=%d log_audits=%d request_details=%d system_metrics=%d hourly_preagg=%d daily_preagg=%d batches=%d throttled_ms=%d",
+		"error_logs=%d ingress_rejects=%d alert_events=%d system_logs=%d log_audits=%d request_details=%d request_details_truncated=%t system_metrics=%d hourly_preagg=%d daily_preagg=%d batches=%d throttled_ms=%d",
 		c.errorLogs,
 		c.ingressRejects,
 		c.alertEvents,
 		c.systemLogs,
 		c.logAudits,
 		c.requestDetails,
+		c.requestDetailsTruncated,
 		c.systemMetrics,
 		c.hourlyPreagg,
 		c.dailyPreagg,

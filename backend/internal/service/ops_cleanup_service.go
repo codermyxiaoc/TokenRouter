@@ -292,6 +292,10 @@ func (s *OpsCleanupService) runScheduled() {
 
 	// 让 retention 改动当次生效（schedule/enabled 改动需要 Reload）。
 	s.refreshEffectiveBeforeRun(ctx)
+	// 跨实例关闭计划后，即使本机仍持有旧 cron，也不能继续清空缓存。
+	if !s.snapshotEffective().Enabled {
+		return
+	}
 
 	release, ok := s.tryAcquireLeaderLock(ctx)
 	if !ok {
@@ -331,6 +335,23 @@ func (s *OpsCleanupService) runScheduled() {
 	)
 }
 
+// 每次任务重新读取数据缓存配置，避免在管理员关闭开关后沿用旧的全清授权。
+// @project-doc docs/operations/observability_and_data_lifecycle.md#request_cache_scheduled_clear
+func (s *OpsCleanupService) scheduledRequestCacheClearAll(ctx context.Context) bool {
+	if s.settingRepo == nil {
+		return false
+	}
+	raw, err := s.settingRepo.GetValue(ctx, SettingKeyRequestDataCacheSettings)
+	if err != nil {
+		if !errors.Is(err, ErrSettingNotFound) {
+			logger.LegacyPrintf("service.ops_cleanup", "[OpsCleanup] request cache settings unavailable, using expiration cleanup: %v", err)
+		}
+		return false
+	}
+	cfg := parseRequestDataCacheSettings(raw)
+	return cfg.ScheduledClearAll && ValidateRequestDataCacheSettings(cfg) == nil
+}
+
 func (s *OpsCleanupService) runCleanupOnce(ctx context.Context) (opsCleanupDeletedCounts, error) {
 	out := opsCleanupDeletedCounts{}
 	if s == nil || s.db == nil || s.cfg == nil {
@@ -339,6 +360,22 @@ func (s *OpsCleanupService) runCleanupOnce(ctx context.Context) (opsCleanupDelet
 
 	effective := s.snapshotEffective()
 	now := time.Now().UTC()
+
+	// 优先释放快照空间，直接复用手动“清除全部”的 TRUNCATE。估算为零也表示本轮已处理。
+	if s.scheduledRequestCacheClearAll(ctx) {
+		if s.opsRepo == nil {
+			return out, errors.New("request cache cleanup repository unavailable")
+		}
+		clearCtx, cancel := context.WithTimeout(ctx, opsCleanupBatchTimeout)
+		estimated, err := s.opsRepo.DeleteRequestDataCache(clearCtx, "")
+		cancel()
+		if err != nil {
+			return out, fmt.Errorf("truncate scheduled request data cache: %w", err)
+		}
+		out.requestDetails = estimated
+		out.requestDetailsTruncated = true
+		out.batches++
+	}
 
 	targets := []opsCleanupTarget{
 		{effective.ErrorLogRetentionDays, "ops_error_logs", "created_at", false, &out.errorLogs, ""},
@@ -362,6 +399,9 @@ func (s *OpsCleanupService) runCleanupOnce(ctx context.Context) (opsCleanupDelet
 	}
 
 	for _, t := range targets {
+		if out.requestDetailsTruncated && t.table == "ops_request_details" {
+			continue
+		}
 		cutoff, truncate, ok := opsCleanupPlan(now, t.retentionDays)
 		if !ok {
 			continue
@@ -378,6 +418,10 @@ func (s *OpsCleanupService) runCleanupOnce(ctx context.Context) (opsCleanupDelet
 			t.table, result.deleted, result.batches, result.throttled.Milliseconds())
 	}
 
+	// 全清后不再对新写入的请求快照执行本轮的到期删除。
+	if out.requestDetailsTruncated {
+		return out, nil
+	}
 	// 请求数据缓存按每条快照的 expires_at 过期，到期行在保留天数之外额外清理。
 	expired, err := deleteOldRowsByCTID(ctx, s.db, "ops_request_details", "expires_at", now, batchSize, batchPause, false)
 	if err != nil {

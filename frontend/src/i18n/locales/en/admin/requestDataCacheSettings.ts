@@ -3,6 +3,9 @@ export default {
   requestDataCacheSettings: {
     title: 'Data cache',
     description: 'Cache endpoint information for requests in usage records (inbound/upstream endpoint, method, model, status). Normal and error requests are configured separately. Entries expire automatically and can be cleared manually.',
+    scheduledClearAll: 'Clear all cached requests on schedule',
+    scheduledClearHint: 'Uses the data retention schedule in Ops. When off, cleanup only removes expired snapshots.',
+    scheduledClearWarning: 'Starting with the next scheduled cleanup after you save, TRUNCATE will remove all normal and error snapshots, including unexpired entries. This cannot be undone. It briefly locks the table and releases disk space.',
     normalTitle: 'Normal request cache',
     normalHint: 'Cache for successful requests. When enabled, every request writes an extra snapshot, so limit groups and duration as needed.',
     errorTitle: 'Error request cache',

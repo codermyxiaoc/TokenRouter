@@ -40,6 +40,19 @@
         :disabled="busy"
         @clear="askClear('error')"
       />
+      <!-- 整表清理独立于两类缓存的写入范围和有效期。 -->
+      <div class="rounded-lg border border-gray-200 p-5 dark:border-dark-600" data-testid="data-cache-schedule">
+        <div class="flex items-start justify-between gap-4">
+          <div class="min-w-0">
+            <h3 class="text-base font-semibold text-gray-900 dark:text-white">{{ t('admin.requestDataCacheSettings.scheduledClearAll') }}</h3>
+            <p class="mt-1 text-sm text-gray-500 dark:text-dark-400">{{ t('admin.requestDataCacheSettings.scheduledClearHint') }}</p>
+          </div>
+          <Toggle v-model="form.scheduled_clear_all" :disabled="busy" :aria-label="t('admin.requestDataCacheSettings.scheduledClearAll')" />
+        </div>
+        <p v-if="form.scheduled_clear_all" class="mt-3 text-sm text-amber-700 dark:text-amber-300" role="alert">
+          {{ t('admin.requestDataCacheSettings.scheduledClearWarning') }}
+        </p>
+      </div>
       <div class="flex justify-end">
         <button type="button" class="btn btn-primary" :disabled="busy || invalid" data-testid="data-cache-save" @click="save">
           {{ t('common.save') }}
@@ -64,6 +77,7 @@
 import { computed, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import Icon from '@/components/icons/Icon.vue'
+import Toggle from '@/components/common/Toggle.vue'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
 import RequestDataCacheScopeCard from './RequestDataCacheScopeCard.vue'
 import { requestDataCacheAPI, type RequestDataCacheKind, type RequestDataCacheSettings, type RequestDataCacheStats, type RequestDataCacheView } from '@/api/admin/requestDataCache'
@@ -94,6 +108,7 @@ const clearTargetLabel = computed(() => {
 // 用服务端返回的规范化结果覆盖本地表单，保证分组列表等字段始终有值。
 function applyView(view: RequestDataCacheView) {
   form.value = {
+    scheduled_clear_all: view.settings.scheduled_clear_all === true,
     normal: { ...view.settings.normal, group_ids: [...(view.settings.normal.group_ids ?? [])] },
     error: { ...view.settings.error, group_ids: [...(view.settings.error.group_ids ?? [])] }
   }

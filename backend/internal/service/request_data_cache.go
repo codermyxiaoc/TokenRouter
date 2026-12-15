@@ -47,8 +47,10 @@ type RequestDataCacheScope struct {
 
 // RequestDataCacheSettings 是请求数据缓存的完整配置。
 type RequestDataCacheSettings struct {
-	Normal RequestDataCacheScope `json:"normal"`
-	Error  RequestDataCacheScope `json:"error"`
+	// ScheduledClearAll 只在 Ops 定时清理执行时全清，保存设置本身不删除快照。
+	ScheduledClearAll bool                  `json:"scheduled_clear_all"`
+	Normal            RequestDataCacheScope `json:"normal"`
+	Error             RequestDataCacheScope `json:"error"`
 }
 
 // DefaultRequestDataCacheSettings 返回默认配置：普通请求默认不缓存；

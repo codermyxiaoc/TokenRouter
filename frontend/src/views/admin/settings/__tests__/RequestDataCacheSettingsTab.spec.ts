@@ -53,6 +53,7 @@ describe('数据缓存设置', () => {
     await wrapper.get('[data-testid="data-cache-save"]').trigger('click')
     await flushPromises()
     expect(api.update).toHaveBeenCalledWith({
+      scheduled_clear_all: false,
       normal: scope({ enabled: true }),
       error: scope({ enabled: true, ttl_minutes: 10080 }),
     })
@@ -78,6 +79,38 @@ describe('数据缓存设置', () => {
     resolveUpdate(view(scope({ enabled: true, all_groups: false, group_ids: [1] })))
     await flushPromises()
     expect(selector().attributes('data-disabled')).toBe('false')
+  })
+
+  it('旧设置默认不全清，开关保存只改变计划并可再次关闭', async () => {
+    api.update.mockImplementation(async (settings) => ({ ...view(), settings }))
+    const wrapper = await render()
+    const toggle = () => wrapper.get('[data-testid="data-cache-schedule"] .toggle')
+    const save = () => wrapper.get('[data-testid="data-cache-save"]').trigger('click')
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+    await toggle().trigger('click')
+    expect(wrapper.get('[role="alert"]').text()).toContain('scheduledClearWarning')
+    await save()
+    await flushPromises()
+    expect(api.update).toHaveBeenLastCalledWith({ ...view().settings, scheduled_clear_all: true })
+    expect(wrapper.find('[role="alert"]').exists()).toBe(true)
+    await toggle().trigger('click')
+    await save()
+    await flushPromises()
+    expect(api.update).toHaveBeenLastCalledWith({ ...view().settings, scheduled_clear_all: false })
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+    expect(api.clear).not.toHaveBeenCalled()
+  })
+
+  it('手动全清独立于定时开关，保留未保存的变更', async () => {
+    api.clear.mockResolvedValue({ ...view(), stats: { normal: 0, error: 0 }, deleted: 8 })
+    const wrapper = await render()
+    await wrapper.get('[data-testid="data-cache-schedule"] .toggle').trigger('click')
+    await wrapper.get('[data-testid="data-cache-clear-all"]').trigger('click')
+    await wrapper.get('[data-testid="confirm-ok"]').trigger('click')
+    await flushPromises()
+    expect(api.clear).toHaveBeenCalledWith('all')
+    expect(api.update).not.toHaveBeenCalled()
+    expect(wrapper.find('[role="alert"]').exists()).toBe(true)
   })
 
   it('手动清除错误请求缓存只清除错误类别并刷新条数', async () => {

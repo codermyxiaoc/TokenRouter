@@ -16,6 +16,8 @@ export interface RequestDataCacheScope {
 }
 
 export interface RequestDataCacheSettings {
+  /** 保存时不清理，下一次 Ops 清理任务清空全部普通和错误快照。 */
+  scheduled_clear_all: boolean
   normal: RequestDataCacheScope
   error: RequestDataCacheScope
 }

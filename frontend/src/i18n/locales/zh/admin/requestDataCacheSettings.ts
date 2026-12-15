@@ -3,6 +3,9 @@ export default {
   requestDataCacheSettings: {
     title: '数据缓存',
     description: '缓存使用记录中请求的端点信息（入站/上游端点、方法、模型、状态等），普通请求与错误请求分别设置。到期自动清理，也可手动清除。',
+    scheduledClearAll: '定时清空全部缓存',
+    scheduledClearHint: '跟随运维监控的“数据保留策略”清理计划执行。关闭时只清理到期快照。',
+    scheduledClearWarning: '保存后，从下一次清理任务开始，每次都会用 TRUNCATE 清空全部普通和错误请求快照，包括未到期的缓存。操作不可恢复，会短暂锁表并释放快照占用的磁盘空间。',
     normalTitle: '普通请求缓存',
     normalHint: '成功请求的数据缓存。开启后每条请求都会额外写入一份快照，请按需限定分组与时长。',
     errorTitle: '错误请求缓存',

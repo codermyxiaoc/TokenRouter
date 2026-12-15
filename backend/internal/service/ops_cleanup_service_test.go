@@ -165,3 +165,90 @@ func TestSleepOpsCleanupWithContextHonorsCancellation(t *testing.T) {
 type fakeErr string
 
 func (e fakeErr) Error() string { return string(e) }
+
+// 通过与手动全清相同的空类别调用仓库，不能对任一类别再次批删。
+type scheduledCacheRepo struct {
+	OpsRepository
+	kinds     []string
+	estimated int64
+	err       error
+}
+
+func (r *scheduledCacheRepo) DeleteRequestDataCache(ctx context.Context, kind string) (int64, error) {
+	r.kinds = append(r.kinds, kind)
+	return r.estimated, r.err
+}
+
+func TestOpsCleanupScheduledRequestDataCache(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+	settings := newRuntimeSettingRepoStub()
+	repo := &scheduledCacheRepo{estimated: 42}
+	svc := &OpsCleanupService{db: db, cfg: &config.Config{}, settingRepo: settings, opsRepo: repo, effective: config.OpsCleanupConfig{
+		Enabled: true, ErrorLogRetentionDays: 7, SystemLogRetentionDays: -1, MinuteMetricsRetentionDays: -1, HourlyMetricsRetentionDays: -1, BatchSize: 100,
+	}}
+	ctx := context.Background()
+	admin := &OpsService{opsRepo: repo, settingRepo: settings}
+	cfg := DefaultRequestDataCacheSettings()
+	require.False(t, cfg.ScheduledClearAll)
+	cfg.ScheduledClearAll = true
+	_, err = admin.UpdateRequestDataCacheSettings(ctx, &cfg)
+	require.NoError(t, err)
+	loaded, err := admin.GetRequestDataCacheSettings(ctx)
+	require.NoError(t, err)
+	require.True(t, loaded.ScheduledClearAll)
+	require.Empty(t, repo.kinds, "保存开关不能立即删除")
+	expectOtherTables := func() {
+		for _, table := range []string{"ops_error_logs", "ops_ingress_reject_aggregates", "ops_alert_events", "ops_system_log_cleanup_audits"} {
+			mock.ExpectExec("DELETE FROM "+table+" AS target").WithArgs(sqlmock.AnyArg(), 100).WillReturnResult(sqlmock.NewResult(0, 0))
+		}
+	}
+	for _, estimate := range []int64{42, 0} {
+		repo.estimated = estimate
+		expectOtherTables()
+		counts, err := svc.runCleanupOnce(ctx)
+		require.NoError(t, err)
+		require.Equal(t, estimate, counts.requestDetails)
+		require.Contains(t, counts.String(), "request_details_truncated=true")
+		require.NoError(t, mock.ExpectationsWereMet())
+	}
+	require.Equal(t, []string{"", ""}, repo.kinds)
+	// 关闭后恢复旧快照保留天数和两类快照自己的到期规则。
+	cfg.ScheduledClearAll = false
+	_, err = admin.UpdateRequestDataCacheSettings(ctx, &cfg)
+	require.NoError(t, err)
+	expectOtherTables()
+	mock.ExpectExec(`(?s)expires_at IS NULL.*DELETE FROM ops_request_details`).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(`(?s)WHERE expires_at < .*DELETE FROM ops_request_details`).WillReturnResult(sqlmock.NewResult(0, 3))
+	counts, err := svc.runCleanupOnce(ctx)
+	require.NoError(t, err)
+	require.False(t, counts.requestDetailsTruncated)
+	require.EqualValues(t, 4, counts.requestDetails)
+	require.Equal(t, []string{"", ""}, repo.kinds)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestOpsCleanupScheduledRequestDataCacheErrors(t *testing.T) {
+	settings := newRuntimeSettingRepoStub()
+	ctx := context.Background()
+	svc := &OpsCleanupService{settingRepo: settings, cfg: &config.Config{}}
+	for _, raw := range []string{"", `{}`, `{"scheduled_clear_all":"true"}`, `{"scheduled_clear_all":true,`, `{"scheduled_clear_all":true,"error":{"ttl_minutes":9999999}}`} {
+		settings.values[SettingKeyRequestDataCacheSettings] = raw
+		require.False(t, svc.scheduledRequestCacheClearAll(ctx))
+	}
+	settings.getValueFn = func(string) (string, error) { return "", errors.New("读取失败") }
+	require.False(t, svc.scheduledRequestCacheClearAll(ctx))
+	settings.getValueFn = nil
+	settings.values[SettingKeyRequestDataCacheSettings] = `{"scheduled_clear_all":true}`
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+	repo := &scheduledCacheRepo{err: errors.New("表锁超时")}
+	svc.db, svc.opsRepo = db, repo
+	counts, err := svc.runCleanupOnce(ctx)
+	require.ErrorIs(t, err, repo.err)
+	require.Equal(t, []string{""}, repo.kinds)
+	require.False(t, counts.requestDetailsTruncated)
+	require.NoError(t, mock.ExpectationsWereMet())
+}

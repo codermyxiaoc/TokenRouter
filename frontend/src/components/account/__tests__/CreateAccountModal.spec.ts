@@ -802,6 +802,27 @@ describe('CreateAccountModal OpenAI account options', () => {
     expect(apiMock.mock.calls[0]?.[0]?.credential_extras).not.toHaveProperty('model_mapping')
   })
 
+  it('Codex 导入仅保存明确开启的新版模板与用卡窗口', async () => {
+    const wrapper = mountModal()
+    await selectButtonByText(wrapper, 'OpenAI')
+    const field = (name: string) => wrapper.get(`[data-testid="create-${name}"]`)
+    expect(field('codex-latest-instructions').attributes('aria-checked')).toBe('false')
+    expect(field('auto-reset-credit').attributes('aria-checked')).toBe('false')
+    await field('codex-latest-instructions').trigger('click')
+    await field('auto-reset-credit').trigger('click')
+    await field('auto-reset-7d').setValue(false)
+    await field('auto-reset-threshold-5h').setValue('90')
+    await wrapper.get('form#create-account-form input[type="text"]').setValue('Codex import')
+    await wrapper.get('form#create-account-form').trigger('submit.prevent')
+    await wrapper.get('[data-testid="import-codex-session"]').trigger('click')
+    await flushPromises()
+    expect(importCodexSessionMock.mock.calls[0][0].extra).toMatchObject({
+      codex_latest_instructions_enabled: true, openai_auto_reset_credit_enabled: true,
+      auto_reset_credit_5h_threshold: 0.9, auto_reset_credit_7d_disabled: true
+    })
+    wrapper.unmount()
+  })
+
   it('为 Codex Session 导入显式保存空模型白名单', async () => {
     const wrapper = mountModal()
     await selectButtonByText(wrapper, 'OpenAI')

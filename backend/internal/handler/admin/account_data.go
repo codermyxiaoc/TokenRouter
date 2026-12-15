@@ -477,6 +477,8 @@ func (h *AccountHandler) importData(ctx context.Context, req DataImportRequest) 
 		}
 
 		applyOpenAIOAuthImportDefaults(&item, openAIOAuthImportDefaults)
+		// 文件和导入模板均不能替管理员授权自动用卡。
+		service.StripImportedAutoResetCredit(item.Extra)
 		enrichCredentialsFromIDToken(&item)
 
 		accountInput := &service.CreateAccountInput{

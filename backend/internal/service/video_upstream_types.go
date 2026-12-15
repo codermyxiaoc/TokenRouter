@@ -21,6 +21,8 @@ const (
 
 // VideoTaskSubmitRequest 保留入站原始参数；协议差异只影响路由和模型位置。
 type VideoTaskSubmitRequest struct {
+	// 仅由准入层传入，不能由请求体指定或写入上游协议。
+	Moderation      *ContentModerationAccountCheck `json:"-"`
 	Body            []byte
 	ContentType     string
 	InboundProtocol string

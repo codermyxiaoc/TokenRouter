@@ -172,6 +172,8 @@ type ContentModerationConfig struct {
 	SampleRate              int                               `json:"sample_rate"`
 	AllGroups               bool                              `json:"all_groups"`
 	GroupIDs                []int64                           `json:"group_ids"`
+	AccountExclusionEnabled bool                              `json:"account_exclusion_enabled"`
+	ExcludedAccountIDs      []int64                           `json:"excluded_account_ids"`
 	RecordNonHits           bool                              `json:"record_non_hits"`
 	Thresholds              map[string]float64                `json:"thresholds"`
 	WorkerCount             int                               `json:"worker_count"`
@@ -216,6 +218,9 @@ type ContentModerationConfigView struct {
 	SampleRate              int                                     `json:"sample_rate"`
 	AllGroups               bool                                    `json:"all_groups"`
 	GroupIDs                []int64                                 `json:"group_ids"`
+	AccountExclusionEnabled bool                                    `json:"account_exclusion_enabled"`
+	ExcludedAccountIDs      []int64                                 `json:"excluded_account_ids"`
+	ExcludedAccounts        []ContentModerationExcludedAccount      `json:"excluded_accounts"`
 	RecordNonHits           bool                                    `json:"record_non_hits"`
 	Thresholds              map[string]float64                      `json:"thresholds"`
 	WorkerCount             int                                     `json:"worker_count"`
@@ -340,6 +345,8 @@ type UpdateContentModerationConfigInput struct {
 	SampleRate              *int                                 `json:"sample_rate"`
 	AllGroups               *bool                                `json:"all_groups"`
 	GroupIDs                *[]int64                             `json:"group_ids"`
+	AccountExclusionEnabled *bool                                `json:"account_exclusion_enabled"`
+	ExcludedAccountIDs      *[]int64                             `json:"excluded_account_ids"`
 	RecordNonHits           *bool                                `json:"record_non_hits"`
 	Thresholds              *map[string]float64                  `json:"thresholds"`
 	WorkerCount             *int                                 `json:"worker_count"`
@@ -374,7 +381,9 @@ type ContentModerationModelFilter struct {
 
 // ContentModerationCheckInput 中 UserID 表示实际处置对象，BillingUserID 和 TeamID 仅表示归属。
 type ContentModerationCheckInput struct {
-	riskControlLogOnly bool // 在准入时固定，异步任务沿用该白名单快照。
+	FallbackGroupID    *int64 // 仅用于判断当前范围外的请求是否仍可能回退到需审核的分组。
+	AccountID          int64  // 仅填实际用于本次转发的上游账号，未选号时为零。
+	riskControlLogOnly bool   // 在准入时固定，异步任务沿用该白名单快照。
 	RequestID          string
 	UserID             int64
 	UserEmail          string
@@ -923,7 +932,7 @@ func (s *ContentModerationService) GetConfig(ctx context.Context) (*ContentModer
 	if err != nil {
 		return nil, err
 	}
-	return s.engineConfigView(cfg), nil
+	return s.accountConfigView(ctx, cfg), nil
 }
 
 func (s *ContentModerationService) UpdateConfig(ctx context.Context, input UpdateContentModerationConfigInput) (*ContentModerationConfigView, error) {
@@ -1027,6 +1036,14 @@ func (s *ContentModerationService) UpdateConfig(ctx context.Context, input Updat
 	if input.GroupIDs != nil {
 		cfg.GroupIDs = normalizeInt64IDs(*input.GroupIDs)
 	}
+	if input.AccountExclusionEnabled != nil {
+		cfg.AccountExclusionEnabled = *input.AccountExclusionEnabled
+	}
+	if input.ExcludedAccountIDs != nil {
+		if err := s.updateExcludedAccounts(ctx, cfg, *input.ExcludedAccountIDs); err != nil {
+			return nil, err
+		}
+	}
 	if input.RecordNonHits != nil {
 		cfg.RecordNonHits = *input.RecordNonHits
 	}
@@ -1069,7 +1086,7 @@ func (s *ContentModerationService) UpdateConfig(ctx context.Context, input Updat
 	s.replaceRuntimeConfig(cfg, raw)
 	// 代理选择可能已变化，下次审计调用必须重新解析。
 	s.moderationProxyCache.Store(nil)
-	return s.engineConfigView(cfg), nil
+	return s.accountConfigView(ctx, cfg), nil
 }
 
 func (s *ContentModerationService) TestAPIKeys(ctx context.Context, input TestContentModerationAPIKeysInput) (*TestContentModerationAPIKeysResult, error) {
@@ -1161,7 +1178,12 @@ func (s *ContentModerationService) TestAPIKeys(ctx context.Context, input TestCo
 }
 
 // @project-doc docs/domains/content_moderation.md#content_moderation_decision_pipeline
-func (s *ContentModerationService) Check(ctx context.Context, input ContentModerationCheckInput) (decision *ContentModerationDecision, err error) {
+func (s *ContentModerationService) Check(ctx context.Context, input ContentModerationCheckInput) (*ContentModerationDecision, error) {
+	_, decision, err := s.prepareCheck(ctx, input, false)
+	return decision, err
+}
+
+func (s *ContentModerationService) prepareCheck(ctx context.Context, input ContentModerationCheckInput, canDefer bool) (*ContentModerationAccountCheck, *ContentModerationDecision, error) {
 	allow := &ContentModerationDecision{Allowed: true, Action: ContentModerationActionAllow}
 	if s == nil || s.settingRepo == nil || s.repo == nil {
 		slog.Debug("content_moderation.skip_unavailable",
@@ -1170,7 +1192,7 @@ func (s *ContentModerationService) Check(ctx context.Context, input ContentModer
 			"group_id", contentModerationLogGroupID(input.GroupID),
 			"endpoint", input.Endpoint,
 			"protocol", input.Protocol)
-		return allow, nil
+		return nil, allow, nil
 	}
 	runtimeSnapshot, err := s.loadRuntimeSnapshot(ctx)
 	if err != nil {
@@ -1181,7 +1203,7 @@ func (s *ContentModerationService) Check(ctx context.Context, input ContentModer
 			"endpoint", input.Endpoint,
 			"protocol", input.Protocol,
 			"error", err)
-		return allow, nil
+		return nil, allow, nil
 	}
 	if !runtimeSnapshot.riskControlEnabled {
 		slog.Debug("content_moderation.skip_feature_disabled",
@@ -1190,7 +1212,7 @@ func (s *ContentModerationService) Check(ctx context.Context, input ContentModer
 			"group_id", contentModerationLogGroupID(input.GroupID),
 			"endpoint", input.Endpoint,
 			"protocol", input.Protocol)
-		return allow, nil
+		return nil, allow, nil
 	}
 	cfg := runtimeSnapshot.config
 	if !cfg.Enabled {
@@ -1200,7 +1222,7 @@ func (s *ContentModerationService) Check(ctx context.Context, input ContentModer
 			"group_id", contentModerationLogGroupID(input.GroupID),
 			"endpoint", input.Endpoint,
 			"protocol", input.Protocol)
-		return allow, nil
+		return nil, allow, nil
 	}
 	if cfg.Mode == ContentModerationModeOff {
 		slog.Debug("content_moderation.skip_mode_off",
@@ -1209,8 +1231,25 @@ func (s *ContentModerationService) Check(ctx context.Context, input ContentModer
 			"group_id", contentModerationLogGroupID(input.GroupID),
 			"endpoint", input.Endpoint,
 			"protocol", input.Protocol)
-		return allow, nil
+		return nil, allow, nil
 	}
+	if compiled := runtimeSnapshot.compiled; compiled != nil && len(compiled.excludedAccounts) > 0 {
+		if _, excluded := compiled.excludedAccounts[input.AccountID]; excluded {
+			return nil, allow, nil
+		}
+		// 只有明确承诺在真正选号后复查的入口才允许暂缓。普通 Check 未知账号时仍须审核。
+		if canDefer && input.AccountID == 0 && runtimeSnapshot.includesModel(input.Model) &&
+			(runtimeSnapshot.includesGroup(input.GroupID) || runtimeSnapshot.includesGroup(input.FallbackGroupID)) {
+			return newContentModerationAccountCheck(s, runtimeSnapshot, input), nil, nil
+		}
+	}
+	decision, err := s.checkWithSnapshot(ctx, input, runtimeSnapshot)
+	return nil, decision, err
+}
+
+func (s *ContentModerationService) checkWithSnapshot(ctx context.Context, input ContentModerationCheckInput, runtimeSnapshot *contentModerationRuntimeSnapshot) (decision *ContentModerationDecision, err error) {
+	cfg := runtimeSnapshot.config
+	allow := &ContentModerationDecision{Allowed: true, Action: ContentModerationActionAllow}
 	if !runtimeSnapshot.includesGroup(input.GroupID) {
 		slog.Debug("content_moderation.skip_group_out_of_scope",
 			"user_id", input.UserID,
@@ -3516,6 +3555,7 @@ func defaultContentModerationConfig() *ContentModerationConfig {
 		SampleRate:              100,
 		AllGroups:               true,
 		GroupIDs:                []int64{},
+		ExcludedAccountIDs:      []int64{},
 		RecordNonHits:           false,
 		Thresholds:              ContentModerationDefaultThresholds(),
 		WorkerCount:             defaultContentModerationWorkerCount,
@@ -3559,6 +3599,7 @@ func cloneContentModerationConfig(cfg *ContentModerationConfig) *ContentModerati
 	clone.APIKeys = append([]string(nil), cfg.APIKeys...)
 	clone.APIKeyMetadata = append([]ContentModerationAPIKeyMetadata(nil), cfg.APIKeyMetadata...)
 	clone.GroupIDs = append([]int64(nil), cfg.GroupIDs...)
+	clone.ExcludedAccountIDs = append([]int64(nil), cfg.ExcludedAccountIDs...)
 	clone.BlockedKeywords = append([]string(nil), cfg.BlockedKeywords...)
 	clone.Thresholds = cloneFloatMap(cfg.Thresholds)
 	clone.ModelFilter = ContentModerationModelFilter{
@@ -3669,6 +3710,7 @@ func (cfg *ContentModerationConfig) normalize() {
 		cfg.AuditToolOutputMaxChars = maxContentModerationAuditTextChars
 	}
 	cfg.GroupIDs = normalizeInt64IDs(cfg.GroupIDs)
+	cfg.ExcludedAccountIDs = normalizeInt64IDs(cfg.ExcludedAccountIDs)
 	cfg.Thresholds = mergeContentModerationThresholds(ContentModerationDefaultThresholds(), cfg.Thresholds)
 	cfg.BlockedKeywords = normalizeBlockedKeywords(cfg.BlockedKeywords)
 	cfg.KeywordBlockingMode = normalizeKeywordBlockingMode(cfg.KeywordBlockingMode)

@@ -91,7 +91,8 @@ func (h *OpenAIGatewayHandler) SystemOne(c *gin.Context) {
 	requestedModel = strings.TrimSpace(requestedModel)
 	reqLog = reqLog.With(zap.String("model", requestedModel))
 	// 结构化决策中的 state、题目与扩展字段同样属于用户输入。
-	if decision := h.checkContentModeration(c, reqLog, apiKey, subject, service.ContentModerationProtocolSystemOne, requestedModel, body); decision != nil && decision.Blocked {
+	pendingModeration, moderationDecision := prepareContentModeration(c, reqLog, h.contentModerationService, apiKey, subject, service.ContentModerationProtocolSystemOne, requestedModel, body)
+	if decision := moderationDecision; decision != nil && decision.Blocked {
 		h.errorResponse(c, contentModerationStatus(decision), contentModerationErrorCode(decision), decision.Message)
 		return
 	}
@@ -190,6 +191,11 @@ func (h *OpenAIGatewayHandler) SystemOne(c *gin.Context) {
 		if !acquired {
 			return
 		}
+		if decision := selectedAccountBlock(c, pendingModeration, account.ID, accountRelease); decision != nil {
+			h.errorResponse(c, contentModerationStatus(decision), contentModerationErrorCode(decision), decision.Message)
+			return
+		}
+
 		service.SetOpsLatencyMs(c, service.OpsRoutingLatencyMsKey, time.Since(routingStart).Milliseconds())
 		writerSizeBeforeForward := c.Writer.Size()
 		forwardStart := time.Now()

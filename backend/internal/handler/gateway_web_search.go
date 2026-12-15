@@ -96,7 +96,8 @@ func (h *GatewayHandler) WebSearch(c *gin.Context) {
 			"role": "user", "content": req.Query,
 		}},
 	})
-	if decision := h.checkContentModeration(c, reqLog, apiKey, subject, service.ContentModerationProtocolOpenAIChat, searchModel, auditBody); decision != nil && decision.Blocked {
+	pendingModeration, moderationDecision := prepareContentModeration(c, reqLog, h.contentModerationService, apiKey, subject, service.ContentModerationProtocolOpenAIChat, searchModel, auditBody)
+	if decision := moderationDecision; decision != nil && decision.Blocked {
 		c.JSON(contentModerationStatus(decision), gin.H{"error": gin.H{
 			"type": contentModerationErrorCode(decision), "message": decision.Message,
 		}})
@@ -168,6 +169,11 @@ func (h *GatewayHandler) WebSearch(c *gin.Context) {
 		}
 		account = selected.Account
 		accountReleaseFunc = release
+
+		if decision := selectedAccountBlock(c, pendingModeration, account.ID, nil); decision != nil {
+			h.chatCompletionsErrorResponse(c, contentModerationStatus(decision), contentModerationErrorCode(decision), decision.Message)
+			return
+		}
 
 		if isXSearch {
 			nativeResp, providerName, err = h.doGrokNativeXSearch(c.Request.Context(), c, account, req, searchModel, maxResults)

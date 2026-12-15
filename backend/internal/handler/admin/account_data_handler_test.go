@@ -551,3 +551,17 @@ func postImportAccountRaw(t *testing.T, router *gin.Engine, account map[string]a
 	router.ServeHTTP(rec, req)
 	return rec
 }
+
+// 不让另一环境导出的消费权限和运行态污染本地账号。
+func TestImportDataStripsAutoResetCredit(t *testing.T) {
+	router, admin := setupAccountDataRouterWithSettings(service.NewSettingService(&settingHandlerRepoStub{}, &config.Config{}))
+	postImportAccount(t, router, map[string]any{
+		"name": "openai-test", "platform": service.PlatformOpenAI, "type": service.AccountTypeOAuth,
+		"credentials": map[string]any{"access_token": "fixture"},
+		"extra":       map[string]any{service.OpenAIAutoResetCreditEnabledExtraKey: true, service.OpenAIAutoResetCreditStateExtraKey: map[string]any{"status": "success"}, "keep": true},
+	})
+	require.Len(t, admin.createdAccounts, 1)
+	require.NotContains(t, admin.createdAccounts[0].Extra, service.OpenAIAutoResetCreditEnabledExtraKey)
+	require.NotContains(t, admin.createdAccounts[0].Extra, service.OpenAIAutoResetCreditStateExtraKey)
+	require.Equal(t, true, admin.createdAccounts[0].Extra["keep"])
+}

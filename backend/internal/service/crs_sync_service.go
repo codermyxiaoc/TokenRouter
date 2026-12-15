@@ -818,6 +818,7 @@ func (s *CRSSyncService) SyncFromCRS(ctx context.Context, input SyncFromCRSInput
 			(!explicitTier && existing != nil && existing.GetCredential("base_url") != baseURL) {
 			delete(extra, OpenAIIgnoreDefaultServiceTierDowngradeExtraKey)
 		}
+		stripOpenAIAutoResetCreditManagedExtra(extra, true)
 		reconcileCRSOllamaCloudUsageExtra(existing, PlatformOpenAI, AccountTypeAPIKey, credentials, extra)
 
 		if existing == nil {
@@ -1153,7 +1154,8 @@ func (s *CRSSyncService) SyncFromCRS(ctx context.Context, input SyncFromCRSInput
 
 // CRS 的两类 OpenAI 账号都要先校验传入类型，再按凭据种类和地址决定是否保留计费例外。
 func mergeCRSOpenAIExtra(existing, updates map[string]any) (map[string]any, error) {
-	extra := mergeMap(existing, updates)
+	// 外部账号同步不能授予本站自动消费权限，保留本地管理员已配置的设置。
+	extra := mergeMap(existing, stripOpenAIAutoResetCreditManagedExtra(updates, true))
 	DiscardDeprecatedAccountExtra(extra)
 	if raw, present := extra[OpenAIIgnoreDefaultServiceTierDowngradeExtraKey]; present {
 		if _, ok := raw.(bool); !ok {

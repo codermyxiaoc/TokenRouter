@@ -185,7 +185,9 @@ func (h *OpenAIGatewayHandler) GrokVoice(c *gin.Context, endpoint string) {
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
+	var pendingModeration *service.ContentModerationAccountCheck
 	if endpoint == "tts" {
+		var moderationDecision *service.ContentModerationDecision
 		subject, _ := middleware2.GetAuthSubjectFromContext(c)
 		reqLog := requestLogger(c, "handler.openai_gateway.grok_voice", zap.String("endpoint", endpoint))
 		// TTS 请求使用 input 等字段，先归一为聊天消息以复用内容审计提取器。
@@ -197,7 +199,8 @@ func (h *OpenAIGatewayHandler) GrokVoice(c *gin.Context, endpoint string) {
 				auditBody = b
 			}
 		}
-		if decision := h.checkContentModeration(c, reqLog, apiKey, subject, service.ContentModerationProtocolOpenAIChat, "grok-4.5", auditBody); decision != nil && decision.Blocked {
+		pendingModeration, moderationDecision = prepareContentModeration(c, reqLog, h.contentModerationService, apiKey, subject, service.ContentModerationProtocolOpenAIChat, "grok-4.5", auditBody)
+		if decision := moderationDecision; decision != nil && decision.Blocked {
 			h.errorResponse(c, contentModerationStatus(decision), contentModerationErrorCode(decision), decision.Message)
 			return
 		}
@@ -240,6 +243,11 @@ func (h *OpenAIGatewayHandler) GrokVoice(c *gin.Context, endpoint string) {
 		if !acquired {
 			return
 		}
+		if decision := selectedAccountBlock(c, pendingModeration, account.ID, release); decision != nil {
+			h.errorResponse(c, contentModerationStatus(decision), contentModerationErrorCode(decision), decision.Message)
+			return
+		}
+
 		result, forwardErr := func() (*service.OpenAIForwardResult, error) {
 			defer release()
 			return h.gatewayService.ForwardGrokVoice(c.Request.Context(), c, account, endpoint, body, contentType)

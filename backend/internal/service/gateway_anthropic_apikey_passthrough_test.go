@@ -439,6 +439,7 @@ func TestGatewayService_AnthropicAPIKeyPassthrough_ModelMappingEdgeCases(t *test
 				result, err := svc.Forward(context.Background(), c, account, parsed)
 				require.NoError(t, err)
 				require.NotNil(t, result)
+				require.Empty(t, result.UpstreamResponseModel, "上游未声明模型时不能使用发送模型")
 				require.Equal(t, tt.expectedModel, gjson.GetBytes(upstream.lastBody, "model").String(),
 					"Forward 上游请求体中的模型应为: %s", tt.expectedModel)
 			} else {

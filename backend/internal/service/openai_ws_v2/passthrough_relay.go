@@ -38,6 +38,8 @@ type Usage struct {
 
 type RelayResult struct {
 	RequestModel string
+	// 仅保留最后一轮上游终态声明的模型，不能复用其他轮次或请求中的模型名。
+	ResponseModel string
 	// ResponseServiceTier 是终止响应声明的上游实际服务档位。
 	ResponseServiceTier string
 	Usage               Usage
@@ -55,6 +57,7 @@ type RelayResult struct {
 
 type RelayTurnResult struct {
 	RequestModel        string
+	ResponseModel       string
 	ResponseServiceTier string
 	Usage               Usage
 	RequestID           string
@@ -113,6 +116,7 @@ type relayState struct {
 	requestModel            string
 	pendingTurnStart        atomic.Pointer[time.Time]
 	lastResponseID          string
+	lastResponseModel       string
 	lastResponseServiceTier string
 	terminalEventType       string
 	firstTokenMs            *int
@@ -133,6 +137,7 @@ type observedUpstreamEvent struct {
 	terminal            bool
 	eventType           string
 	responseID          string
+	responseModel       string
 	responseServiceTier string
 	usage               Usage
 	startedAt           time.Time
@@ -813,6 +818,13 @@ func observeUpstreamMessage(
 		if turnTiming == nil {
 			turnTiming = state.activeTurn
 		}
+		// 在任何下游模型还原之前读取原始终态，空值同样覆盖上一轮。
+		for _, value := range gjson.GetManyBytes(message, "response.model", "model") {
+			if value.Type == gjson.String && strings.TrimSpace(value.String()) != "" && gjson.ValidBytes(message) {
+				observed.responseModel = strings.TrimSpace(value.String())
+				break
+			}
+		}
 		observeRelayTurnResponseServiceTier(turnTiming, firstRelayResponseServiceTier(message))
 	}
 	if !isTerminalEvent(eventType) {
@@ -873,6 +885,7 @@ func finalizeObservedRelayTerminal(state *relayState, observed observedUpstreamE
 		return observedUpstreamEvent{}
 	}
 	observed.terminal = true
+	state.lastResponseModel = observed.responseModel
 	responseID := strings.TrimSpace(observed.responseID)
 	if responseID != "" {
 		state.lastResponseID = responseID
@@ -912,6 +925,7 @@ func emitTurnComplete(
 	}
 	onTurnComplete(RelayTurnResult{
 		RequestModel:        requestModel,
+		ResponseModel:       observed.responseModel,
 		ResponseServiceTier: observed.responseServiceTier,
 		Usage:               observed.usage,
 		RequestID:           responseID,
@@ -1289,6 +1303,7 @@ func enrichResult(result *RelayResult, state *relayState, duration time.Duration
 		return
 	}
 	result.RequestModel = state.requestModel
+	result.ResponseModel = state.lastResponseModel
 	result.ResponseServiceTier = state.lastResponseServiceTier
 	result.Usage = state.usage
 	result.RequestID = state.lastResponseID

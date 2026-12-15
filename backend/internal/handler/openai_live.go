@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	infraerrors "github.com/TokenFlux/TokenRouter/internal/pkg/errors"
 	"github.com/TokenFlux/TokenRouter/internal/pkg/ip"
 	middleware2 "github.com/TokenFlux/TokenRouter/internal/server/middleware"
 	"github.com/TokenFlux/TokenRouter/internal/service"
@@ -70,15 +71,17 @@ func (h *OpenAIGatewayHandler) Live(c *gin.Context) {
 	)
 	// fork 未保留上游统一安全审计模块，Live 请求继续走现有内容审核链路。
 	setOpenAICyberWarningRequestSnapshot(c, service.ContentModerationProtocolOpenAIResponses, request.Session)
-	if decision := h.checkContentModeration(
+	pendingModeration, moderationDecision := prepareContentModeration(
 		c,
 		reqLog,
+		h.contentModerationService,
 		apiKey,
 		subject,
 		service.ContentModerationProtocolOpenAIResponses,
 		model,
 		request.Session,
-	); decision != nil && decision.Blocked {
+	)
+	if decision := moderationDecision; decision != nil && decision.Blocked {
 		h.errorResponse(c, contentModerationStatus(decision), contentModerationErrorCode(decision), decision.Message)
 		return
 	}
@@ -119,6 +122,7 @@ func (h *OpenAIGatewayHandler) Live(c *gin.Context) {
 	}
 	defer userRelease()
 
+	request.Moderation = pendingModeration
 	identity := liveCallIdentity(c, apiKey, subject.UserID, subscription)
 	created, err := h.gatewayService.CreateLiveCall(c.Request.Context(), request, identity, subject.Concurrency)
 	if err != nil {
@@ -190,6 +194,9 @@ func liveCallIdentity(
 
 func (h *OpenAIGatewayHandler) writeLiveCreateError(c *gin.Context, err error) {
 	switch {
+	case infraerrors.Reason(err) == "content_policy_violation":
+		service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalPolicyDenied)
+		h.errorResponse(c, infraerrors.Code(err), infraerrors.Reason(err), infraerrors.Message(err))
 	case errors.Is(err, service.ErrLiveConcurrencyFull):
 		h.errorResponse(c, http.StatusTooManyRequests, "rate_limit_error", "Live concurrency limit reached")
 	case errors.Is(err, service.ErrLiveClientPolicyDenied):

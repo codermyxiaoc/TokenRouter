@@ -1131,10 +1131,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 	}
 
 	sendAndRelay := func(turn int, lease *openAIWSConnLease, payload []byte, payloadBytes int, originalModel string, routingModel string, imageBillingModel string, imageSizeTier string, imageInputSize string, requestedReasoningEffort *string, allowPrevResponseRecovery bool) (*OpenAIForwardResult, error) {
-		responseModelObserver := upstreamResponseModelObserverFromContext(c)
-		if responseModelObserver == nil {
-			responseModelObserver = beginUpstreamResponseModelObservation(c)
-		}
+		responseModelObserver := beginWSResponseModelObservation(c)
 		if lease == nil {
 			return nil, errors.New("upstream websocket lease is nil")
 		}
@@ -1483,6 +1480,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 					Usage:                       usage,
 					Model:                       originalModel,
 					UpstreamModel:               mappedModel,
+					UpstreamResponseModel:       responseModelObserver.displayModel(),
 					UpstreamResponseServiceTier: responseModelObserver.ServiceTier(),
 					ServiceTier:                 resolvedOpenAIUpstreamServiceTierFromObserver(responseModelObserver, extractOpenAIServiceTierFromBody(payload)),
 					ReasoningEffort:             ApplyThinkingEnabledFallback(extractOpenAIReasoningEffortFromBody(payload, mappedModel, originalModel), payload, mappedModel),

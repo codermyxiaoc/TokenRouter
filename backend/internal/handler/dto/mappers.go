@@ -893,6 +893,16 @@ func UsageLogFromService(l *service.UsageLog) *UsageLog {
 	return &u
 }
 
+// ApplyResponseModel 仅供已核实授权的用户视图调用，缺少上游声明时不推断模型。
+func (u *UsageLog) ApplyResponseModel(l *service.UsageLog) {
+	if u == nil || l == nil || l.UpstreamResponseModel == nil {
+		return
+	}
+	if model := strings.TrimSpace(*l.UpstreamResponseModel); model != "" && model != strings.TrimSpace(u.Model) {
+		u.ResponseModel = &model
+	}
+}
+
 // UsageLogFromServiceAdmin converts a service UsageLog to DTO for admin users.
 // It includes minimal Account info (ID, Name only) and IP address.
 func UsageLogFromServiceAdmin(l *service.UsageLog) *AdminUsageLog {

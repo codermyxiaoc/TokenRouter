@@ -360,6 +360,63 @@ describe('EditAccountModal', () => {
     listTLSProfilesMock.mockResolvedValue([])
   })
 
+  // 模板选择和自动重置分别授权，不允许只改名称就触发上游消费。
+  it('旧 OAuth 账号默认关闭两项，开启自动用卡必须选择有效窗口', async () => {
+    const account = buildOpenAIOAuthAccount()
+    updateAccountMock.mockResolvedValue(account)
+    const wrapper = mountModal(account)
+    const field = (name: string) => wrapper.get(`[data-testid="edit-${name}"]`)
+    expect(field('codex-latest-instructions').attributes('aria-checked')).toBe('false')
+    expect(field('auto-reset-credit').attributes('aria-checked')).toBe('false')
+    await field('auto-reset-credit').trigger('click')
+    await field('auto-reset-5h').setValue(false)
+    await field('auto-reset-7d').setValue(false)
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    expect(updateAccountMock).not.toHaveBeenCalled()
+    await field('auto-reset-7d').setValue(true)
+    await field('auto-reset-threshold-7d').setValue('95.5')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    const extra = updateAccountMock.mock.calls[0][1].extra
+    expect(extra).toMatchObject({
+      openai_auto_reset_credit_enabled: true,
+      auto_reset_credit_7d_threshold: 0.955,
+      auto_reset_credit_5h_disabled: true,
+      auto_reset_credit_7d_disabled: false
+    })
+    expect(extra).not.toHaveProperty('codex_latest_instructions_enabled')
+    wrapper.unmount()
+  })
+
+  it('保持自定义用卡阈值，关闭时移除授权，保留独立模板开关', async () => {
+    const account = buildOpenAIOAuthAccount()
+    account.extra = { codex_latest_instructions_enabled: true, openai_auto_reset_credit_enabled: true,
+      auto_reset_credit_5h_threshold: 0.81, auto_reset_credit_7d_disabled: true, codex_auto_reset_credit_state: { status: 'available' } }
+    updateAccountMock.mockResolvedValue(account)
+    const wrapper = mountModal(account)
+    const field = (name: string) => wrapper.get(`[data-testid="edit-${name}"]`)
+    expect((field('auto-reset-threshold-5h').element as HTMLInputElement).value).toBe('81')
+    expect((field('auto-reset-7d').element as HTMLInputElement).checked).toBe(false)
+    await field('auto-reset-credit').trigger('click')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    const extra = updateAccountMock.mock.calls[0][1].extra
+    expect(extra.codex_latest_instructions_enabled).toBe(true)
+    expect(extra).not.toHaveProperty('openai_auto_reset_credit_enabled')
+    expect(extra).not.toHaveProperty('codex_auto_reset_credit_state')
+    expect(extra).not.toHaveProperty('auto_reset_credit_5h_threshold')
+    wrapper.unmount()
+  })
+
+  it('API Key 与影子账号不提供自动用卡，Setup Token 只能切换模板', async () => {
+    for (const account of [buildAccount(), { ...buildOpenAIOAuthAccount(), parent_account_id: 99 }, { ...buildOpenAIOAuthAccount(), type: 'setup-token' }]) {
+      const wrapper = mountModal(account)
+      expect(wrapper.find('[data-testid="edit-auto-reset-credit"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="edit-codex-latest-instructions"]').exists()).toBe(account.type === 'setup-token')
+      wrapper.unmount()
+    }
+  })
+
   // 已开启压缩的账号仅编辑名称时，不能把原设置静默清除。
   it.each(['oauth', 'setup-token'])('编辑 %s 账号时保留已开启的 Codex 压缩', async (type) => {
     const account = buildOpenAIOAuthAccount()

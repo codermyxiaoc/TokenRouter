@@ -174,6 +174,7 @@ func registerContentModerationRoutes(admin *gin.RouterGroup, h *handler.Handlers
 	risk := admin.Group("/risk-control")
 	{
 		risk.GET("/config", h.Admin.ContentModeration.GetConfig)
+		risk.GET("/accounts/search", h.Admin.ContentModeration.SearchAccounts)
 		risk.PUT("/config", h.Admin.ContentModeration.UpdateConfig)
 		risk.POST("/api-keys/test", h.Admin.ContentModeration.TestAPIKeys)
 		risk.GET("/status", h.Admin.ContentModeration.GetStatus)

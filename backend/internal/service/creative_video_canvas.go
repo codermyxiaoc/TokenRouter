@@ -12,6 +12,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	infraerrors "github.com/TokenFlux/TokenRouter/internal/pkg/errors"
 )
 
 type creativeVideoKeyReader interface {
@@ -27,7 +29,7 @@ type creativeVideoSubscriptions interface {
 	GetUsableSubscription(context.Context, int64, ...int64) (*UserSubscription, bool, error)
 }
 type creativeVideoModeration interface {
-	Check(context.Context, ContentModerationCheckInput) (*ContentModerationDecision, error)
+	PrepareAccountModeration(context.Context, ContentModerationCheckInput) (*ContentModerationAccountCheck, *ContentModerationDecision, error)
 }
 
 // CreativeVideoCanvasExecutor 只桥接现有视频任务，画布不另建预扣、结算或退款账本。
@@ -154,10 +156,13 @@ func (s *CreativeVideoCanvasExecutor) Submit(ctx context.Context, e *CreativeCan
 	if err != nil {
 		return "", err
 	}
+	var pendingModeration *ContentModerationAccountCheck
 	if s.moderation != nil {
 		payload, _ := json.Marshal(map[string]any{"model": e.Params.Model, "prompt": e.Params.Prompt, "images": images})
-		decision, moderationErr := s.moderation.Check(ctx, ContentModerationCheckInput{RequestID: idempotency, UserID: user.ID, BillingUserID: user.ID, APIKeyID: key.ID, GroupID: &group.ID, GroupName: group.Name, Endpoint: "/api/v1/creative/canvases/executions", Provider: PlatformVideo, Model: e.Params.Model, Protocol: ContentModerationProtocolOpenAIImages, Body: payload, NoMediaRetention: true})
-		// 审核服务错误仍遵循现有 fail-open；命中阻断必须发生在并发和预扣之前。
+		var decision *ContentModerationDecision
+		var moderationErr error
+		pendingModeration, decision, moderationErr = s.moderation.PrepareAccountModeration(ctx, ContentModerationCheckInput{RequestID: idempotency, UserID: user.ID, BillingUserID: user.ID, APIKeyID: key.ID, GroupID: &group.ID, GroupName: group.Name, Endpoint: "/api/v1/creative/canvases/executions", Provider: PlatformVideo, Model: e.Params.Model, Protocol: ContentModerationProtocolOpenAIImages, Body: payload, NoMediaRetention: true})
+		// 默认在并发前审核；启用账号豁免时由视频任务服务在实际选号后、预扣前审查。
 		if moderationErr == nil && decision != nil && decision.Blocked {
 			return "", ErrCreativeContentBlocked
 		}
@@ -180,13 +185,16 @@ func (s *CreativeVideoCanvasExecutor) Submit(ctx context.Context, e *CreativeCan
 		return "", err
 	}
 	// 画布与正式 /v1/videos 走同一统一链路：协议由账号对该模型的绑定决定，画布端点只用于目录归类。
-	response, err := s.tasks.Submit(ctx, key, VideoTaskSubmitRequest{Body: body, Canonical: canonical, ContentType: "application/json", InboundProtocol: string(VideoEndpointOpenAIVideos), IdempotencyKey: idempotency, canvasAdaptiveRatio: adaptiveRatio, canvasMaxReferenceImageBytes: maxReferenceImageBytes, canvasPrepareReferences: newCreativeVideoReferencePreparer(s.references, user.ID, videoAssets...)})
+	response, err := s.tasks.Submit(ctx, key, VideoTaskSubmitRequest{Moderation: pendingModeration, Body: body, Canonical: canonical, ContentType: "application/json", InboundProtocol: string(VideoEndpointOpenAIVideos), IdempotencyKey: idempotency, canvasAdaptiveRatio: adaptiveRatio, canvasMaxReferenceImageBytes: maxReferenceImageBytes, canvasPrepareReferences: newCreativeVideoReferencePreparer(s.references, user.ID, videoAssets...)})
 	if err != nil {
 		// 预扣后保存失败也可能已经存在任务，必须先绑定原账本，不能让画布丢掉冻结金额。
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		defer cancel()
 		if recovered, recoverErr := s.Recover(cleanup, e); recovered != "" || recoverErr != nil {
 			return recovered, recoverErr
+		}
+		if infraerrors.Reason(err) == "content_policy_violation" {
+			return "", ErrCreativeContentBlocked
 		}
 		return "", err
 	}

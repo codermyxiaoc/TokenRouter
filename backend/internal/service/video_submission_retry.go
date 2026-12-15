@@ -239,6 +239,12 @@ func (s *VideoTaskService) nextRejectedVideoAccount(ctx context.Context, key *AP
 			}
 			continue
 		}
+		if err := req.Moderation.checkAccount(ctx, next.Account.ID); err != nil {
+			if next.Release != nil {
+				next.Release()
+			}
+			return nil, nil, err
+		}
 		moved, err := repo.SwitchRejected(ctx, task.ID, task.LeaseToken, next.Target, next.Metadata, next.Account.BillingRateMultiplier(), limit)
 		if err == nil {
 			return moved, next, nil

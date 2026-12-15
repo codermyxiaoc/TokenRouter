@@ -2147,6 +2147,8 @@ export interface UsageLog {
   account_id: number | null
   request_id: string
   model: string
+  /** 仅在渠道授权且上游声明与请求模型不同时出现。 */
+  response_model?: string | null
   service_tier?: string | null
   reasoning_effort?: string | null
   requested_reasoning_effort?: string | null

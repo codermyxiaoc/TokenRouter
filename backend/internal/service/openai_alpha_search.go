@@ -138,7 +138,7 @@ func (s *OpenAIGatewayService) ForwardAlphaSearch(
 	}
 
 	if !account.IsShadow() {
-		s.UpdateCodexUsageSnapshotFromHeaders(ctx, account.ID, resp.Header)
+		s.UpdateCodexUsageSnapshotFromHeaders(ctx, account, resp.Header)
 	}
 	s.WriteAlphaSearchResponse(c, resp.StatusCode, resp.Header, respBody)
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
@@ -236,7 +236,7 @@ func (s *OpenAIGatewayService) forwardAlphaSearchViaResponsesWebSearch(
 	}
 
 	if !account.IsShadow() {
-		s.UpdateCodexUsageSnapshotFromHeaders(ctx, account.ID, resp.Header)
+		s.UpdateCodexUsageSnapshotFromHeaders(ctx, account, resp.Header)
 	}
 	alphaRespBody, err := openAIAlphaSearchResponseFromResponsesSSE(respBody)
 	if err != nil {

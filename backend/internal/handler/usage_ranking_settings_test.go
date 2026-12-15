@@ -61,7 +61,7 @@ func (r *usageRankingRepoCapture) GetUsageRanking(_ context.Context, _, _ time.T
 func newUsageRankingSettingsRouter(repo *usageRankingRepoCapture, values map[string]string) *gin.Engine {
 	gin.SetMode(gin.TestMode)
 	settingSvc := service.NewSettingService(&usageRankingSettingRepoStub{values: values}, nil)
-	h := NewUsageHandler(service.NewUsageService(repo), nil, nil, settingSvc)
+	h := NewUsageHandler(service.NewUsageService(repo), nil, nil, settingSvc, nil)
 	router := gin.New()
 	router.Use(func(c *gin.Context) {
 		c.Set(string(middleware2.ContextKeyUser), middleware2.AuthSubject{UserID: 42})

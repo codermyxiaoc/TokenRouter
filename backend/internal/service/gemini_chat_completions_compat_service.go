@@ -166,6 +166,7 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsOpenAICompat(
 	clientToolMapping apicompat.ResponsesClientToolMapping,
 	turn *geminiResponsesTurn,
 ) (*ForwardResult, error) {
+	beginUpstreamResponseModelObservation(c)
 	var req struct {
 		Model  string `json:"model"`
 		Stream bool   `json:"stream"`
@@ -370,7 +371,9 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsOpenAICompat(
 		clientDisconnect = streamRes.clientDisconnect
 		streamFinished = streamRes.finished
 	} else if useUpstreamStream {
-		collected, usageObj, err := collectGeminiSSE(resp.Body, account.Type == AccountTypeOAuth)
+		collected, usageObj, _, err := collectGeminiSSEObserved(resp.Body, account.Type == AccountTypeOAuth, func(raw []byte) {
+			observeGeminiResponseModel(c, raw)
+		})
 		if err != nil {
 			return nil, s.writeGeminiOpenAICompatError(c, protocol, http.StatusBadGateway, "upstream_error", "Failed to read upstream stream")
 		}
@@ -425,19 +428,20 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsOpenAICompat(
 	}
 
 	return &ForwardResult{
-		RequestID:        requestID,
-		UpstreamHeaders:  resp.Header,
-		Usage:            *usage,
-		Model:            originalModel,
-		UpstreamModel:    mappedModel,
-		Stream:           clientStream,
-		Duration:         time.Since(startTime),
-		FirstTokenMs:     firstTokenMs,
-		ReasoningEffort:  reasoningEffort,
-		ImageCount:       imageCount,
-		ImageSize:        imageSize,
-		ImageInputSize:   imageInputSize,
-		ClientDisconnect: clientDisconnect,
+		RequestID:             requestID,
+		UpstreamHeaders:       resp.Header,
+		Usage:                 *usage,
+		Model:                 originalModel,
+		UpstreamModel:         mappedModel,
+		UpstreamResponseModel: observedUpstreamResponseModel(c),
+		Stream:                clientStream,
+		Duration:              time.Since(startTime),
+		FirstTokenMs:          firstTokenMs,
+		ReasoningEffort:       reasoningEffort,
+		ImageCount:            imageCount,
+		ImageSize:             imageSize,
+		ImageInputSize:        imageInputSize,
+		ClientDisconnect:      clientDisconnect,
 		// Vertex 多区域端点按 1.1 倍计价，只作用于默认模型价。
 		UpstreamPriceMultiplier: VertexUpstreamPriceMultiplier(account, mappedModel, ""),
 	}, nil
@@ -603,6 +607,7 @@ func (s *GeminiMessagesCompatService) handleChatCompletionsNonStreamingResponseF
 	}
 
 	var geminiResp map[string]any
+	observeGeminiResponseModel(c, respBody)
 	if err := json.Unmarshal(respBody, &geminiResp); err != nil {
 		return nil, s.writeChatCompletionsError(c, http.StatusBadGateway, "upstream_error", "Failed to parse upstream response")
 	}
@@ -718,6 +723,7 @@ func (s *GeminiMessagesCompatService) handleResponsesNonStreamingResponseFromGem
 	}
 
 	var geminiResp map[string]any
+	observeGeminiResponseModel(c, respBody)
 	if err := json.Unmarshal(respBody, &geminiResp); err != nil {
 		return nil, s.writeGeminiOpenAICompatError(c, geminiOpenAICompatResponses, http.StatusBadGateway, "upstream_error", "Failed to parse upstream response")
 	}
@@ -927,6 +933,7 @@ func (s *GeminiMessagesCompatService) handleOpenAICompatStreamingResponseFromGem
 
 					var geminiResp map[string]any
 					if err := json.Unmarshal(rawBytes, &geminiResp); err == nil {
+						observeGeminiResponseModel(c, rawBytes)
 						grounding.Observe(geminiResp)
 						if firstChunk {
 							firstChunk = false

@@ -130,6 +130,7 @@ type UsageHandler struct {
 	apiKeyService  *service.APIKeyService
 	opsService     *service.OpsService
 	settingService *service.SettingService
+	channelService *service.ChannelService
 }
 
 // NewUsageHandler 创建用户侧用量处理器。
@@ -138,13 +139,41 @@ func NewUsageHandler(
 	apiKeyService *service.APIKeyService,
 	opsService *service.OpsService,
 	settingService *service.SettingService,
+	channelService *service.ChannelService,
 ) *UsageHandler {
 	return &UsageHandler{
 		usageService:   usageService,
 		apiKeyService:  apiKeyService,
 		opsService:     opsService,
 		settingService: settingService,
+		channelService: channelService,
 	}
+}
+
+// @project-doc docs/domains/routing_and_billing.md#usage_response_model
+// 使用记录列表可包括团队其他成员的账单，响应模型只提供给实际请求人。
+func (h *UsageHandler) userUsageLogs(c *gin.Context, userID int64, records []service.UsageLog) []dto.UsageLog {
+	var ids []int64
+	seen := make(map[int64]bool)
+	for i := range records {
+		r := &records[i]
+		if r.UserID == userID && r.UpstreamResponseModel != nil && r.ChannelID != nil && *r.ChannelID > 0 && !seen[*r.ChannelID] {
+			seen[*r.ChannelID] = true
+			ids = append(ids, *r.ChannelID)
+		}
+	}
+	allowed := h.channelService.ResponseModelExposedChannels(c.Request.Context(), ids)
+	language := c.GetHeader("Accept-Language")
+	out := make([]dto.UsageLog, len(records))
+	for i := range records {
+		r := &records[i]
+		item := dto.UsageLogFromService(r).Localized(language)
+		if r.UserID == userID && r.ChannelID != nil && allowed[*r.ChannelID] {
+			item.ApplyResponseModel(r)
+		}
+		out[i] = *item
+	}
+	return out
 }
 
 func (h *UsageHandler) parseUserUsageFilters(c *gin.Context, requireRange bool) (*userUsageFilters, bool) {
@@ -333,10 +362,7 @@ func (h *UsageHandler) List(c *gin.Context) {
 		return
 	}
 
-	out := make([]dto.UsageLog, 0, len(records))
-	for i := range records {
-		out = append(out, *dto.UsageLogFromService(&records[i]).Localized(c.GetHeader("Accept-Language")))
-	}
+	out := h.userUsageLogs(c, parsed.Filters.UserID, records)
 	response.Paginated(c, out, result.Total, page, pageSize)
 }
 
@@ -490,7 +516,7 @@ func (h *UsageHandler) GetByID(c *gin.Context) {
 		return
 	}
 
-	response.Success(c, dto.UsageLogFromService(record).Localized(c.GetHeader("Accept-Language")))
+	response.Success(c, h.userUsageLogs(c, subject.UserID, []service.UsageLog{*record})[0])
 }
 
 // Ranking 获取指定时间范围内的用量排行。

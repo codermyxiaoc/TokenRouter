@@ -2,6 +2,8 @@ package service
 
 import (
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -12,19 +14,8 @@ const (
 	upstreamResponseModelMaxLength          = 200
 )
 
-// upstreamResponseModelObserver tracks one forwarding attempt (or one WS turn).
-// A terminal declaration wins over an earlier declaration; otherwise the first
-// declaration is retained. Observation never affects the forwarding path.
-//
-// Billing normally ignores the observed model as well; the only exception is a
-// channel explicitly configured with billing_model_source = response_model,
-// where a conflict flag makes billing fall back to the baseline model
-// (see responseModelBillingDeclaration).
-//
-// The same observer also records the service tier the upstream reports having
-// used (OpenAI service_tier, Anthropic usage.speed). The observed tier stays
-// separate from the final outbound request tier until usage recording resolves
-// the billable tier for the selected credential protocol.
+// 每次转发或每轮 WebSocket 独立观测原始响应。模型声明仅用于展示，
+// 不改变转发、模型恢复或计费。服务档位仍由原有结算逻辑单独裁决。
 type upstreamResponseModelObserver struct {
 	first    string
 	terminal string
@@ -58,9 +49,9 @@ func normalizeObservedUpstreamResponseModel(model string) string {
 	if model == "" {
 		return ""
 	}
-	runes := []rune(model)
-	if len(runes) > upstreamResponseModelMaxLength {
-		model = string(runes[:upstreamResponseModelMaxLength])
+	// 截断可能生成另一个看起来合法的模型名，超长声明不展示。
+	if utf8.RuneCountInString(model) > upstreamResponseModelMaxLength {
+		return ""
 	}
 	return model
 }
@@ -171,6 +162,56 @@ func (o *upstreamResponseModelObserver) Conflict() bool {
 	return o != nil && o.conflict
 }
 
+// 终态声明优先。缺少终态且流中声明冲突时无法确认响应模型。
+func (o *upstreamResponseModelObserver) displayModel() string {
+	if o == nil || (o.terminal == "" && o.conflict) {
+		return ""
+	}
+	return o.Model()
+}
+
+func observedUpstreamResponseModel(c *gin.Context) string {
+	return upstreamResponseModelObserverFromContext(c).displayModel()
+}
+
+// WebSocket 可跨轮次复用请求上下文。只重置模型观测，保留原服务档位的处理逻辑。
+func beginWSResponseModelObservation(c *gin.Context) *upstreamResponseModelObserver {
+	observer := upstreamResponseModelObserverFromContext(c)
+	if observer == nil {
+		return beginUpstreamResponseModelObservation(c)
+	}
+	observer.first, observer.terminal, observer.conflict = "", "", false
+	return observer
+}
+
+// 只保存明确授权的模型名。拒绝控制字符，避免异常声明破坏用量写入或伪装成多行映射。
+func (f ChannelUsageFields) responseModel(model string) *string {
+	if !f.ExposeResponseModel || f.ChannelID <= 0 {
+		return nil
+	}
+	model = normalizeObservedUpstreamResponseModel(model)
+	if model == "" || strings.IndexFunc(model, unicode.IsControl) >= 0 ||
+		strings.Contains(model, "→") || strings.Contains(model, "->") ||
+		!utf8.ValidString(model) {
+		return nil
+	}
+	return &model
+}
+
+// 原生 Messages 的计费档位由已有 usage 解析器负责，这里只观测模型，避免影响结算。
+func observeAnthropicResponseModel(c *gin.Context, payload []byte) {
+	if observer := upstreamResponseModelObserverFromContext(c); observer != nil {
+		observer.Observe(firstValidTrimmedGJSONModel(payload, "message.model", "model"), false)
+	}
+}
+
+// Gemini 协议转换会重写客户端模型名，因此从转换前的原始响应读取 modelVersion。
+func observeGeminiResponseModel(c *gin.Context, payload []byte) {
+	if observer := upstreamResponseModelObserverFromContext(c); observer != nil {
+		observer.ObserveGemini(payload)
+	}
+}
+
 func beginUpstreamResponseModelObservation(c *gin.Context) *upstreamResponseModelObserver {
 	observer := &upstreamResponseModelObserver{}
 	if c != nil {
@@ -208,8 +249,7 @@ func resolvedOpenAIUpstreamServiceTier(c *gin.Context, outboundBodyTier *string)
 	return resolvedOpenAIUpstreamServiceTierFromObserver(upstreamResponseModelObserverFromContext(c), outboundBodyTier)
 }
 
-// observeOpenAIServiceTierInContext 将原始 OpenAI 响应事件写入当前请求的
-// observer；模型审计字段仍保持 fork 既有关闭状态。
+// observeOpenAIServiceTierInContext 在客户端别名恢复前观测上游声明的档位和模型。
 func observeOpenAIServiceTierInContext(c *gin.Context, payload []byte, eventType string) {
 	if c == nil || len(payload) == 0 {
 		return

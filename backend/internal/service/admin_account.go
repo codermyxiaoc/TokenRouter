@@ -119,6 +119,7 @@ func NormalizeDeprecatedAccountExtraUpdate(extra map[string]any) (map[string]any
 	DiscardDeprecatedAccountExtra(normalized)
 	// 仅携带只读快照的编辑不能触发整份替换并清空其他声明。
 	delete(normalized, UpstreamModelMetadataExtraKey)
+	delete(normalized, OpenAIAutoResetCreditStateExtraKey)
 	if len(extra) > 0 && len(normalized) == 0 {
 		return nil, false
 	}
@@ -225,7 +226,7 @@ func duplicateAccountExtra(value map[string]any) (map[string]any, error) {
 	for key := range duplicateAccountDiscardedExtraKeys {
 		delete(cloned, key)
 	}
-	return cloned, nil
+	return stripOpenAIAutoResetCreditManagedExtra(cloned, true), nil
 }
 
 func canDuplicateAccountType(accountType string) bool {
@@ -539,6 +540,10 @@ func buildAccountForCreate(input *CreateAccountInput, accountExtra map[string]an
 	delete(accountExtra, CNUsageMonitorSnapshotExtraKey)
 	// 创建、导入及复制均应从新账号实际端点同步能力，不能复用表单中的快照。
 	delete(accountExtra, UpstreamModelMetadataExtraKey)
+	accountExtra, err := normalizeOpenAIAutoResetCreditExtra(input.Platform, input.Type, false, accountExtra)
+	if err != nil {
+		return nil, err
+	}
 	accountExtra = prepareCodexFingerprintExtraForCreate(input.Platform, input.Type, accountExtra)
 	account := &Account{
 		Name:        input.Name,
@@ -743,6 +748,14 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 		if err != nil {
 			return nil, err
 		}
+		effectiveType := account.Type
+		if input.Type != "" {
+			effectiveType = input.Type
+		}
+		normalizedExtra, err = normalizeOpenAIAutoResetCreditExtra(account.Platform, effectiveType, account.IsShadow(), normalizedExtra)
+		if err != nil {
+			return nil, err
+		}
 		if err := ValidateUpstreamRequestIDHeaderExtra(normalizedExtra); err != nil {
 			return nil, err
 		}
@@ -839,6 +852,7 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 			"quota_daily_start",
 			"quota_weekly_used",
 			"quota_weekly_start",
+			OpenAIAutoResetCreditStateExtraKey,
 			grokBillingExtraKey,
 			grokObservedModelsExtraKey,
 			UpstreamModelMetadataExtraKey,
@@ -937,6 +951,10 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 			delete(account.Extra, OllamaCloudUsageAutoRefreshExtraKey)
 			delete(account.Extra, OllamaCloudUsageSnapshotExtraKey)
 		}
+	}
+	// 类型变更和影子账号不能延用母账号的用卡授权或上次消费状态。
+	if !isOpenAIAutoResetCreditAccount(account) {
+		stripOpenAIAutoResetCreditManagedExtra(account.Extra, true)
 	}
 	// 只在指针非 nil 时更新 Concurrency（支持设置为 0）
 	if input.Concurrency != nil {
@@ -1075,6 +1093,7 @@ func (s *adminServiceImpl) UpdateAccountExtra(ctx context.Context, id int64, upd
 	delete(updates, OllamaCloudUsageSnapshotExtraKey)
 	delete(updates, CNUsageMonitorSnapshotExtraKey)
 	delete(updates, UpstreamModelMetadataExtraKey)
+	stripOpenAIAutoResetCreditManagedExtra(updates, true)
 	if hasOpenAIConfigurationPatch(nil, updates) {
 		account, err := s.accountRepo.GetByID(ctx, id)
 		if err != nil {
@@ -1137,6 +1156,7 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 	delete(input.Extra, OllamaCloudUsageSnapshotExtraKey)
 	delete(input.Extra, CNUsageMonitorSnapshotExtraKey)
 	delete(input.Extra, UpstreamModelMetadataExtraKey)
+	stripOpenAIAutoResetCreditManagedExtra(input.Extra, true)
 
 	if len(input.AccountIDs) == 0 && input.Filters != nil {
 		accountIDs, err := s.resolveBulkUpdateTargetIDs(ctx, input.Filters)

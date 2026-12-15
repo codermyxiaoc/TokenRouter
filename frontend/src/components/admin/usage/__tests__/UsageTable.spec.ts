@@ -591,6 +591,28 @@ describe('admin UsageTable tooltip', () => {
     }
   })
 
+  it.each(['declared-final', null, 'client-alias'])('普通用户只看到有差异的响应声明 %s', responseModel => {
+    const wrapper = mount(UsageTable, {
+      props: {
+        data: [{
+          ...baseImageRow,
+          model: 'client-alias',
+          response_model: responseModel,
+          upstream_model: 'internal-model',
+          model_mapping_chain: 'client-alias→internal-model'
+        }],
+        columns: [],
+        showAccountBilling: false
+      },
+      global: { stubs: { DataTable: DataTableStub, EmptyState: true, Icon: true, Teleport: true } }
+    })
+    expect(wrapper.text()).toContain('client-alias')
+    expect(wrapper.text()).not.toContain('internal-model')
+    expect(wrapper.find('[data-testid="usage-response-model"]').exists()).toBe(responseModel === 'declared-final')
+    if (responseModel === 'declared-final') expect(wrapper.text()).toContain(responseModel)
+    wrapper.unmount()
+  })
+
   it('shows requested and upstream models separately for admin rows', () => {
     const row = {
       request_id: 'req-admin-model-1',

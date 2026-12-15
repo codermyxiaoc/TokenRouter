@@ -600,7 +600,7 @@ func (s *AdvancedSchedulerScoreDiagnosticService) diagnosticHardFilterReason(
 			return "model_runtime_blocked"
 		}
 		if account.IsOpenAI() {
-			if paused, _ := shouldAutoPauseOpenAIAccountByQuota(ctx, account); paused {
+			if EvaluateOpenAIQuotaAutoPause(ctx, account) {
 				return "quota_auto_pause"
 			}
 		}

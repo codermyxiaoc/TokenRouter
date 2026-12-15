@@ -71,7 +71,8 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		}
 		// Codex passthrough 允许省略 instructions，但仍拒绝显式的非法值。
 		if isOpenAICodexModel(reqModel) && !gjson.GetBytes(body, "instructions").Exists() {
-			nextBody, setErr := sjson.SetBytes(body, "instructions", defaultCodexSynthInstructions(reqModel))
+			instructions := codexSynthInstructions(reqModel, upstreamPassthroughModel, account.IsCodexLatestInstructionsEnabled())
+			nextBody, setErr := sjson.SetBytes(body, "instructions", instructions)
 			if setErr != nil {
 				return nil, fmt.Errorf("set passthrough codex instructions: %w", setErr)
 			}
@@ -454,7 +455,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 
 	if streamErr == nil && !account.IsShadow() {
 		if snapshot := ParseCodexRateLimitHeaders(resp.Header); snapshot != nil {
-			s.updateCodexUsageSnapshot(ctx, account.ID, snapshot)
+			s.updateCodexUsageSnapshot(ctx, account, snapshot)
 		}
 	}
 
@@ -469,6 +470,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		Usage:                       *usage,
 		Model:                       reqModel,
 		UpstreamModel:               upstreamPassthroughModel,
+		UpstreamResponseModel:       observedUpstreamResponseModel(c),
 		UpstreamResponseServiceTier: observedUpstreamResponseServiceTier(c),
 		ServiceTier:                 resolvedOpenAIUpstreamServiceTier(c, serviceTier),
 		ReasoningEffort:             reasoningEffort,

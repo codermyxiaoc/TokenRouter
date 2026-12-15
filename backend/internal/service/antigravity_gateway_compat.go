@@ -476,6 +476,7 @@ func (s *AntigravityGatewayService) consumeAntigravityCompatResponse(
 	if requestID != "" {
 		c.Header("x-request-id", requestID)
 	}
+	beginUpstreamResponseModelObservation(c)
 	streamResult, err := s.consumeAntigravityCompatSuccess(c, call, resp)
 	if err != nil {
 		return nil, err
@@ -485,16 +486,17 @@ func (s *AntigravityGatewayService) consumeAntigravityCompatResponse(
 	}
 
 	return &ForwardResult{
-		RequestID:        requestID,
-		UpstreamHeaders:  resp.Header,
-		Usage:            *streamResult.usage,
-		Model:            call.request.originalModel,
-		UpstreamModel:    call.billingModel,
-		Stream:           call.request.clientStream,
-		Duration:         time.Since(call.request.startTime),
-		FirstTokenMs:     streamResult.firstTokenMs,
-		ReasoningEffort:  call.request.reasoningEffort,
-		ClientDisconnect: streamResult.clientDisconnect,
+		RequestID:             requestID,
+		UpstreamHeaders:       resp.Header,
+		Usage:                 *streamResult.usage,
+		Model:                 call.request.originalModel,
+		UpstreamModel:         call.billingModel,
+		UpstreamResponseModel: observedUpstreamResponseModel(c),
+		Stream:                call.request.clientStream,
+		Duration:              time.Since(call.request.startTime),
+		FirstTokenMs:          streamResult.firstTokenMs,
+		ReasoningEffort:       call.request.reasoningEffort,
+		ClientDisconnect:      streamResult.clientDisconnect,
 	}, nil
 }
 
@@ -652,7 +654,7 @@ func (s *AntigravityGatewayService) handleChatCompletionsNonStreamingFromAntigra
 	startTime time.Time,
 	originalModel string,
 ) (*antigravityStreamResult, error) {
-	claudeResponse, result, err := s.collectClaudeStreamResponse(resp, startTime, originalModel)
+	claudeResponse, result, err := s.collectClaudeStreamResponse(c, resp, startTime, originalModel)
 	if err != nil {
 		return nil, s.mapAntigravityCompatCollectionError(c, err)
 	}
@@ -678,7 +680,7 @@ func (s *AntigravityGatewayService) handleResponsesNonStreamingFromAntigravity(
 	originalModel string,
 	clientToolMapping apicompat.ResponsesClientToolMapping,
 ) (*antigravityStreamResult, error) {
-	claudeResponse, result, err := s.collectClaudeStreamResponse(resp, startTime, originalModel)
+	claudeResponse, result, err := s.collectClaudeStreamResponse(c, resp, startTime, originalModel)
 	if err != nil {
 		return nil, s.mapAntigravityCompatCollectionError(c, err)
 	}

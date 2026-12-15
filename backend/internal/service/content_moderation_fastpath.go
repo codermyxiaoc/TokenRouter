@@ -12,14 +12,23 @@ import (
 // 索引和放行缓存归属于同一份运行时配置。更换配置时整体替换，
 // 已经开始的旧审核即使稍后完成，也不能把旧结论写到新配置中。
 type moderationCompiledScope struct {
-	groups  map[int64]struct{}
-	models  map[string]struct{}
-	apiKeys []contentModerationAPIKeyRuntimeEntry
-	clean   [16]moderationCleanShard
+	excludedAccounts map[int64]struct{}
+	groups           map[int64]struct{}
+	models           map[string]struct{}
+	apiKeys          []contentModerationAPIKeyRuntimeEntry
+	clean            [16]moderationCleanShard
 }
 
 func buildModerationCompiledScope(cfg *ContentModerationConfig) *moderationCompiledScope {
 	c := &moderationCompiledScope{apiKeys: cfg.apiKeyEntries()}
+	if cfg.AccountExclusionEnabled && len(cfg.ExcludedAccountIDs) > 0 {
+		c.excludedAccounts = make(map[int64]struct{}, len(cfg.ExcludedAccountIDs))
+		for _, id := range cfg.ExcludedAccountIDs {
+			if id > 0 {
+				c.excludedAccounts[id] = struct{}{}
+			}
+		}
+	}
 	if !cfg.AllGroups {
 		c.groups = make(map[int64]struct{}, len(cfg.GroupIDs))
 		for _, id := range cfg.GroupIDs {

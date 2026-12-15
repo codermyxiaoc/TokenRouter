@@ -54,6 +54,7 @@ func TestProvideCleanup_WithMinimalDependencies_NoPanic(t *testing.T) {
 	opsSystemLogSinkSvc := service.NewOpsSystemLogSink(nil)
 
 	cleanup := provideCleanup(
+		nil, // 测试不消费上游重置卡
 		nil, // 本测试不启动审核队列
 		nil, // entClient
 		nil, // redis

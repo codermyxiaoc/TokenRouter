@@ -98,6 +98,7 @@ type codexOAuthTransformOptions struct {
 	IsCodexCLI                          bool
 	IsCompact                           bool
 	SkipDefaultInstructions             bool
+	UseLatestInstructions               bool
 	PreserveToolCallIDs                 bool
 	OmitPromotedSystemMessagesFromInput bool
 	// ResponsesLite 决定兼容历史所需的托管工具声明位置。
@@ -307,8 +308,8 @@ func applyCodexOAuthTransformWithOptions(reqBody map[string]any, opts codexOAuth
 		result.Modified = true
 	}
 
-	// instructions 处理逻辑：根据是否是 Codex CLI 分别调用不同方法
-	if !opts.SkipDefaultInstructions && applyInstructions(reqBody, opts.IsCodexCLI) {
+	// 只切换原本需要补入的默认指令，保留客户端指令和已提升的系统消息。
+	if !opts.SkipDefaultInstructions && applyInstructions(reqBody, opts.UseLatestInstructions) {
 		result.Modified = true
 	}
 	if isCodexSparkModel(normalizedModel) && applyCodexSparkImageUnsupportedInstructions(reqBody) {
@@ -1469,6 +1470,26 @@ func extractPromptLikeInstructionsFromInput(reqBody map[string]any) string {
 	return strings.Join(texts, "\n\n")
 }
 
+// codexSynthInstructions 新版按账号及 Compact 映射后的模型选模板，旧版仍看原请求。
+func codexSynthInstructions(requestedModel, upstreamModel string, useLatest bool) string {
+	if useLatest {
+		if upstreamModel == "" {
+			upstreamModel = requestedModel
+		}
+		id := canonicalizeOpenAIModelAliasSpelling(upstreamModel)
+		// 仅 GPT-6 系列需要解析推理、日期及 Compact 别名，避免将旧型号改写为退役替代型号。
+		if strings.HasPrefix(id, "gpt-6") {
+			if base := normalizeKnownOpenAICodexModel(id); base != "" {
+				id = base
+			}
+		}
+		if instructions := strings.TrimSpace(openai.LatestCodexBaseInstructionsForModel(id)); instructions != "" {
+			return instructions
+		}
+	}
+	return defaultCodexSynthInstructions(requestedModel)
+}
+
 // defaultCodexSynthInstructions 返回合成路径在 instructions 为空时应填入的默认提示词。
 //
 // 按 model 选择真实 Codex CLI 的 base instructions（codex 系→GPT-5-Codex，
@@ -1552,12 +1573,12 @@ func applyCodexClientMetadata(reqBody map[string]any, account *Account) bool {
 }
 
 // applyInstructions 处理 instructions 字段：仅在 instructions 为空时填充默认值。
-func applyInstructions(reqBody map[string]any, isCodexCLI bool) bool {
+func applyInstructions(reqBody map[string]any, useLatest bool) bool {
 	if !isInstructionsEmpty(reqBody) {
 		return false
 	}
 	model, _ := reqBody["model"].(string)
-	reqBody["instructions"] = defaultCodexSynthInstructions(model)
+	reqBody["instructions"] = codexSynthInstructions(model, model, useLatest)
 	return true
 }
 

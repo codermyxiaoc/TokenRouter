@@ -127,7 +127,7 @@ func TestGeminiForwardAsChatCompletions_OAuthRoutesToGeminiAndReturnsChatFormat(
 // TestGeminiMessagesCompatServiceForward_OAuthAppliesAccountModelMapping 验证 Messages 兼容入口的 OAuth 账号也执行 C -> U。
 func TestGeminiMessagesCompatServiceForward_OAuthAppliesAccountModelMapping(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	upstreamBody := `data: {"response":{"candidates":[{"content":{"parts":[{"text":"hello"}]} ,"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":4,"candidatesTokenCount":2}}}` + "\n\n" +
+	upstreamBody := `data: {"response":{"modelVersion":"reported-final","candidates":[{"content":{"parts":[{"text":"hello"}]} ,"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":4,"candidatesTokenCount":2}}}` + "\n\n" +
 		"data: [DONE]\n\n"
 	httpStub := &geminiCompatHTTPUpstreamStub{response: &http.Response{
 		StatusCode: http.StatusOK,
@@ -163,6 +163,7 @@ func TestGeminiMessagesCompatServiceForward_OAuthAppliesAccountModelMapping(t *t
 	require.NotNil(t, result)
 	require.Equal(t, "channel-model", result.Model)
 	require.Equal(t, "oauth-upstream-model", result.UpstreamModel)
+	require.Equal(t, "reported-final", result.UpstreamResponseModel)
 	require.NotNil(t, httpStub.lastReq)
 	sentBody, err := io.ReadAll(httpStub.lastReq.Body)
 	require.NoError(t, err)

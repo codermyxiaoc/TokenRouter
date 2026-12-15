@@ -521,6 +521,26 @@ func unmarshalFeaturesConfig(data []byte) map[string]any {
 	return m
 }
 
+// ResponseModelExposedChannels 只取当前仍启用并显式授权的渠道，JSON 字符串 "true" 不算授权。
+func (r *channelRepository) ResponseModelExposedChannels(ctx context.Context, ids []int64) (map[int64]bool, error) {
+	rows, err := r.db.QueryContext(ctx, `SELECT id FROM channels
+		WHERE id = ANY($1) AND status = $2 AND features_config->'expose_response_model' = 'true'::jsonb`,
+		pq.Array(ids), service.StatusActive)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close() //nolint:errcheck
+	allowed := make(map[int64]bool, len(ids))
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		allowed[id] = true
+	}
+	return allowed, rows.Err()
+}
+
 // GetGroupPlatforms 批量查询分组 ID 对应的平台
 func (r *channelRepository) GetGroupPlatforms(ctx context.Context, groupIDs []int64) (map[int64]string, error) {
 	if len(groupIDs) == 0 {

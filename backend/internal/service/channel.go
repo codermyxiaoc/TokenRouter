@@ -451,6 +451,11 @@ func (c *Channel) IsBedrockCCCompatEnabled(platform string) bool {
 	return false
 }
 
+// IsResponseModelExposed 仅接受管理员显式保存的布尔值，缺省和旧配置均关闭。
+func (c *Channel) IsResponseModelExposed() bool {
+	return c != nil && c.FeaturesConfig["expose_response_model"] == true
+}
+
 // deepCopyFeaturesConfig creates a deep copy of FeaturesConfig to prevent cache pollution.
 func deepCopyFeaturesConfig(src map[string]any) map[string]any {
 	dst := make(map[string]any, len(src))
@@ -582,9 +587,10 @@ func formatMaxTokensLabel(max *int) string {
 
 // ChannelUsageFields 渠道相关的使用记录字段（嵌入到各平台的 RecordUsageInput 中）
 type ChannelUsageFields struct {
-	ChannelID          int64  // 渠道 ID（0 = 无渠道）
-	OriginalModel      string // 用户原始请求模型（渠道映射前）
-	ChannelMappedModel string // 渠道映射后的模型名（无映射时等于 OriginalModel）
-	BillingModelSource string // 计费模型来源："requested" / "upstream" / "channel_mapped"
-	ModelMappingChain  string // 映射链描述，如 "a→b→c"
+	ChannelID           int64  // 渠道 ID（0 = 无渠道）
+	ExposeResponseModel bool   // 本次路由是否允许记录上游响应模型
+	OriginalModel       string // 用户原始请求模型（渠道映射前）
+	ChannelMappedModel  string // 渠道映射后的模型名（无映射时等于 OriginalModel）
+	BillingModelSource  string // 计费模型来源："requested" / "upstream" / "channel_mapped"
+	ModelMappingChain   string // 映射链描述，如 "a→b→c"
 }

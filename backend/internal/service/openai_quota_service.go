@@ -85,6 +85,9 @@ type openAICreditsSnapshot struct {
 
 // OpenAIQuotaUsage 是暴露给前端的 /wham/usage 精简结果。
 type OpenAIQuotaUsage struct {
+	// 仅供本进程定向消费，不把卡号或认证身份带入 DTO 与快照。
+	autoResetCandidates   []openAIAutoResetCreditCandidate
+	autoResetIdentity     string
 	Credits               *OpenAICredits               `json:"credits,omitempty"`
 	UserID                string                       `json:"user_id,omitempty"`
 	AccountID             string                       `json:"account_id,omitempty"`
@@ -175,6 +178,7 @@ func (s *OpenAIQuotaService) QueryUsage(ctx context.Context, accountID int64) (*
 		return nil, err
 	}
 	usage.FetchedAt = time.Now().Unix()
+	usage.autoResetIdentity = quotaAutoResetIdentity(accountCtx.account)
 	details := s.queryResetCreditDetails(ctx, accountCtx)
 	if details != nil {
 		hasDetailCount := details.AvailableCount != nil
@@ -182,6 +186,9 @@ func (s *OpenAIQuotaService) QueryUsage(ctx context.Context, accountID int64) (*
 			usage.RateLimitResetCredits = &OpenAIRateLimitResetCredits{}
 		}
 		if details.CreditListPresent {
+			if len(details.AutoResetCandidates) == details.AvailableCreditCount {
+				usage.autoResetCandidates = details.AutoResetCandidates
+			}
 			usage.RateLimitResetCredits.Credits = details.Credits
 		}
 		switch {
@@ -231,6 +238,9 @@ func buildOpenAIAutoResetUsageUpdates(usage *OpenAIQuotaUsage, now time.Time) ma
 		}
 		used := window.UsedPercent
 		resetAfter := int(window.ResetAfterSeconds)
+		if window.ResetAt > 0 {
+			resetAfter = max(0, int(window.ResetAt-now.Unix()))
+		}
 		windowMinutes := int(window.LimitWindowSeconds / 60)
 		if primary {
 			snapshot.PrimaryUsedPercent = &used
@@ -316,6 +326,36 @@ func (s *OpenAIQuotaService) ResetCredit(ctx context.Context, accountID int64) (
 	if id := earliestOpenAIResetCreditID(s.queryResetCreditDetails(ctx, accountCtx)); id != "" {
 		payload["credit_id"] = id
 	}
+	return s.consumeResetCredit(ctx, accountID, accountCtx, payload)
+}
+
+// 同一行可以重新授权到不同工作区，消费前比较本次额度查询使用的上游身份。
+func quotaAutoResetIdentity(a *Account) string {
+	if a == nil {
+		return ""
+	}
+	return a.GetChatGPTAccountID() + "|" + a.GetCredential("organization_id")
+}
+
+// ResetCreditTargeted 仅供后台使用，丢失目标或授权时禁止回退为上游自选。
+func (s *OpenAIQuotaService) ResetCreditTargeted(ctx context.Context, accountID int64, creditID, redeemRequestID string) (*OpenAIQuotaResetResult, error) {
+	identity, ok := ctx.Value(openAIAutoResetContextKey{}).(string)
+	if !ok || identity == "" || strings.TrimSpace(creditID) == "" || strings.TrimSpace(redeemRequestID) == "" {
+		return nil, infraerrors.BadRequest("OPENAI_QUOTA_TARGETED_RESET_INVALID", "missing automatic reset target")
+	}
+	accountCtx, err := s.prepareAccount(ctx, accountID)
+	if err != nil {
+		return nil, err
+	}
+	a := accountCtx.account
+	if a.ID != accountID || !autoResetAccountActive(a) || !ResolveOpenAIAutoResetCreditConfig(a).Enabled || quotaAutoResetIdentity(a) != identity {
+		return nil, infraerrors.Conflict("OPENAI_AUTO_RESET_DISABLED", "automatic reset account changed")
+	}
+	return s.consumeResetCredit(ctx, accountID, accountCtx, map[string]any{"credit_id": creditID, "redeem_request_id": redeemRequestID})
+}
+
+// 手动与自动兑换共用认证、路由、代理、上游协议和结果判定。
+func (s *OpenAIQuotaService) consumeResetCredit(ctx context.Context, accountID int64, accountCtx *openAIQuotaAccountContext, payload map[string]any) (*OpenAIQuotaResetResult, error) {
 	raw, err := s.postJSON(ctx, accountCtx, chatGPTRateLimitResetPath, payload)
 	if err != nil {
 		return nil, err
@@ -599,6 +639,10 @@ func (s *OpenAIQuotaService) doJSONRaw(req *http.Request, accountCtx *openAIQuot
 		message := strings.TrimSpace(string(redactedBody))
 		if message == "" {
 			message = http.StatusText(resp.StatusCode)
+		}
+		if ctxValue := req.Context().Value(openAIAutoResetContextKey{}); ctxValue != nil {
+			// 自动查询和兑换不记录可能带卡号的上游原文。
+			return nil, infraerrors.Newf(mapOpenAIQuotaUpstreamStatus(resp.StatusCode), "OPENAI_QUOTA_UPSTREAM_ERROR", "openai quota upstream returned %d", resp.StatusCode)
 		}
 		slog.Warn("openai_quota_upstream_failed", "account_id", accountCtx.account.ID, "status", resp.StatusCode, "body", truncate(message, 240))
 		return nil, infraerrors.Newf(mapOpenAIQuotaUpstreamStatus(resp.StatusCode), "OPENAI_QUOTA_UPSTREAM_ERROR", "openai quota upstream returned %d: %s", resp.StatusCode, message)

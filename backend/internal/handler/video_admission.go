@@ -11,7 +11,8 @@ import (
 )
 
 // admitVideo 复用内容策略、用户并发和等待后的消费检查，不借用图片生成开关。
-func (h *VideoHandler) admitVideo(c *gin.Context, key *service.APIKey, body []byte, pathModel string) (func(), bool) {
+func (h *VideoHandler) admitVideo(c *gin.Context, key *service.APIKey, req *service.VideoTaskSubmitRequest, pathModel string) (func(), bool) {
+	body := req.Body
 	metadata, err := service.ParseVideoRequestModel(body, pathModel)
 	if err != nil {
 		writeVideoError(c, err)
@@ -41,7 +42,8 @@ func (h *VideoHandler) admitVideo(c *gin.Context, key *service.APIKey, body []by
 	}
 	info.Prompt = strings.Join(texts, "\n")
 	if moderation := info.ModerationBody(); len(moderation) > 0 {
-		decision := h.gateway.checkContentModeration(c, log, key, subject, service.ContentModerationProtocolOpenAIImages, metadata.Model, moderation)
+		var decision *service.ContentModerationDecision
+		req.Moderation, decision = prepareContentModeration(c, log, h.gateway.contentModerationService, key, subject, service.ContentModerationProtocolOpenAIImages, metadata.Model, moderation)
 		if decision != nil && decision.Blocked {
 			writeVideoError(c, infraerrors.New(contentModerationStatus(decision), contentModerationErrorCode(decision), decision.Message))
 			return nil, false

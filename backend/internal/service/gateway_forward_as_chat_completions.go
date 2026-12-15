@@ -387,6 +387,7 @@ func (s *GatewayService) handleCCBufferedFromAnthropic(
 	}
 
 	return &ForwardResult{
+		UpstreamResponseModel:       observer.displayModel(),
 		UpstreamResponseServiceTier: observer.ServiceTier(),
 		RequestID:                   requestID,
 		UpstreamHeaders:             resp.Header,
@@ -438,6 +439,7 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 
 	resultWithUsage := func() *ForwardResult {
 		return &ForwardResult{
+			UpstreamResponseModel:       observer.displayModel(),
 			UpstreamResponseServiceTier: observer.ServiceTier(),
 			RequestID:                   requestID,
 			UpstreamHeaders:             resp.Header,

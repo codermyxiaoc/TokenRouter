@@ -80,6 +80,7 @@ func providePluginHostInfo(buildInfo handler.BuildInfo) service.PluginHostInfo {
 }
 
 func provideCleanup(
+	autoReset *service.OpenAIQuotaAutoResetService,
 	moderation *service.ContentModerationService,
 	entClient *ent.Client,
 	rdb *redis.Client,
@@ -141,6 +142,8 @@ func provideCleanup(
 	pluginManager *service.PluginManager,
 ) func() {
 	return func() {
+		// 先停止用卡任务，再关闭凭据、审计和数据库服务。
+		autoReset.Stop()
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 

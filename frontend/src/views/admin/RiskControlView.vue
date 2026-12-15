@@ -917,6 +917,13 @@
               </div>
             </div>
 
+            <RiskControlExcludedAccountsSelector
+              v-model="configForm.excluded_accounts"
+              v-model:enabled="configForm.account_exclusion_enabled"
+              :all-groups="configForm.all_groups"
+              :group-ids="configForm.group_ids"
+            />
+
             <div class="space-y-4 rounded-lg border border-gray-100 p-4 dark:border-dark-700">
               <div class="flex flex-col gap-2 lg:flex-row lg:items-center lg:justify-between">
                 <div>
@@ -1488,6 +1495,7 @@ import Icon from '@/components/icons/Icon.vue'
 import Select from '@/components/common/Select.vue'
 import Toggle from '@/components/common/Toggle.vue'
 import Pagination from '@/components/common/Pagination.vue'
+import RiskControlExcludedAccountsSelector from '@/components/admin/RiskControlExcludedAccountsSelector.vue'
 import ModelWhitelistSelector from '@/components/account/ModelWhitelistSelector.vue'
 import ProxySelector from '@/components/common/ProxySelector.vue'
 import { adminAPI } from '@/api/admin'
@@ -1496,6 +1504,7 @@ import type {
   ContentModerationAPIKeyEntryInput,
   ContentModerationAPIKeyStatus,
   ContentModerationConfig,
+  ContentModerationExcludedAccount,
   ContentModerationCyberWarning,
   ContentModerationInputItem,
   ContentModerationMedia,
@@ -1636,6 +1645,8 @@ const configForm = reactive({
   sample_rate: 100,
   all_groups: true,
   group_ids: [] as number[],
+  account_exclusion_enabled: false,
+  excluded_accounts: [] as ContentModerationExcludedAccount[],
   record_non_hits: false,
   worker_count: 4,
   queue_size: 32768,
@@ -2190,6 +2201,12 @@ function applyConfig(config: ContentModerationConfig) {
   configForm.timeout_ms = config.timeout_ms || 3000
   configForm.retry_count = config.retry_count ?? 2
   configForm.sample_rate = config.sample_rate ?? 100
+  configForm.account_exclusion_enabled = config.account_exclusion_enabled === true
+  const accounts = new Map((config.excluded_accounts ?? []).map((item) => [item.id, item]))
+  // 即使管理端只返回 ID，编辑其他设置也不应清空豁免名单。
+  configForm.excluded_accounts = (config.excluded_account_ids ?? [...accounts.keys()]).map(
+    (id) => accounts.get(id) ?? { id, name: `#${id}`, platform: '', type: '' }
+  )
   configForm.all_groups = config.all_groups
   configForm.group_ids = Array.isArray(config.group_ids) ? [...config.group_ids] : []
   configForm.record_non_hits = config.record_non_hits
@@ -2292,6 +2309,8 @@ async function saveConfig() {
       timeout_ms: Number(configForm.timeout_ms) || 3000,
       retry_count: Number(configForm.retry_count) || 0,
       sample_rate: Number(configForm.sample_rate) || 0,
+      account_exclusion_enabled: configForm.account_exclusion_enabled,
+      excluded_account_ids: configForm.excluded_accounts.map((item) => item.id),
       all_groups: configForm.all_groups,
       group_ids: configForm.all_groups ? [] : [...configForm.group_ids],
       record_non_hits: configForm.record_non_hits,

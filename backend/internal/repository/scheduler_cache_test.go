@@ -118,6 +118,18 @@ func TestSchedulerMetadataAccountKeepsOpenAISubscriptionIdentity(t *testing.T) {
 	require.Empty(t, metadata.GetCredential("access_token"))
 }
 
+// 调度投影与完整账号使用相同的 Codex 基础指令版本。
+func TestCodexLatestInstructionsSchedulerProjection(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		extra := map[string]any{"codex_latest_instructions_enabled": enabled}
+		metadata := buildSchedulerMetadataAccount(service.Account{
+			Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth, Extra: extra,
+		})
+		require.Equal(t, enabled, metadata.IsCodexLatestInstructionsEnabled())
+		require.True(t, shouldEnqueueSchedulerOutboxForExtraUpdates(extra))
+	}
+}
+
 // 精简投影需要保留端点资格所依赖的地址，且不能把未开通视频的旧账号自动升级。
 func TestSchedulerMetadataPreservesSeedanceEligibility(t *testing.T) {
 	for _, tc := range []struct {

@@ -251,6 +251,13 @@ func ProvideOpenAIQuotaService(
 	return service
 }
 
+// 账号级自动用卡仅处理独立授权的母账号，生命周期归应用清理流程管理。
+func ProvideOpenAIQuotaAutoResetService(repo AccountRepository, quota *OpenAIQuotaService, recovery *RateLimitService, idem *IdempotencyCoordinator, audit *AuditLogService, settings *SettingService, lock LeaderLockCache) *OpenAIQuotaAutoResetService {
+	svc := NewOpenAIQuotaAutoResetService(repo, quota, recovery, idem, audit, settings, lock)
+	svc.Start()
+	return svc
+}
+
 // ProvideAccountUsageService 为后台配额探针注入 Agent Identity task 恢复所需的连接失效器。
 func ProvideAccountUsageService(
 	accountRepo AccountRepository,
@@ -914,6 +921,7 @@ var ProviderSet = wire.NewSet(
 	NewVideoProfileAIService,
 	NewCodexInviteResetService,
 	ProvideOpenAIQuotaService,
+	ProvideOpenAIQuotaAutoResetService,
 	ProvideBatchImageModelPricingResolver,
 	ProvideImageStorageSettingService,
 	ProvideImageObjectRetention,

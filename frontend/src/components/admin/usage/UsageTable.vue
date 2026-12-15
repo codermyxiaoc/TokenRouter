@@ -74,7 +74,8 @@
         </template>
 
         <template #cell-model="{ row }">
-          <div v-if="row.model_mapping_chain && row.model_mapping_chain.includes('→')" class="space-y-0.5 text-xs">
+          <!-- 普通用户仅显示服务端授权的响应声明，不从管理员映射链或发送模型推断。 -->
+          <div v-if="showAccountBilling && row.model_mapping_chain && row.model_mapping_chain.includes('→')" class="space-y-0.5 text-xs">
             <div v-for="(step, i) in row.model_mapping_chain.split('→')" :key="i"
                  class="break-all"
                  :class="i === 0 ? 'font-medium text-gray-900 dark:text-white' : 'text-gray-500 dark:text-gray-400'"
@@ -82,12 +83,18 @@
               <span v-if="i > 0" class="mr-0.5">↳</span>{{ step }}
             </div>
           </div>
-          <div v-else-if="row.upstream_model && row.upstream_model !== row.model" class="space-y-0.5 text-xs">
+          <div v-else-if="showAccountBilling && row.upstream_model && row.upstream_model !== row.model" class="space-y-0.5 text-xs">
             <div class="break-all font-medium text-gray-900 dark:text-white">
               {{ row.model }}
             </div>
             <div class="break-all text-gray-500 dark:text-gray-400">
               <span class="mr-0.5">↳</span>{{ row.upstream_model }}
+            </div>
+          </div>
+          <div v-else-if="!showAccountBilling && row.response_model && row.response_model !== row.model" class="space-y-0.5 text-xs">
+            <div class="break-all font-medium text-gray-900 dark:text-white">{{ row.model }}</div>
+            <div class="break-all text-gray-500 dark:text-gray-400" :title="t('usage.responseModel')" data-testid="usage-response-model">
+              <span class="mr-0.5">↳</span>{{ row.response_model }}
             </div>
           </div>
           <span v-else class="font-medium text-gray-900 dark:text-white">{{ row.model }}</span>

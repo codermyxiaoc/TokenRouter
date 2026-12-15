@@ -598,7 +598,7 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	// 排除 spark 影子:其 codex_* 仅由 QueryUsage(/wham/usage bengalfox)更新(外审第7轮 P1)。
 	if handleErr == nil && account.Type == AccountTypeOAuth && !account.IsShadow() && account.Platform != PlatformGrok {
 		if snapshot := ParseCodexRateLimitHeaders(resp.Header); snapshot != nil {
-			s.updateCodexUsageSnapshot(ctx, account.ID, snapshot)
+			s.updateCodexUsageSnapshot(ctx, account, snapshot)
 		}
 	}
 
@@ -741,6 +741,7 @@ func (s *OpenAIGatewayService) handleAnthropicBufferedStreamingResponse(
 		Model:                       originalModel,
 		BillingModel:                billingModel,
 		UpstreamModel:               upstreamModel,
+		UpstreamResponseModel:       observedUpstreamResponseModel(c),
 		UpstreamResponseServiceTier: observedUpstreamResponseServiceTier(c),
 		Stream:                      false,
 		Duration:                    time.Since(startTime),
@@ -1053,6 +1054,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 			Model:                       originalModel,
 			BillingModel:                billingModel,
 			UpstreamModel:               upstreamModel,
+			UpstreamResponseModel:       observedUpstreamResponseModel(c),
 			UpstreamResponseServiceTier: observedUpstreamResponseServiceTier(c),
 			Stream:                      true,
 			Duration:                    time.Since(startTime),

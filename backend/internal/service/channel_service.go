@@ -33,6 +33,7 @@ type ChannelRepository interface {
 	Delete(ctx context.Context, id int64) error
 	List(ctx context.Context, params pagination.PaginationParams, status, search string) ([]Channel, *pagination.PaginationResult, error)
 	ListAll(ctx context.Context) ([]Channel, error)
+	ResponseModelExposedChannels(ctx context.Context, ids []int64) (map[int64]bool, error)
 	ExistsByName(ctx context.Context, name string) (bool, error)
 	ExistsByNameExcluding(ctx context.Context, name string, excludeID int64) (bool, error)
 
@@ -104,10 +105,11 @@ type channelCache struct {
 
 // ChannelMappingResult 渠道映射查找结果
 type ChannelMappingResult struct {
-	MappedModel        string // 映射后的模型名（无映射时等于原始模型名）
-	ChannelID          int64  // 渠道 ID（0 = 无渠道关联）
-	Mapped             bool   // 是否发生了映射
-	BillingModelSource string // 计费模型来源（"requested" / "upstream" / "channel_mapped"）
+	MappedModel         string // 映射后的模型名（无映射时等于原始模型名）
+	ExposeResponseModel bool   // 请求时冻结渠道的展示授权，避免开启后追溯旧请求
+	ChannelID           int64  // 渠道 ID（0 = 无渠道关联）
+	Mapped              bool   // 是否发生了映射
+	BillingModelSource  string // 计费模型来源（"requested" / "upstream" / "channel_mapped"）
 	// ClientModel 仅用于展示和映射链；计费仍以调用方传入的 reqModel 为准。
 	ClientModel      string
 	APIKeyRedirected bool
@@ -150,11 +152,12 @@ func (r ChannelMappingResult) ToUsageFields(reqModel, upstreamModel string) Chan
 		channelMappedModel = r.MappedModel
 	}
 	return ChannelUsageFields{
-		ChannelID:          r.ChannelID,
-		OriginalModel:      reqModel,
-		ChannelMappedModel: channelMappedModel,
-		BillingModelSource: r.BillingModelSource,
-		ModelMappingChain:  r.BuildModelMappingChain(reqModel, upstreamModel),
+		ChannelID:           r.ChannelID,
+		ExposeResponseModel: r.ExposeResponseModel,
+		OriginalModel:       reqModel,
+		ChannelMappedModel:  channelMappedModel,
+		BillingModelSource:  r.BillingModelSource,
+		ModelMappingChain:   r.BuildModelMappingChain(reqModel, upstreamModel),
 	}
 }
 
@@ -480,6 +483,20 @@ func (s *ChannelService) GetChannelForGroup(ctx context.Context, groupID int64) 
 	return ch.Clone(), nil
 }
 
+// ResponseModelExposedChannels 按记录中的渠道 ID 批量核实当前授权。跨实例关闭开关时，
+// 不能依赖仍在有效期内的路由缓存，查询失败则隐藏该页的全部响应模型。
+func (s *ChannelService) ResponseModelExposedChannels(ctx context.Context, ids []int64) map[int64]bool {
+	if s == nil || s.repo == nil || len(ids) == 0 {
+		return nil
+	}
+	allowed, err := s.repo.ResponseModelExposedChannels(ctx, ids)
+	if err != nil {
+		slog.Warn("读取渠道响应模型展示权限失败", "error", err)
+		return nil
+	}
+	return allowed
+}
+
 // GetGroupPlatform 获取分组的平台标识（从缓存）
 func (s *ChannelService) GetGroupPlatform(ctx context.Context, groupID int64) string {
 	cache, err := s.loadCache(ctx)
@@ -601,9 +618,10 @@ func (s *ChannelService) ResolveChannelMappingAndRestrict(ctx context.Context, g
 // antigravity 分组依次尝试所有匹配平台，确保跨平台同名映射各自独立。
 func resolveMapping(lk *channelLookup, groupID int64, model string) ChannelMappingResult {
 	result := ChannelMappingResult{
-		MappedModel:        model,
-		ChannelID:          lk.channel.ID,
-		BillingModelSource: lk.channel.BillingModelSource,
+		MappedModel:         model,
+		ChannelID:           lk.channel.ID,
+		ExposeResponseModel: lk.channel.IsResponseModelExposed(),
+		BillingModelSource:  lk.channel.BillingModelSource,
 	}
 	if result.BillingModelSource == "" {
 		result.BillingModelSource = BillingModelSourceChannelMapped

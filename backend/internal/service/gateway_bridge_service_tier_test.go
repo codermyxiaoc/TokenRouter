@@ -45,6 +45,7 @@ func TestGatewayBridgeObservesUpstreamServiceTier(t *testing.T) {
 			require.NoError(t, err)
 			require.NotNil(t, result)
 			require.NotEmpty(t, result.UpstreamResponseServiceTier)
+			require.Equal(t, "claude-opus-4-8", result.UpstreamResponseModel)
 		})
 	}
 	_ = context.Background()

@@ -356,10 +356,8 @@ func (s *OpenAIGatewayService) handleCodexDirectImagesNonStreamingResponse(resp 
 	}
 	usage, _ := codexDirectImagesUsage(body)
 	if observer := upstreamResponseModelObserverFromContext(c); observer != nil {
-		observer.Observe(gjson.GetBytes(body, "model").String(), true)
-		for _, result := range results {
-			observer.Observe(result.Model, true)
-		}
+		// 只认响应中的字符串声明，不使用图片转换器补出的默认模型。
+		observer.Observe(firstValidTrimmedGJSONModel(body, "model", "data.0.model"), true)
 	}
 	clientModel := strings.TrimSpace(parsed.Model)
 	if clientModel != "" {

@@ -1420,6 +1420,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 					Usage:                       openAIUsageFromRelay(turn.Usage),
 					Model:                       turnOriginalModel,
 					UpstreamModel:               turnPayload.UpstreamModel,
+					UpstreamResponseModel:       turn.ResponseModel,
 					UpstreamResponseServiceTier: normalizeObservedOpenAIServiceTier(turn.ResponseServiceTier),
 					ServiceTier:                 turnPayload.ServiceTier,
 					ReasoningEffort:             turnPayload.ReasoningEffort,
@@ -1590,6 +1591,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		RequestID:                   relayResult.RequestID,
 		Usage:                       openAIUsageFromRelay(relayResult.Usage),
 		Model:                       relayResult.RequestModel,
+		UpstreamResponseModel:       relayResult.ResponseModel,
 		UpstreamResponseServiceTier: normalizeObservedOpenAIServiceTier(relayResult.ResponseServiceTier),
 		ServiceTier:                 usageMeta.serviceTier.Load(),
 		ReasoningEffort:             usageMeta.reasoningEffort.Load(),
@@ -1703,6 +1705,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 			}
 			partial.UpstreamModel = turnPayload.UpstreamModel
 			partial.ServiceTier = turnPayload.ServiceTier
+			partial.UpstreamResponseModel = ""
 			partial.UpstreamResponseServiceTier = ""
 			partial.ReasoningEffort = turnPayload.ReasoningEffort
 			partial.RequestedReasoningEffort = turnPayload.RequestedReasoningEffort

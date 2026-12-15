@@ -13,6 +13,7 @@
 - [模型与能力](#模型与能力)：修改模型别名、endpoint capability 或推理参数时读取。
 - [订阅模型退役与别名](#openai_model_retirement)：修改订阅退役、目录投影或 Compact 模型资格时读取。
 - [额度与调度](#额度与调度)：修改窗口配额、评分、粘性或自动暂停时读取。
+- [按账号自动使用重置卡](#openai_auto_reset_credit)供配置消费授权、触发阈值和排查后台任务时查阅。
 - [管理员手动重置上游额度](#openai_quota_reset)：修改重置入口、消费结果判定及账号状态恢复时读取。
 - [失败与诊断](#失败与诊断)：修改错误分类、刷新、CAS 状态或 failover 时读取。
 - [流式首输出与恢复观测](#openai_stream_failover_observation)：修改 SSE 前导、心跳、重放资格或失败诊断时读取。
@@ -195,6 +196,8 @@ Responses WebSocket 的 TTFT 只从实际 token delta 计算；若上游没有 d
 
 Responses HTTP/SSE 同样区分结构进度与可见输出：`response.created`、空 reasoning item 等进度可以提交当前 attempt、解除首输出超时并关闭 pre-output failover 窗口，但不记录 TTFT；非空文本/工具 delta、完整文本或工具参数、图片结果以及终态内实际 output 才开始 TTFT。只携带 usage 的终态必须保持 TTFT 未观测。
 
+管理员可以为 OpenAI OAuth 类账号和 Setup Token 单独开启 `extra.codex_latest_instructions_enabled`。默认关闭，保留旧版模板与回退顺序。启用后只在原本需要补入基础指令的位置，按实际出站模型（包括账号映射和 Compact 映射）选择新模板。使用上游 v0.2.29 收录的 Codex v0.172.0 指令和 GPT-6.3 Astra 的 v0.177.3 指令，模板随程序发布。不会扩展可用型号、改变定价、覆盖显式指令或替换管理员模板。普通 Chat、Messages 和原生 WebSocket 不因该开关新增指令注入。切换模板可能改变会话的缓存前缀。
+
 OAuth passthrough 的 Codex 请求可以省略 `instructions`，网关会按请求模型补入内置 Codex 基础指令；显式提供的非空字符串保持不变，空白或非字符串值仍在本地拒绝。该规则同时适用于 Responses SSE 与旧版 Compact 请求。
 
 Responses Lite 通道由 HTTP `X-OpenAI-Internal-Codex-Responses-Lite: true` 或 WebSocket `client_metadata` 中的对应标记识别，不根据模型名称推断。任何向 OpenAI 上游转发该标记的 HTTP、passthrough、旧版 Compact 或 WebSocket 请求都必须强制顶层 `parallel_tool_calls=false`。OAuth 账号还会统一设置 `reasoning.context=all_turns`，并把私有 namespace 工具声明迁入 `input.additional_tools`；API Key 账号保留除此之外的标准 Responses 请求语义。未携带 Lite 标记的普通 Responses、Grok 和专用 Images 请求不应用这些约束。
@@ -316,11 +319,20 @@ OAuth 账号的 5 小时、7 天等上游窗口和重置时间保存在账号运
 
 OpenAI OAuth 账号的用量单元格提供“次数”“重置”“点数”入口。缓存只用于初始展示，实际查询到正数剩余次数后才可打开重置确认框；提交前明确提示会消耗一次上游重置机会。影子账号必须在母账号操作，API Key 不提供该入口。查询或重置中禁用重复提交，切换账号、卸载组件后不接收旧请求结果。
 
-确认后调用管理员接口 `POST /admin/openai/accounts/:id/reset-quota`。服务先查询可用卡明细，清单齐全且到期时间均可解析时选最早到期的一张，否则交由上游选择。卡号不写入展示快照。服务生成本次 `redeem_request_id`，通过原账号认证、代理和 TLS 配置调用 `/backend-api/wham/rate-limit-reset-credits/consume`。手动重置不引入自动用卡或后台消费任务，不改变 TokenRouter 用户余额、订阅用量、重置次数及有效期。后端仍独立校验平台、账号类型及影子账号限制，不能只依赖前端禁用按钮。
+确认后调用管理员接口 `POST /admin/openai/accounts/:id/reset-quota`。服务先查询可用卡明细，清单齐全且到期时间均可解析时选最早到期的一张，否则交由上游选择。卡号不写入展示快照。服务生成本次 `redeem_request_id`，通过原账号认证、代理和 TLS 配置调用 `/backend-api/wham/rate-limit-reset-credits/consume`。手动重置不会开启后台消费。手动和自动兑换均不改变 TokenRouter 用户余额、订阅用量、重置次数及有效期。后端仍独立校验平台、账号类型及影子账号限制，不能只依赖前端禁用按钮。
 
 只有已知成功码 `reset`、`success`、`ok`（忽略大小写及首尾空白）且 `windows_reset>0` 才确认重置成功，随后恢复账号可恢复错误、限流及临时不可调度，回读并缓存新窗口和剩余次数，再返回账号投影；人工调度开关保持不变。`no_credit`、未知结果或零窗口即使 HTTP 为 200 也不清除账号状态、不显示成功。响应保留上游结果码，前端将无法确认的结果视为需要重新查询，不自动再次提交。
 
 重置已成功但状态恢复、快照或账号刷新失败时，沿用 `account_state_recovered`、`cache_refreshed` 和 `warning_code` 表达部分完成，不把已消耗次数显示为普通失败。前端清除不可信旧次数，刷新用量单元格与账号状态；回读失败或网络结果不明确时必须重新查询后再决定下一次操作。真实重置测试会消耗上游机会，自动化回归只使用模拟上游。
+
+<a id="openai_auto_reset_credit"></a>
+### 按账号自动使用重置卡
+
+只有管理员为 OpenAI OAuth 母账号显式设置 `extra.openai_auto_reset_credit_enabled=true` 才允许后台用卡。旧账号默认关闭，普通备份导入、CRS 同步与复制账号均不继承用卡授权。导入凭据时，管理员可以在新建表单主动授权。手动兑换和只读查询仍独立可用。
+
+`auto_reset_credit_5h_threshold` 和 `auto_reset_credit_7d_threshold` 分别是五小时和七日窗口的使用比例，范围为 0.001 到 1，管理页显示为 0.1% 到 100%。开启时默认两窗均为 100%。将对应的 `auto_reset_credit_5h_disabled` 或 `auto_reset_credit_7d_disabled` 设为 true 可取消该触发条件，须至少保留一个。任一选中窗口达到阈值即可触发，实际重置范围由上游决定。
+
+后台重新查询当前账号和有效窗口，核对工作区身份、授权、阈值、可用卡数量、卡号和到期时间。仅在明细完整时定向使用最早到期的卡。过期窗口、已停调账号、已撤销授权和不可确认的明细均不兑换。同一账号和窗口周期复用幂等键及兑换请求号，原卡不再可确认时不会改扣下一张。只有手动流程认可的成功码且实际重置窗口数为正时，才回读额度并尝试恢复限流。管理页读取脱敏状态 `codex_auto_reset_credit_state`，系统操作记录使用 `system.openai.reset_credit.auto`，均不展示卡号。
 
 ## 失败与诊断
 

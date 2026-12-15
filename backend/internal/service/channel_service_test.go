@@ -121,6 +121,11 @@ func (m *mockChannelRepository) GetGroupsInOtherChannels(ctx context.Context, ch
 	return nil, nil
 }
 
+// 渠道测试默认不对普通用户开放上游响应模型。
+func (m *mockChannelRepository) ResponseModelExposedChannels(context.Context, []int64) (map[int64]bool, error) {
+	return nil, nil
+}
+
 func (m *mockChannelRepository) GetGroupPlatforms(ctx context.Context, groupIDs []int64) (map[int64]string, error) {
 	if m.getGroupPlatformsFn != nil {
 		return m.getGroupPlatformsFn(ctx, groupIDs)

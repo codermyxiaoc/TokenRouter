@@ -670,6 +670,8 @@ type ForwardResult struct {
 	ReasoningEffort  *string
 	// RequestedReasoningEffort 保存客户端在兼容层映射前提交的推理档位。
 	RequestedReasoningEffort *string
+	// 仅记录上游响应实际声明的模型，不能由 UpstreamModel 推断。
+	UpstreamResponseModel string `json:"-"`
 	// UpstreamResponseServiceTier 是上游响应声明的实际服务档位；空值表示未声明或无法确认。
 	UpstreamResponseServiceTier string
 	// ServiceTier 是请求侧声明的服务档位；计费时只允许按上游实际档位降档。

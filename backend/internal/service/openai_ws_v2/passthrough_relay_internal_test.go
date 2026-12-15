@@ -728,7 +728,7 @@ func TestObserveUpstreamMessage_ResponseServiceTierOnlyFromTerminalEvents(t *tes
 
 	completed := observeUpstreamMessage(
 		state,
-		[]byte(`{"type":"response.completed","response":{"id":"resp_1","model":"gpt-5.6-sol","service_tier":"default","usage":{"input_tokens":1,"output_tokens":2}}}`),
+		[]byte(`{"type":"response.completed","response":{"id":"resp_1","model":"reported-final","service_tier":"default","usage":{"input_tokens":1,"output_tokens":2}}}`),
 		startAt,
 		nowFn,
 		nil,
@@ -740,20 +740,25 @@ func TestObserveUpstreamMessage_ResponseServiceTierOnlyFromTerminalEvents(t *tes
 	var turn RelayTurnResult
 	emitTurnComplete(func(result RelayTurnResult) { turn = result }, state, completed)
 	require.Equal(t, "default", turn.ResponseServiceTier)
+	require.Equal(t, "reported-final", turn.ResponseModel)
 
 	var result RelayResult
 	enrichResult(&result, state, now.Sub(startAt))
 	require.Equal(t, "default", result.ResponseServiceTier)
+	require.Equal(t, "reported-final", result.ResponseModel)
 
 	// 后续未声明档位的 turn 不应继承上一轮结果。
 	observeUpstreamMessage(state, []byte(`{"type":"response.created","response":{"id":"resp_2","model":"gpt-5.6-sol"}}`), startAt, nowFn, nil, nil)
 	second := observeUpstreamMessage(
 		state,
-		[]byte(`{"type":"response.completed","response":{"id":"resp_2","model":"gpt-5.6-sol","usage":{"input_tokens":3,"output_tokens":4}}}`),
+		[]byte(`{"type":"response.completed","response":{"id":"resp_2","usage":{"input_tokens":3,"output_tokens":4}}}`),
 		startAt,
 		nowFn,
 		nil,
 		nil,
 	)
 	require.Equal(t, "", second.responseServiceTier)
+	require.Empty(t, second.responseModel)
+	enrichResult(&result, state, now.Sub(startAt))
+	require.Empty(t, result.ResponseModel)
 }

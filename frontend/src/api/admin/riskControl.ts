@@ -16,6 +16,20 @@ export interface ContentModerationModelFilter {
   models: string[]
 }
 
+export interface ContentModerationExcludedAccount {
+  id: number
+  name: string
+  platform: string
+  type: string
+}
+
+export interface SearchContentModerationAccountsParams {
+  search?: string
+  all_groups?: boolean
+  group_ids?: number[]
+  limit?: number
+}
+
 export interface ContentModerationConfig {
   engine?: ModerationEngine
   engine_configs?: Record<ModerationEngine, ContentModerationConfig>
@@ -33,6 +47,9 @@ export interface ContentModerationConfig {
   sample_rate: number
   all_groups: boolean
   group_ids: number[]
+  account_exclusion_enabled?: boolean
+  excluded_account_ids?: number[]
+  excluded_accounts?: ContentModerationExcludedAccount[]
   record_non_hits: boolean
   thresholds: Record<string, number>
   worker_count: number
@@ -141,6 +158,8 @@ export interface UpdateContentModerationConfig {
   sample_rate?: number
   all_groups?: boolean
   group_ids?: number[]
+  account_exclusion_enabled?: boolean
+  excluded_account_ids?: number[]
   record_non_hits?: boolean
   thresholds?: Record<string, number>
   worker_count?: number
@@ -407,6 +426,24 @@ export async function getConfig(): Promise<ContentModerationConfig> {
   return data
 }
 
+// 候选搜索只返回账号摘要，分组参数跟随尚未保存的范围草稿。
+export async function searchAccounts(
+  params: SearchContentModerationAccountsParams = {}
+): Promise<ContentModerationExcludedAccount[]> {
+  const query: Record<string, string | number | boolean> = {}
+  if (params.search) query.search = params.search
+  if (params.all_groups !== undefined) query.all_groups = params.all_groups
+  if (params.group_ids && params.group_ids.length > 0) {
+    query.group_ids = params.group_ids.join(',')
+  }
+  if (params.limit !== undefined) query.limit = params.limit
+  const { data } = await apiClient.get<ContentModerationExcludedAccount[]>(
+    '/admin/risk-control/accounts/search',
+    { params: query }
+  )
+  return data
+}
+
 export async function updateConfig(
   payload: UpdateContentModerationConfig
 ): Promise<ContentModerationConfig> {
@@ -492,6 +529,7 @@ export async function clearFlaggedHashes(): Promise<ClearFlaggedHashesResponse> 
 export const riskControlAPI = {
   getConfig,
   updateConfig,
+  searchAccounts,
   getStatus,
   testAPIKeys,
   listLogs,

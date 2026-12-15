@@ -296,6 +296,8 @@ type ccStreamScanState struct {
 	FirstTokenMs *int
 	// ServiceTier 为 SSE chunk 中无歧义的上游实际档位。
 	ServiceTier string
+	// 只保存当前流中上游直接声明的模型。
+	ResponseModel string
 	// SawDone 表示上游发出了 [DONE] 哨兵。
 	SawDone bool
 	// SawFinish 为有效 finish_reason；兼容上游完成后省略 [DONE] 的情况。
@@ -468,6 +470,7 @@ func (s *OpenAIGatewayService) scanCCStream(
 		flushFrame()
 	}
 	st.ServiceTier = tierObserver.ServiceTier()
+	st.ResponseModel = tierObserver.displayModel()
 
 	if err := scanner.Err(); err != nil && st.Err == nil {
 		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {

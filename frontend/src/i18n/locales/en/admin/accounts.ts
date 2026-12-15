@@ -1053,6 +1053,16 @@ export default {
         codexCLIOnlyAllowClaudeCode: "Also allow Claude Code's Codex plugin",
         codexCLIOnlyAllowClaudeCodeDesc:
           'Only takes effect when the switch above is on. Additionally allows requests from the Claude Code Codex plugin (exact match on originator=Claude Code) without weakening blocking of other non-official clients.',
+        latestInstructions: 'Use updated Codex base instructions',
+        latestInstructionsHint: 'Choose the updated model template when the gateway supplies missing instructions. Existing custom instructions are preserved.',
+        autoResetCredit: 'Automatically use reset credits',
+        autoResetCreditHint: 'For primary OpenAI OAuth accounts. When either selected window reaches its threshold, use the available credit that expires first.',
+        resetTrigger: 'Trigger on the {window} window',
+        resetThreshold: 'Usage threshold (%)',
+        resetInvalid: 'Select at least one window and enter a threshold from 0.1% to 100%.',
+        resetWarning: 'This spends an upstream credit without further confirmation. The selected windows determine when to trigger. The provider decides which limits reset.',
+        resetStatus: 'Last status',
+        resetStates: { checking: 'Checking', available: 'Credit available', resetting: 'Resetting', success: 'Reset applied', no_credit: 'No credit available', failed: 'Check or reset failed' },
         codexRequestCompression: 'Compress Codex requests (zstd)',
         codexRequestCompressionDesc:
           'Compresses HTTP request bodies sent to the ChatGPT Codex Responses endpoint with zstd, as the official Codex client does when signed in with ChatGPT. Greatly reduces upload traffic for long conversations. WebSocket traffic and /compact are not affected.',

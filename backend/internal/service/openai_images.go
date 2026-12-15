@@ -828,7 +828,13 @@ func (s *OpenAIGatewayService) ForwardImages(
 	channelMappedModel string,
 	tlsRouterMatch ...TLSFingerprintRouterMatchResult,
 ) (result *OpenAIForwardResult, err error) {
-	defer func() { result, err = finalizeImageAttemptForward(ctx, result, err) }()
+	beginUpstreamResponseModelObservation(c)
+	defer func() {
+		result, err = finalizeImageAttemptForward(ctx, result, err)
+		if result != nil {
+			result.UpstreamResponseModel = observedUpstreamResponseModel(c)
+		}
+	}()
 	if parsed == nil {
 		return nil, fmt.Errorf("parsed images request is required")
 	}
@@ -1247,6 +1253,9 @@ func (s *OpenAIGatewayService) handleOpenAIImagesNonStreamingResponse(
 		// 成功状态不能证明已经产图；禁止用请求的 n 补造计费数量或自动重放未知结果。
 		return OpenAIUsage{}, 0, nil, newOpenAIUpstreamStreamReadError(ErrOpenAIUpstreamStreamTruncated)
 	}
+	if observer := upstreamResponseModelObserverFromContext(c); observer != nil {
+		observer.Observe(firstValidTrimmedGJSONModel(body, "model", "data.0.model"), true)
+	}
 	imageSizes := collectOpenAIResponseImageOutputSizesFromJSONBytes(body)
 	body = s.backfillOpenAIImagesB64JSON(ctx, account, parsed, body)
 	responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
@@ -1331,6 +1340,10 @@ func (s *OpenAIGatewayService) handleOpenAIImagesStreamingResponse(
 		}
 		mergeOpenAIUsage(&usage, dataBytes)
 		imageCounter.AddSSEData(dataBytes)
+		// 在图片流的模型名被还原为请求别名前观测，普通 API Key 流也走这里。
+		if observer := upstreamResponseModelObserverFromContext(c); observer != nil {
+			observer.Observe(firstValidTrimmedGJSONModel(dataBytes, "model"), strings.HasSuffix(gjson.GetBytes(dataBytes, "type").String(), ".completed"))
+		}
 		if direct == nil || string(dataBytes) == "[DONE]" {
 			return
 		}
@@ -1340,9 +1353,6 @@ func (s *OpenAIGatewayService) handleOpenAIImagesStreamingResponse(
 		if firstTokenMs == nil && strings.TrimSpace(gjson.GetBytes(dataBytes, "b64_json").String()) != "" {
 			ms := int(time.Since(startTime).Milliseconds())
 			firstTokenMs = &ms
-		}
-		if observer := upstreamResponseModelObserverFromContext(c); observer != nil {
-			observer.Observe(gjson.GetBytes(dataBytes, "model").String(), strings.HasSuffix(gjson.GetBytes(dataBytes, "type").String(), ".completed"))
 		}
 		if upstreamErr := openAIImagesUpstreamErrorFromSSEPayload(dataBytes); upstreamErr != nil {
 			streamErr = upstreamErr

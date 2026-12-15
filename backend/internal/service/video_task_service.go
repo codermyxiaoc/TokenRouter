@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/TokenFlux/TokenRouter/internal/config"
+	infraerrors "github.com/TokenFlux/TokenRouter/internal/pkg/errors"
 	"github.com/google/uuid"
 )
 
@@ -228,6 +229,9 @@ func (s *VideoTaskService) prepareTask(ctx context.Context, key *APIKey, req Vid
 			selection.Release()
 		}
 	}()
+	if err := req.Moderation.checkAccount(ctx, selection.Account.ID); err != nil {
+		return nil, selection, false, err
+	}
 	quote, err := s.pricing.QuoteVideo(ctx, VideoPriceInput{Group: key.Group, Model: selection.BillingModel, Resolution: selection.Metadata.Resolution,
 		HasReferenceVideo: selection.Metadata.HasReferenceVideo, ReferenceImageCount: selection.Metadata.ReferenceImageCount, RateMultiplier: 1})
 	if err != nil {
@@ -440,6 +444,12 @@ func (s *VideoTaskService) submitPreparedTask(ctx context.Context, key *APIKey, 
 		}
 		releaseSelection()
 		nextTask, nextSelection, retryErr := s.nextRejectedVideoAccount(work, key, &req, t)
+		if retryErr != nil && infraerrors.Reason(retryErr) == "content_policy_violation" {
+			// 上个账号已明确拒绝，尚未迁移归属。按该次拒绝释放原预扣，不能把本地策略错误当成存储故障。
+			s.finish(ctx, t)
+			_ = s.saveVideoTaskState(ctx, t, true)
+			return nil, retryErr
+		}
 		if retryErr != nil {
 			// 仓储提交结果未知时不发送下一次 POST，持久租约恢复会释放尚未发送的 prepared 任务。
 			return &VideoTaskResponse{StatusCode: http.StatusServiceUnavailable, LocalTaskID: t.ID, Body: []byte(fmt.Sprintf(`{"error":{"code":"video_task_storage_unavailable","message":"任务正在恢复，请查询原任务，不要重新提交","task_id":%q}}`, t.ID))}, nil

@@ -479,10 +479,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 	originalModel string,
 	args ...any,
 ) (*OpenAIForwardResult, error) {
-	responseModelObserver := upstreamResponseModelObserverFromContext(c)
-	if responseModelObserver == nil {
-		responseModelObserver = beginUpstreamResponseModelObservation(c)
-	}
+	responseModelObserver := beginWSResponseModelObservation(c)
 	var routingModel, imageBillingModel, imageSizeTier, imageInputSize, grokCacheIdentity string
 	var turn int
 	var writeClientMessage func([]byte) error
@@ -805,6 +802,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 			Model:                       originalModel,
 			BillingModel:                billingModel,
 			UpstreamModel:               mappedModel,
+			UpstreamResponseModel:       responseModelObserver.displayModel(),
 			UpstreamResponseServiceTier: responseModelObserver.ServiceTier(),
 			ServiceTier:                 resolvedOpenAIUpstreamServiceTierFromObserver(responseModelObserver, extractOpenAIServiceTierFromBody(body)),
 			ReasoningEffort:             ApplyThinkingEnabledFallback(extractOpenAIReasoningEffortFromBody(body, mappedModel, originalModel), body, mappedModel),

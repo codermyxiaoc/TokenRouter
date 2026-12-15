@@ -1419,6 +1419,10 @@ func (s *RateLimitService) handle429(ctx context.Context, account *Account, head
 	}
 	// 1. OpenAI 平台：优先尝试解析 x-codex-* 响应头（用于 rate_limit_exceeded）
 	if account.Platform == PlatformOpenAI {
+		// 租户明确授权后才在 429 处理完成时通知后台；实际兑换仍须重新拉取可用窗口。
+		if ResolveOpenAIAutoResetCreditConfig(account).Enabled {
+			defer notifyOpenAIAutoResetFromScheduler(account.ID)
+		}
 		persistOpenAI429PlanType(ctx, s.accountRepo, account, responseBody)
 		s.persistOpenAICodexSnapshot(ctx, account, headers)
 		if resetAt := s.calculateOpenAI429ResetTime(headers); resetAt != nil {

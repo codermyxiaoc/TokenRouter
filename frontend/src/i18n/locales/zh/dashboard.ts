@@ -435,6 +435,7 @@ export default {
     model: '模型',
     requestedModel: '请求',
     upstreamModel: '上游',
+    responseModel: '上游返回的响应模型',
     reasoningEffort: '推理强度',
     requestedReasoningEffort: '请求推理强度',
     endpoint: '端点',

@@ -12,13 +12,6 @@ import (
 	"go.uber.org/zap"
 )
 
-func (h *GatewayHandler) checkContentModeration(c *gin.Context, reqLog *zap.Logger, apiKey *service.APIKey, subject middleware2.AuthSubject, protocol string, model string, body []byte) *service.ContentModerationDecision {
-	if h == nil || h.contentModerationService == nil {
-		return nil
-	}
-	return runContentModeration(c, reqLog, h.contentModerationService, apiKey, subject, protocol, model, body)
-}
-
 func contentModerationStatus(decision *service.ContentModerationDecision) int {
 	if decision == nil || decision.StatusCode < 400 || decision.StatusCode > 599 {
 		return http.StatusForbidden
@@ -52,13 +45,6 @@ func clientRequestedModel(c *gin.Context, fallback string) string {
 // clientRequestedUsageFields 统一生成包含客户端原始模型的渠道用量字段。
 func clientRequestedUsageFields(c *gin.Context, mapping service.ChannelMappingResult, fallbackModel, upstreamModel string) service.ChannelUsageFields {
 	return mapping.ToUsageFields(clientRequestedModel(c, fallbackModel), upstreamModel)
-}
-
-func (h *OpenAIGatewayHandler) checkContentModeration(c *gin.Context, reqLog *zap.Logger, apiKey *service.APIKey, subject middleware2.AuthSubject, protocol string, model string, body []byte) *service.ContentModerationDecision {
-	if h == nil || h.contentModerationService == nil {
-		return nil
-	}
-	return runContentModeration(c, reqLog, h.contentModerationService, apiKey, subject, protocol, model, body)
 }
 
 func (h *OpenAIGatewayHandler) recordOpenAICyberWarning(c *gin.Context, reqLog *zap.Logger, apiKey *service.APIKey, account *service.Account, model string, statusCode int, responseBody []byte, warningText string) {
@@ -214,9 +200,10 @@ func setOpenAICyberWarningPromptExcerpt(c *gin.Context, promptExcerpt string) {
 	c.Set(openAICyberWarningPromptExcerptKey, strings.TrimSpace(promptExcerpt))
 }
 
-func runContentModeration(c *gin.Context, reqLog *zap.Logger, svc *service.ContentModerationService, apiKey *service.APIKey, subject middleware2.AuthSubject, protocol string, model string, body []byte) *service.ContentModerationDecision {
+// prepareContentModeration 仅用于转发前必经账号复查的入口，待审对象不存入跨组复用的 Gin 上下文。
+func prepareContentModeration(c *gin.Context, reqLog *zap.Logger, svc *service.ContentModerationService, apiKey *service.APIKey, subject middleware2.AuthSubject, protocol string, model string, body []byte) (*service.ContentModerationAccountCheck, *service.ContentModerationDecision) {
 	if svc == nil || c == nil || c.Request == nil {
-		return nil
+		return nil, nil
 	}
 	input := buildContentModerationInput(c, apiKey, subject, protocol, model, body)
 	if reqLog != nil {
@@ -236,12 +223,12 @@ func runContentModeration(c *gin.Context, reqLog *zap.Logger, svc *service.Conte
 			zap.Int("body_bytes", len(body)),
 		)
 	}
-	decision, err := svc.Check(c.Request.Context(), input)
+	pending, decision, err := svc.PrepareAccountModeration(c.Request.Context(), input)
 	if err != nil {
 		if reqLog != nil {
 			reqLog.Warn("content_moderation.check_failed", zap.Error(err))
 		}
-		return nil
+		return nil, nil
 	}
 	if reqLog != nil && decision != nil {
 		reqLog.Info("content_moderation.gateway_check_done",
@@ -254,6 +241,22 @@ func runContentModeration(c *gin.Context, reqLog *zap.Logger, svc *service.Conte
 			zap.String("highest_category", decision.HighestCategory),
 			zap.Float64("highest_score", decision.HighestScore),
 		)
+	}
+	return pending, decision
+}
+
+// selectedAccountBlock 在确认取得账号槽位后、发送请求或预占资金前调用。
+// 本地拒绝不能触发智能路由再次换组，且须释放本次持有的账号槽位。
+func selectedAccountBlock(c *gin.Context, pending *service.ContentModerationAccountCheck, accountID int64, release func()) *service.ContentModerationDecision {
+	if pending == nil {
+		return nil
+	}
+	decision := pending.Blocked(c.Request.Context(), accountID)
+	if decision != nil {
+		service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalPolicyDenied)
+		if release != nil {
+			release()
+		}
 	}
 	return decision
 }
@@ -284,6 +287,7 @@ func buildContentModerationInput(c *gin.Context, apiKey *service.APIKey, subject
 		}
 		if apiKey.Group != nil {
 			input.GroupName = apiKey.Group.Name
+			input.FallbackGroupID = apiKey.Group.FallbackGroupIDOnInvalidRequest
 		}
 	}
 	if input.Endpoint == "" && c.Request != nil && c.Request.URL != nil {

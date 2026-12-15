@@ -115,6 +115,26 @@ func TestUsageLogStaticInsertShape_PlaceholdersMatchArgTypes(t *testing.T) {
 	})
 }
 
+// 验证写入参数及所有批量 SQL 的响应模型列始终与读取顺序一致。
+func TestUsageLogUpstreamResponseModelInsert(t *testing.T) {
+	model := "observed"
+	log := &service.UsageLog{UpstreamResponseModel: &model}
+	prepared := prepareUsageLogInsert(log)
+	columns := strings.Split(usageLogSelectColumns, ", ")
+	require.Len(t, columns, len(usageLogInsertArgTypes)+1)
+	index := len(prepared.args) - 8
+	require.Equal(t, "upstream_response_model", columns[index+1])
+	require.Equal(t, "text", usageLogInsertArgTypes[index])
+	require.Equal(t, sql.NullString{Valid: true, String: model}, prepared.args[index])
+	require.Equal(t, sql.NullString{}, prepareUsageLogInsert(&service.UsageLog{}).args[index])
+	batch, _ := buildUsageLogBatchInsertQuery([]string{"k"}, map[string]usageLogInsertPrepared{"k": prepared})
+	bestEffort, _ := buildUsageLogBestEffortInsertQuery([]usageLogInsertPrepared{prepared})
+	for _, query := range []string{batch, bestEffort} {
+		// 输入、插入和 SELECT 各出现一次。
+		require.Equal(t, 3, strings.Count(query, "upstream_response_model"))
+	}
+}
+
 // TestPrepareUsageLogInsert_UpstreamRequestIDArgWiring 把 upstream_request_id 钉在
 // session_id 之前，与参数类型表保持同位；缺失时落 NULL 而不是空串。
 func TestPrepareUsageLogInsert_UpstreamRequestIDArgWiring(t *testing.T) {

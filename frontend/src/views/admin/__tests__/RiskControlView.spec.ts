@@ -739,6 +739,42 @@ describe('admin RiskControlView', () => {
     wrapper.unmount()
   })
 
+  it.each([true, false])('saves the account exclusion switch (%s) without dropping saved IDs', async (enabled) => {
+    // 旧配置缺省开关时仍关闭，无名称的已删除账号也必须可见且可移除。
+    getConfig.mockResolvedValue({
+      ...baseConfig(),
+      account_exclusion_enabled: enabled ? undefined : true,
+      excluded_account_ids: [12, 35],
+      excluded_accounts: [{ id: 12, name: 'Claude OAuth', platform: 'anthropic', type: 'oauth' }],
+    })
+    const wrapper = mount(RiskControlView, {
+      global: {
+        stubs: {
+          AppLayout: AppLayoutStub, BaseDialog: BaseDialogStub, Icon: true, Select: true,
+          Pagination: true, ModelWhitelistSelector: ModelWhitelistSelectorStub, ProxySelector: true,
+        },
+      },
+    })
+    await flushPromises()
+    await findButtonByText(wrapper, 'admin.riskControl.openSettings').trigger('click')
+    await findButtonByText(wrapper, 'admin.riskControl.tabs.scope').trigger('click')
+    const toggle = wrapper.get('[data-test="account-exclusion-enabled"]')
+    expect(toggle.attributes('aria-checked')).toBe(String(!enabled))
+    await toggle.trigger('click')
+    expect(wrapper.find('[data-test="excluded-account-search"]').exists()).toBe(enabled)
+    if (enabled) {
+      expect(wrapper.get('[data-test="excluded-account-chip-12"]').text()).toContain('Claude OAuth')
+      expect(wrapper.get('[data-test="excluded-account-chip-35"]').text()).toContain('#35')
+    }
+    await findButtonByText(wrapper, 'admin.riskControl.saveConfig').trigger('click')
+    await flushPromises()
+    expect(updateConfig).toHaveBeenCalledWith(expect.objectContaining({
+      account_exclusion_enabled: enabled,
+      excluded_account_ids: [12, 35],
+    }))
+    wrapper.unmount()
+  })
+
   it('saves the selected model filter mode and models', async () => {
     const wrapper = mount(RiskControlView, {
       global: {

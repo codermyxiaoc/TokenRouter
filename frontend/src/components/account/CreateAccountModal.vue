@@ -3823,6 +3823,11 @@
         </div>
       </div>
 
+      <OpenAIAccountOptionsFields
+        v-if="form.platform === 'openai' && accountCategory === 'oauth-based'"
+        v-model="codexOptions" prefix="create" :oauth="true"
+      />
+
       <div
         v-if="form.platform === 'openai' && accountCategory === 'oauth-based'"
         class="border-t border-gray-200 pt-4 dark:border-dark-600"
@@ -4611,6 +4616,8 @@ import ProxySelector from '@/components/common/ProxySelector.vue'
 import GroupSelector from '@/components/common/GroupSelector.vue'
 import ModelWhitelistSelector from '@/components/account/ModelWhitelistSelector.vue'
 import ImageInputModelsField from './ImageInputModelsField.vue'
+import OpenAIAccountOptionsFields from './OpenAIAccountOptionsFields.vue'
+import { readOpenAIAccountOptions, applyOpenAIAccountOptions, validAutoReset } from './openAIAccountOptions'
 import { normalizeImageInputModels, supportsImageInputDeclaration } from './imageInputModels'
 import QuotaLimitCard from '@/components/account/QuotaLimitCard.vue'
 import GrokBaseUrlPresets from '@/components/account/GrokBaseUrlPresets.vue'
@@ -5197,6 +5204,7 @@ const openaiAPIKeyResponsesWebSocketV2Mode = ref<OpenAIWSMode>(OPENAI_WS_MODE_OF
 const codexCLIOnlyAllowClaudeCodeEnabled = ref(false)
 const openAIOAuthClientPolicy = ref<OpenAIOAuthClientPolicy>('any')
 const codexRequestCompressionEnabled = ref(false)
+const codexOptions = ref(readOpenAIAccountOptions())
 type CodexFingerprintMode = 'off' | 'device' | 'session' | 'full'
 const codexFingerprintMode = ref<CodexFingerprintMode>('off')
 const codexFingerprintModeOptions = computed(() => [
@@ -5761,6 +5769,9 @@ const supportsCreateSchedulingThresholdOverride = computed(() =>
   accountCategory.value === 'apikey' &&
   (SCHEDULING_THRESHOLD_PLATFORMS as readonly string[]).includes(form.platform)
 )
+watch([() => form.platform, accountCategory], () => {
+  codexOptions.value = readOpenAIAccountOptions()
+})
 watch(() => form.platform, () => {
   imageInputModels.value = []
   createSchedulingThresholdOverrideEnabled.value = false
@@ -6455,6 +6466,7 @@ const submitCreateAccount = async (
 
 // Methods
 const resetForm = () => {
+  codexOptions.value = readOpenAIAccountOptions()
   imageInputModels.value = []
   createSchedulingThresholdOverrideEnabled.value = false
   createSchedulingThresholdOverrideValue.value = 100
@@ -6652,6 +6664,7 @@ const buildOpenAIExtra = (base?: Record<string, unknown>): Record<string, unknow
   // 清理兼容旧键，统一改用分类型开关。
   delete extra.responses_websockets_v2_enabled
   delete extra.openai_ws_enabled
+  if (accountCategory.value === 'oauth-based') applyOpenAIAccountOptions(extra, codexOptions.value, true)
   if (accountCategory.value === 'oauth-based' && codexRequestCompressionEnabled.value) {
     extra.codex_request_compression = true
   } else {
@@ -6911,6 +6924,10 @@ const handleVertexServiceAccountDrop = async (event: DragEvent) => {
 }
 
 const handleSubmit = async () => {
+  if (form.platform === 'openai' && accountCategory.value === 'oauth-based' && !validAutoReset(codexOptions.value)) {
+    appStore.showError(t('admin.accounts.openai.resetInvalid'))
+    return
+  }
   // For OAuth-based type, handle OAuth flow (goes to step 2)
   if (isOAuthFlow.value) {
     if (!isGrokSSOInputMethod.value && !form.name.trim()) {

@@ -101,6 +101,8 @@ Bedrock 账号的模型筛选包含型号、来源区域及全局推理开关的
 
 命中后服务写入带结构化来源的临时不可调度原因和窗口截止时间，并触发账号状态失效传播；相同阈值状态不重复写入。管理员可从暂停原因区分阈值门禁与普通限流。设置读取使用进程原子缓存和 singleflight 回源；配置项不存在时，默认阈值按正常 TTL 缓存，只有真实数据库故障使用较短错误 TTL。显式保存后立即替换缓存，未提供该字段的部分更新不能用默认值污染现有缓存。
 
+OpenAI OAuth 母账号显式授权[自动使用重置卡](../interfaces/openai_upstream.md#openai_auto_reset_credit)后，所选窗口达到用卡阈值先暂停调度。若普通暂停阈值更低，仅当可用卡状态新鲜且数量为正时才放行至用卡阈值。未选择窗口仍遵守原有暂停策略。真实请求的快照落库、额度暂停和限流可通知后台检查，按账号合并信号，每分钟另扫描已授权账号。容量展示与评分诊断不投递任务。自动用卡配置、脱敏状态和新版 Codex 指令开关均随调度快照同步。
+
 调度元数据投影必须保留账号的 `account_scheduling_threshold` 覆盖，以及 Anthropic session、7d、7d OAuth-inference 的 utilization/reset 字段，保证从 Redis 元数据恢复的账号与完整账号执行同一阈值判断。Anthropic/OpenAI OAuth 投影不携带认证 token；字段调整后依赖启动初始快照重建及后续 outbox 更新刷新已有记录，不能假设无 TTL 的元数据会自动过期。
 
 <a id="session_lifecycle"></a>

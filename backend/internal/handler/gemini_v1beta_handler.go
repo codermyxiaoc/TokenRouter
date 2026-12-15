@@ -356,7 +356,8 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 	selectionCtx := service.WithGeminiNativeAccountSelection(c.Request.Context())
 	c.Request = c.Request.WithContext(service.WithAntigravityThinkingLevelFromBody(selectionCtx, body))
 
-	if decision := h.checkContentModeration(c, reqLog, apiKey, authSubject, service.ContentModerationProtocolGemini, modelName, body); decision != nil && decision.Blocked {
+	pendingModeration, moderationDecision := prepareContentModeration(c, reqLog, h.contentModerationService, apiKey, authSubject, service.ContentModerationProtocolGemini, modelName, body)
+	if decision := moderationDecision; decision != nil && decision.Blocked {
 		googleError(c, contentModerationStatus(decision), decision.Message)
 		return
 	}
@@ -704,6 +705,17 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 		}
 		// 账号槽位/等待计数需要在超时或断开时安全回收
 		accountReleaseFunc = wrapReleaseOnDone(c.Request.Context(), accountReleaseFunc)
+
+		if decision := selectedAccountBlock(c, pendingModeration, account.ID, accountReleaseFunc); decision != nil {
+			if streamStarted {
+				service.MarkOpsStreamError(c, contentModerationErrorCode(decision), decision.Message, contentModerationStatus(decision))
+				c.SSEvent("", gin.H{"error": gin.H{"code": contentModerationStatus(decision), "message": decision.Message, "status": googleapi.HTTPStatusToGoogleStatus(contentModerationStatus(decision))}})
+				c.Writer.Flush()
+			} else {
+				googleError(c, contentModerationStatus(decision), decision.Message)
+			}
+			return
+		}
 
 		// 5) forward (根据平台分流)
 		var result *service.ForwardResult

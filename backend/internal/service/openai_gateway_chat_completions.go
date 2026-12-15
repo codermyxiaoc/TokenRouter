@@ -366,6 +366,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 		isJSONObjectFormat := strings.EqualFold(strings.TrimSpace(gjson.GetBytes(responsesBody, "text.format.type").String()), "json_object")
 		codexResult := applyCodexOAuthTransformWithOptions(reqBody, codexOAuthTransformOptions{
 			SkipDefaultInstructions:             !isResponsesShape,
+			UseLatestInstructions:               account.IsCodexLatestInstructionsEnabled(),
 			OmitPromotedSystemMessagesFromInput: !isResponsesShape && !isJSONObjectFormat,
 		})
 		if codexResult.Error != nil {
@@ -512,7 +513,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	// 排除 spark 影子:其 codex_* 仅由 QueryUsage(/wham/usage bengalfox)更新(外审第7轮 P1)。
 	if handleErr == nil && account.UsesOpenAICodexProtocol() && !account.IsShadow() {
 		if snapshot := ParseCodexRateLimitHeaders(resp.Header); snapshot != nil {
-			s.updateCodexUsageSnapshot(ctx, account.ID, snapshot)
+			s.updateCodexUsageSnapshot(ctx, account, snapshot)
 		}
 	}
 
@@ -683,6 +684,7 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 		Model:                       originalModel,
 		BillingModel:                billingModel,
 		UpstreamModel:               upstreamModel,
+		UpstreamResponseModel:       observedUpstreamResponseModel(c),
 		UpstreamResponseServiceTier: observedUpstreamResponseServiceTier(c),
 		Stream:                      false,
 		Duration:                    time.Since(startTime),
@@ -801,6 +803,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 			Model:                       originalModel,
 			BillingModel:                billingModel,
 			UpstreamModel:               upstreamModel,
+			UpstreamResponseModel:       observedUpstreamResponseModel(c),
 			UpstreamResponseServiceTier: observedUpstreamResponseServiceTier(c),
 			Stream:                      true,
 			Duration:                    time.Since(startTime),

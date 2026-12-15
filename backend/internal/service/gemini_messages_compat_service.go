@@ -684,6 +684,7 @@ func (s *GeminiMessagesCompatService) resolveAdvancedSchedulerGroup(ctx context.
 }
 
 func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Context, account *Account, body []byte) (*ForwardResult, error) {
+	beginUpstreamResponseModelObservation(c)
 	beginGeminiImageOutputObservation(c)
 	startTime := time.Now()
 
@@ -1127,7 +1128,9 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 		streamFinished = streamRes.finished
 	} else {
 		if useUpstreamStream {
-			collected, usageObj, err := collectGeminiSSE(resp.Body, true)
+			collected, usageObj, _, err := collectGeminiSSEObserved(resp.Body, true, func(raw []byte) {
+				observeGeminiResponseModel(c, raw)
+			})
 			if err != nil {
 				return nil, s.writeClaudeError(c, http.StatusBadGateway, "upstream_error", "Failed to read upstream stream")
 			}
@@ -1161,19 +1164,20 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 	}
 
 	return &ForwardResult{
-		RequestID:        requestID,
-		UpstreamHeaders:  resp.Header,
-		Usage:            *usage,
-		Model:            originalModel,
-		UpstreamModel:    mappedModel,
-		Stream:           req.Stream,
-		Duration:         time.Since(startTime),
-		FirstTokenMs:     firstTokenMs,
-		ReasoningEffort:  extractGeminiReasoningEffortFromBody(geminiReq), // 按最终发送的思考档位结算，签名降级重试同样适用。
-		ClientDisconnect: clientDisconnect,
-		ImageCount:       imageCount,
-		ImageSize:        imageSize,
-		ImageInputSize:   imageInputSize,
+		RequestID:             requestID,
+		UpstreamHeaders:       resp.Header,
+		Usage:                 *usage,
+		Model:                 originalModel,
+		UpstreamModel:         mappedModel,
+		UpstreamResponseModel: observedUpstreamResponseModel(c),
+		Stream:                req.Stream,
+		Duration:              time.Since(startTime),
+		FirstTokenMs:          firstTokenMs,
+		ReasoningEffort:       extractGeminiReasoningEffortFromBody(geminiReq), // 按最终发送的思考档位结算，签名降级重试同样适用。
+		ClientDisconnect:      clientDisconnect,
+		ImageCount:            imageCount,
+		ImageSize:             imageSize,
+		ImageInputSize:        imageInputSize,
 		// Vertex 多区域端点按 1.1 倍计价，只作用于默认模型价。
 		UpstreamPriceMultiplier: VertexUpstreamPriceMultiplier(account, mappedModel, ""),
 	}, nil
@@ -1188,6 +1192,7 @@ func isGeminiSignatureRelatedError(respBody []byte) bool {
 }
 
 func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.Context, account *Account, originalModel string, action string, stream bool, body []byte) (*ForwardResult, error) {
+	beginUpstreamResponseModelObservation(c)
 	beginGeminiImageOutputObservation(c)
 	startTime := time.Now()
 
@@ -1627,6 +1632,7 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 		if useUpstreamStream {
 			var best geminiResponseSignal
 			collected, usageObj, stats, err := collectGeminiSSEObserved(resp.Body, isOAuth, func(raw []byte) {
+				observeGeminiResponseModel(c, raw)
 				if sig, ok := detectGeminiResponseSignal(raw); ok && sig.Kind > best.Kind {
 					best = sig
 				}
@@ -1666,19 +1672,20 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 	}
 
 	return &ForwardResult{
-		RequestID:        requestID,
-		UpstreamHeaders:  resp.Header,
-		Usage:            *usage,
-		Model:            originalModel,
-		UpstreamModel:    mappedModel,
-		Stream:           stream,
-		ReasoningEffort:  extractGeminiReasoningEffortFromBody(body),
-		Duration:         time.Since(startTime),
-		FirstTokenMs:     firstTokenMs,
-		ClientDisconnect: clientDisconnect,
-		ImageCount:       imageCount,
-		ImageSize:        imageSize,
-		ImageInputSize:   imageInputSize,
+		RequestID:             requestID,
+		UpstreamHeaders:       resp.Header,
+		Usage:                 *usage,
+		Model:                 originalModel,
+		UpstreamModel:         mappedModel,
+		UpstreamResponseModel: observedUpstreamResponseModel(c),
+		Stream:                stream,
+		ReasoningEffort:       extractGeminiReasoningEffortFromBody(body),
+		Duration:              time.Since(startTime),
+		FirstTokenMs:          firstTokenMs,
+		ClientDisconnect:      clientDisconnect,
+		ImageCount:            imageCount,
+		ImageSize:             imageSize,
+		ImageInputSize:        imageInputSize,
 		// 引用显式缓存时按缓存所在区域判断是否走多区域端点。
 		UpstreamPriceMultiplier: VertexUpstreamPriceMultiplier(account, mappedModel, cachedContentLocation),
 	}, nil
@@ -2211,6 +2218,7 @@ func (s *GeminiMessagesCompatService) handleNonStreamingResponse(c *gin.Context,
 	if err != nil {
 		return nil, s.writeClaudeError(c, http.StatusBadGateway, "upstream_error", "Failed to parse upstream response")
 	}
+	observeGeminiResponseModel(c, unwrappedBody)
 	observeGeminiImageOutputs(c, unwrappedBody)
 
 	if renderWithAntigravity {
@@ -2259,11 +2267,7 @@ func (s *GeminiMessagesCompatService) handleStreamingResponseWithAntigravity(c *
 		if err != nil {
 			return
 		}
-		observer := upstreamResponseModelObserverFromContext(c)
-		if observer == nil {
-			observer = beginUpstreamResponseModelObservation(c)
-		}
-		observer.ObserveGemini(unwrappedBytes)
+		observeGeminiResponseModel(c, unwrappedBytes)
 		observeGeminiImageOutputs(c, unwrappedBytes)
 		if u := extractGeminiUsage(unwrappedBytes); u != nil {
 			usage = u
@@ -2378,6 +2382,7 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 		if err != nil {
 			continue
 		}
+		observeGeminiResponseModel(c, unwrappedBytes)
 		observeGeminiImageOutputs(c, unwrappedBytes)
 
 		var geminiResp map[string]any
@@ -2997,6 +3002,7 @@ func (s *GeminiMessagesCompatService) handleNativeNonStreamingResponse(c *gin.Co
 			respBody = unwrappedBody
 		}
 	}
+	observeGeminiResponseModel(c, respBody)
 	observeGeminiImageOutputs(c, respBody)
 	if sig, ok := detectGeminiResponseSignalInBody(respBody); ok {
 		s.markGeminiResponseSignal(c, account, sig, false, upstreamRequestID)
@@ -3098,6 +3104,7 @@ func (s *GeminiMessagesCompatService) handleNativeStreamingResponse(c *gin.Conte
 					if u := extractGeminiUsage(rawBytes); u != nil {
 						usage = u
 					}
+					observeGeminiResponseModel(c, rawBytes)
 					observeGeminiImageOutputs(c, rawBytes)
 					if gjson.GetBytes(rawBytes, "candidates.0.finishReason").String() != "" {
 						finished = true

@@ -338,6 +338,9 @@ func (s *AntigravityGatewayService) handleAntigravityCompatStream(
 				return s.handleAntigravityCompatReadError(c, session, event.err, maxLineSize, prefix)
 			}
 			resetAntigravityCompatTimer(timeoutTimer, timeout)
+			if data, ok := extractAnthropicSSEDataLine(event.line); ok {
+				observeGeminiResponseModel(c, []byte(data))
+			}
 			session.consume(event.line)
 
 		case <-timeoutCh:

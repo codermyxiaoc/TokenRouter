@@ -230,7 +230,8 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 		return
 	}
 
-	if decision := h.checkContentModeration(c, reqLog, apiKey, subject, service.ContentModerationProtocolAnthropicMessages, reqModel, body); decision != nil && decision.Blocked {
+	pendingModeration, moderationDecision := prepareContentModeration(c, reqLog, h.contentModerationService, apiKey, subject, service.ContentModerationProtocolAnthropicMessages, reqModel, body)
+	if decision := moderationDecision; decision != nil && decision.Blocked {
 		h.errorResponse(c, contentModerationStatus(decision), contentModerationErrorCode(decision), decision.Message)
 		return
 	}
@@ -413,6 +414,11 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 					if selection.Acquired && selection.ReleaseFunc != nil {
 						selection.ReleaseFunc()
 					}
+					// 预热拦截虽然不转发，也不能让普通账号绕过原有审核。
+					if decision := selectedAccountBlock(c, pendingModeration, account.ID, nil); decision != nil {
+						h.handleStreamingAwareError(c, contentModerationStatus(decision), contentModerationErrorCode(decision), decision.Message, streamStarted)
+						return
+					}
 					if reqStream {
 						sendMockInterceptStream(c, reqModel, interceptType)
 					} else {
@@ -488,6 +494,11 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			}
 			// 账号槽位/等待计数需要在超时或断开时安全回收
 			accountReleaseFunc = wrapReleaseOnDone(c.Request.Context(), accountReleaseFunc)
+
+			if decision := selectedAccountBlock(c, pendingModeration, account.ID, accountReleaseFunc); decision != nil {
+				h.handleStreamingAwareError(c, contentModerationStatus(decision), contentModerationErrorCode(decision), decision.Message, streamStarted)
+				return
+			}
 
 			// 转发请求 - 根据账号平台分流
 			var result *service.ForwardResult
@@ -758,6 +769,11 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 					if selection.Acquired && selection.ReleaseFunc != nil {
 						selection.ReleaseFunc()
 					}
+					// 预热拦截虽然不转发，也不能让普通账号绕过原有审核。
+					if decision := selectedAccountBlock(c, pendingModeration, account.ID, nil); decision != nil {
+						h.handleStreamingAwareError(c, contentModerationStatus(decision), contentModerationErrorCode(decision), decision.Message, streamStarted)
+						return
+					}
 					if reqStream {
 						sendMockInterceptStream(c, reqModel, interceptType)
 					} else {
@@ -837,6 +853,11 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			}
 			// 账号槽位/等待计数需要在超时或断开时安全回收
 			accountReleaseFunc = wrapReleaseOnDone(c.Request.Context(), accountReleaseFunc)
+
+			if decision := selectedAccountBlock(c, pendingModeration, account.ID, accountReleaseFunc); decision != nil {
+				h.handleStreamingAwareError(c, contentModerationStatus(decision), contentModerationErrorCode(decision), decision.Message, streamStarted)
+				return
+			}
 
 			// ===== 用户消息串行队列 START =====
 			var queueRelease func()
@@ -1042,6 +1063,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 						ctx = context.WithValue(ctx, ctxkey.Group, fallbackGroup)
 						c.Request = c.Request.WithContext(ctx)
 						currentAPIKey = fallbackAPIKey
+						pendingModeration = pendingModeration.ForGroup(fallbackGroup)
 						currentSubscription = fallbackSubscription
 						fallbackUsed = true
 						retryWithFallback = true

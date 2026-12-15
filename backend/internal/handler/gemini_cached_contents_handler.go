@@ -120,7 +120,8 @@ func (h *GatewayHandler) GeminiCachedContentsCreate(c *gin.Context) {
 	setOpsEndpointContext(c, "", int16(service.RequestTypeFromLegacy(false, false)))
 	pricingAt := time.Now()
 
-	if decision := h.checkContentModeration(c, reqLog, apiKey, authSubject, service.ContentModerationProtocolGemini, modelName, body); decision != nil && decision.Blocked {
+	pendingModeration, moderationDecision := prepareContentModeration(c, reqLog, h.contentModerationService, apiKey, authSubject, service.ContentModerationProtocolGemini, modelName, body)
+	if decision := moderationDecision; decision != nil && decision.Blocked {
 		googleError(c, contentModerationStatus(decision), decision.Message)
 		return
 	}
@@ -186,6 +187,11 @@ func (h *GatewayHandler) GeminiCachedContentsCreate(c *gin.Context) {
 		}
 		accountReleaseFunc, ok := h.acquireGeminiCachedContentAccountSlot(c, reqLog, geminiConcurrency, selection)
 		if !ok {
+			return
+		}
+
+		if decision := selectedAccountBlock(c, pendingModeration, account.ID, accountReleaseFunc); decision != nil {
+			googleError(c, contentModerationStatus(decision), decision.Message)
 			return
 		}
 

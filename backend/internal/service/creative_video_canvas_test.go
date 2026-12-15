@@ -53,10 +53,10 @@ type creativeVideoModerationStub struct {
 	input   ContentModerationCheckInput
 }
 
-func (s *creativeVideoModerationStub) Check(_ context.Context, input ContentModerationCheckInput) (*ContentModerationDecision, error) {
+func (s *creativeVideoModerationStub) PrepareAccountModeration(_ context.Context, input ContentModerationCheckInput) (*ContentModerationAccountCheck, *ContentModerationDecision, error) {
 	s.calls++
 	s.input = input
-	return &ContentModerationDecision{Blocked: s.blocked, Allowed: !s.blocked}, nil
+	return nil, &ContentModerationDecision{Blocked: s.blocked, Allowed: !s.blocked}, nil
 }
 
 type creativeVideoContentStub struct {

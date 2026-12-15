@@ -119,7 +119,7 @@ func (h *VideoHandler) handle(c *gin.Context, legacy gin.HandlerFunc) {
 				middleware.AbortWithError(c, http.StatusForbidden, "INSUFFICIENT_BALANCE", "Insufficient account balance")
 				return
 			}
-			release, allowed := h.admitVideo(c, key, body, route.Model)
+			release, allowed := h.admitVideo(c, key, &submitRequest, route.Model)
 			if !allowed {
 				return
 			}
@@ -240,6 +240,9 @@ func (h *VideoHandler) writeVideoContent(c *gin.Context, key *service.APIKey, id
 }
 
 func writeVideoError(c *gin.Context, err error) {
+	if infraerrors.Reason(err) == "content_policy_violation" {
+		service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalPolicyDenied)
+	}
 	c.Header("Cache-Control", "no-store")
 	status := infraerrors.Code(err)
 	if status < 400 || status > 599 {

@@ -228,6 +228,10 @@ func (s *OpenAIGatewayService) CreateLiveCall(
 			)
 			continue
 		}
+		if err := request.Moderation.checkAccount(ctx, account.ID); err != nil {
+			selection.ReleaseFunc()
+			return nil, err
+		}
 		leaseID := generateRequestID()
 		acquired, acquireErr := liveCache.AcquireLiveLease(
 			ctx,

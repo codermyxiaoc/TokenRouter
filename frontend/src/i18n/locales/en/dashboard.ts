@@ -430,6 +430,7 @@ export default {
     model: 'Model',
     requestedModel: 'Requested',
     upstreamModel: 'Upstream',
+    responseModel: 'Model reported by the provider',
     reasoningEffort: 'Reasoning Effort',
     requestedReasoningEffort: 'Requested Reasoning Effort',
     endpoint: 'Endpoint',

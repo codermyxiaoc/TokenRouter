@@ -8,6 +8,24 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// 基础 DTO 和管理端不自动附带用户展示字段，也不能从转发、计费或中间模型猜测。
+func TestUsageLogApplyResponseModel(t *testing.T) {
+	sent, observed := "internal-route", "final"
+	log := &service.UsageLog{
+		Model: "billing", RequestedModel: "client", UpstreamModel: &sent, UpstreamResponseModel: &observed,
+	}
+	user := UsageLogFromService(log)
+	require.Nil(t, user.ResponseModel)
+	require.Nil(t, UsageLogFromServiceAdmin(log).ResponseModel)
+	user.ApplyResponseModel(log)
+	require.Equal(t, "client", user.Model)
+	require.Equal(t, &observed, user.ResponseModel)
+	log.UpstreamResponseModel = nil
+	historical := UsageLogFromService(log)
+	historical.ApplyResponseModel(log)
+	require.Nil(t, historical.ResponseModel)
+}
+
 func TestUsageLogFromService_IncludesOpenAIWSMode(t *testing.T) {
 	t.Parallel()
 

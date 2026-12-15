@@ -2305,6 +2305,12 @@
         </div>
       </div>
 
+      <OpenAIAccountOptionsFields
+        v-if="account?.platform === 'openai' && !account.parent_account_id && (account.type === 'oauth' || account.type === 'setup-token')"
+        v-model="codexOptions" prefix="edit" :oauth="account.type === 'oauth'"
+        :state="account.extra?.codex_auto_reset_credit_state"
+      />
+
       <div
         v-if="account?.platform === 'openai' && (account?.type === 'oauth' || account?.type === 'setup-token')"
         class="border-t border-gray-200 pt-4 dark:border-dark-600"
@@ -3148,6 +3154,8 @@ import GroupSelector from '@/components/common/GroupSelector.vue'
 import CodexImageToolModeSelector from '@/components/account/CodexImageToolModeSelector.vue'
 import ModelWhitelistSelector from '@/components/account/ModelWhitelistSelector.vue'
 import ImageInputModelsField from './ImageInputModelsField.vue'
+import OpenAIAccountOptionsFields from './OpenAIAccountOptionsFields.vue'
+import { readOpenAIAccountOptions, applyOpenAIAccountOptions, validAutoReset } from './openAIAccountOptions'
 import { normalizeImageInputModels, supportsImageInputDeclaration } from './imageInputModels'
 import QuotaLimitCard from '@/components/account/QuotaLimitCard.vue'
 import GrokBaseUrlPresets from '@/components/account/GrokBaseUrlPresets.vue'
@@ -3690,6 +3698,7 @@ const openaiAPIKeyResponsesWebSocketV2Mode = ref<OpenAIWSMode>(OPENAI_WS_MODE_OF
 const codexCLIOnlyAllowClaudeCodeEnabled = ref(false)
 const openAIOAuthClientPolicy = ref<OpenAIOAuthClientPolicy>('any')
 const codexRequestCompressionEnabled = ref(false)
+const codexOptions = ref(readOpenAIAccountOptions())
 type CodexFingerprintMode = 'off' | 'device' | 'session' | 'full'
 const codexFingerprintMode = ref<CodexFingerprintMode>('off')
 const codexImageToolMode = ref<CodexImageToolMode>('inherit')
@@ -4229,6 +4238,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
   mixedScheduling.value = false
   allowOverages.value = false
   const extra = newAccount.extra as Record<string, unknown> | undefined
+  codexOptions.value = readOpenAIAccountOptions(extra)
   imageInputModels.value = normalizeImageInputModels(extra?.image_input_models)
   upstreamUsageEnabled.value = true
   upstreamUsageAdapter.value = 'sub2api'
@@ -5280,6 +5290,10 @@ const submitUpdateAccount = async (accountID: number, updatePayload: Record<stri
 
 const handleSubmit = async () => {
   if (!props.account) return
+  if (props.account.platform === 'openai' && props.account.type === 'oauth' && !props.account.parent_account_id && !validAutoReset(codexOptions.value)) {
+    appStore.showError(t('admin.accounts.openai.resetInvalid'))
+    return
+  }
   const accountID = props.account.id
 
   if (form.status !== 'active' && form.status !== 'inactive' && form.status !== 'error') {
@@ -5914,6 +5928,9 @@ const handleSubmit = async () => {
       }
       delete newExtra.responses_websockets_v2_enabled
       delete newExtra.openai_ws_enabled
+      if (!props.account.parent_account_id && props.account.type !== 'apikey') {
+        applyOpenAIAccountOptions(newExtra, codexOptions.value, props.account.type === 'oauth')
+      }
       if (props.account.type === 'apikey' && isCustomOpenAIBaseUrl(editBaseUrl.value) && ignoreDefaultTierDowngrade.value) {
         newExtra[tierOverrideKey] = true
       } else {

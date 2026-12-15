@@ -2766,6 +2766,12 @@ func (a *Account) IsCodexRequestCompressionEnabled() bool {
 	return a.IsOpenAIOAuthLike() && a.Extra["codex_request_compression"] == true
 }
 
+// IsCodexLatestInstructionsEnabled 仅允许使用 Codex 协议的 OpenAI 账号显式启用新版基础指令。
+// @project-doc docs/interfaces/openai_upstream.md#openai_protocol_dispatch
+func (a *Account) IsCodexLatestInstructionsEnabled() bool {
+	return a.IsOpenAIOAuthLike() && a.Extra["codex_latest_instructions_enabled"] == true
+}
+
 func (a *Account) IsOpenAIOAuthPassthroughEnabled() bool {
 	return a != nil && a.IsOpenAIOAuth() && a.IsOpenAIPassthroughEnabled()
 }

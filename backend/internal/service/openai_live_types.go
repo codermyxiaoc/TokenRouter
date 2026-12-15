@@ -39,8 +39,10 @@ func (e *LiveAttestationUnavailableError) Error() string {
 
 // LiveCallRequest 是两个下游创建协议归一后的请求。Session 不做结构改写。
 type LiveCallRequest struct {
-	SDP     string          `json:"sdp"`
-	Session json.RawMessage `json:"session"`
+	// 仅由准入层传入，不能由请求体指定或写入上游协议。
+	Moderation *ContentModerationAccountCheck `json:"-"`
+	SDP        string                         `json:"sdp"`
+	Session    json.RawMessage                `json:"session"`
 }
 
 // LiveCallIdentity 保存创建者身份和 fork 路由所需的入站元数据。

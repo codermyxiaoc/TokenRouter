@@ -287,6 +287,7 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 		Usage:                       *usage,
 		Model:                       input.OriginalModel,
 		UpstreamModel:               input.RequestModel,
+		UpstreamResponseModel:       observedUpstreamResponseModel(c),
 		UpstreamResponseServiceTier: observedUpstreamResponseServiceTier(c),
 		Stream:                      input.RequestStream,
 		Duration:                    time.Since(input.StartTime),
@@ -566,6 +567,7 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 			line := ev.line
 			if data, ok := extractAnthropicSSEDataLine(line); ok {
 				trimmed := strings.TrimSpace(data)
+				observeAnthropicResponseModel(c, []byte(trimmed))
 				if anthropicStreamEventIsTerminal("", trimmed) {
 					sawTerminalEvent = true
 				}
@@ -858,6 +860,7 @@ func (s *GatewayService) handleNonStreamingResponseAnthropicAPIKeyPassthrough(
 		}
 	}
 
+	observeAnthropicResponseModel(c, body)
 	usage := parseClaudeUsageFromResponseBody(body)
 	if IsForceCacheBilling(ctx) && usage.InputTokens > 0 {
 		body, err = classifyAnthropicResponseInputAsCacheRead(body, usage)

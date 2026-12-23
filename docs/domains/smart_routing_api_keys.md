@@ -39,6 +39,10 @@
 4. 没有目标模型的分组直接跳过。对纳入失败观测的文本请求，跳过本请求已经失败的账号及当前 Key、模型、入口下正在冷却的账号；同一故障账号关联多个组也不会再次提交。含有模型的分组继续检查请求端点能力、账号状态、限流、配额、OAuth/privacy 等硬资格和当前并发计数；同组仍有健康账号时保持可选，否则继续下一组。依赖远端续接句柄或不透明压缩历史的请求遵守下述归属约束。
 5. 首个合格分组成为本轮尝试的分组，后续权限、协议门禁、指定订阅范围、额度、倍率及用量归属都使用它。基础设施读取失败直接返回错误，不能当成无账号静默换组。
 
+`POST /v1/systemone` 和 `POST /systemone` 按 JSON 里的 `model` 在 TypeSafe 和支持 System One 的 OpenCode Zen 候选中选组。保留[账号与协议](../interfaces/aggregator_upstreams.md#provider_protocols)的模型声明约束，其他平台的同名模型不参与调度。
+
+`POST /v1beta/interactions` 从 JSON 读取 `model`，去除可选的 `models/` 前缀后再匹配 Key 别名。首次和换组请求均须通过 Gemini 原生生成协议门禁。带 `previous_interaction_id` 时，仅在该 Key 当前仍有权限的 Gemini 候选中查找同一 Key 的交互绑定，固定原分组与原账号。绑定过期或不存在返回 404，归属冲突或缓存读取故障返回 503，不能依靠同名模型换组续接。含服务端工具的交互请求不跨组重放。
+
 独立 Video 分组只参与已注册的视频创建端点选组，不能因为配置了同名模型而接收 Responses、Chat Completions、Messages 或图片请求。视频候选仍按账号最终映射后的模型检查显式端点及模型绑定；两个 OpenAI 视频入口各自要求账号勾选，不能互相替代。视频模型缺价等报价校验由已选组的任务服务在建任务、冻结预算和上游创建前完成，不触发跨组价格回退。
 
 选组检查不获取账号并发槽、不绑定会话、不请求上游。真实 handler 继续执行账号选择、并发竞争和准入复核，因此检查后的状态变化仍可能导致该组返回容量错误。账号重试先在已选组内按原策略完成，最终确认的上游错误按下节规则处理，不再限于 429/5xx。协议策略拒绝、余额不足、Key 限额和指定订阅失败不触发下一候选。智能请求继续禁用传统默认分组、Claude Code-only 分组回退和 invalid-request 分组回退，避免逃出候选顺序或发送到目录不匹配的组。
@@ -62,7 +66,7 @@
 
 新请求的模型匹配候选账号全在冷却时保持兼容错误码 503 `SMART_ROUTING_ALL_GROUPS_COOLING`，`Retry-After` 为响应前重新计算的最早到期冷却剩余整秒（向上取整）。仓储、服务、请求排除集合与逐组扫描传递固定的单调时钟截止时间，不在读取返回后重新起算 TTL；读取往返耗时不会追加到窗口。候选检查跨过到期点时最多重新评估一轮，不执行额外上游请求，不能将已经到期的观测继续报告为全部冷却。目录不匹配仍为 404；模型匹配但无可调度账号仍为原有容量 503。TTL 到期后按原候选顺序恢复资格检查，不会自动解除账号原有的持久停用；这不是主动探活，也不能阻止错误被识别之前已经进入该账号的并发请求。
 
-失败观测范围为 POST Messages、Responses（含 compact/input_tokens）、Chat Completions、Embeddings 和 Gemini generateContent/streamGenerateContent/countTokens 及其现有别名。普通推理历史中的 `reasoning.encrypted_content` 不关闭换组；协调器完整保存并重放原始历史，不预先删除密文，目标协议仍由原有适配器处理。工具参数 schema 中同名字段也不影响重试资格。客户端 `function/custom/local_shell` 工具声明及已有工具结果本身不代表本轮已执行远端副作用。
+失败观测范围为 POST Messages、Responses（含 compact/input_tokens）、Chat Completions、Embeddings、System One 和 Gemini generateContent/streamGenerateContent/countTokens/Interactions 及其现有别名。普通推理历史中的 `reasoning.encrypted_content` 不关闭换组；协调器完整保存并重放原始历史，不预先删除密文，目标协议仍由原有适配器处理。工具参数 schema 中同名字段也不影响重试资格。客户端 `function/custom/local_shell` 工具声明及已有工具结果本身不代表本轮已执行远端副作用。
 
 是否允许重放与是否冷却分别判断：带 `previous_response_id`、带密文的 `input` 类型 `compaction/compaction_summary`、后台任务、Responses 生图意图及服务端执行工具仍不跨组重放，但实际失败账号可进入冷却。对 `previous_response_id`，选组器在当前已授权候选内验证既有响应所有权并查询真实分组和账号归属，查询共享一秒预算；确定归属后固定原组原账号，不能因无关首组故障挡住合法续接，也不能因繁忙换号。归属冲突、已知 owner 却丢失账号绑定等情况拒绝继续。无法证明归属或不透明压缩历史仍保守固定首个模型匹配候选；相应归属冷却时返回兼容错误码 `SMART_ROUTING_CONTINUATION_GROUP_COOLING` 和 `Retry-After`。独立的新后台或工具请求可以在开始前避开冷却账号，但已发出的任务失败后不再次执行。Gemini/Antigravity 等入口在真实分派后才识别出的图片意图一旦挂载图片执行策略，只在有“未生成”正向证据时允许跨组：本组没有可用账号且一次都未发送（通常是生图模型全部冷却），或最后一次为可换号的确定拒绝（如 429、模型不存在）；结果未知或已受理时仍禁止跨组重放，仍可记录实际失败账号及当前 Key 冷却。`/v1/images/generations` 与 `/v1/images/edits` 按同一规则纳入本协调器，详见[生图模型冷却](../architecture/account_scheduling_and_cache.md#image_model_cooldown)。异步图片、批量图片和视频等任务端点仍不纳入本协调器。普通与复合前缀 Key 保持原行为。
 
@@ -96,6 +100,7 @@ Live、Realtime、Responses WebSocket 和 sideband 无法在认证时为整个�
 | 400 | `SMART_ROUTING_INVALID_REQUEST` | JSON 请求无效 |
 | 400 | `SMART_ROUTING_ENDPOINT_UNSUPPORTED` | 入口无法安全确定模型或不支持智能路由 |
 | 404 | `SMART_ROUTING_MODEL_NOT_FOUND` | 候选账号目录不含请求模型 |
+| 404 | `SMART_ROUTING_INTERACTION_NOT_FOUND` | 当前 Key 的授权范围内没有有效 Gemini 交互绑定 |
 | 503 | `SMART_ROUTING_NO_AVAILABLE_ACCOUNTS` | 匹配目录后没有当前可调度账号 |
 | 503 | `SMART_ROUTING_ALL_GROUPS_COOLING` | 当前模型的匹配候选全部冷却，附 `Retry-After` |
 | 503 | `SMART_ROUTING_CONTINUATION_GROUP_COOLING` | 续接或不透明压缩历史遇到冷却候选，附 `Retry-After`，不跨组发送 |

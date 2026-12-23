@@ -35,6 +35,10 @@ type smartRoutingContinuationResolver interface {
 	ResolveSmartRoutingContinuation(context.Context, *service.APIKey, string) (service.SmartRoutingContinuationBinding, error)
 }
 
+type smartRoutingInteractionResolver interface {
+	ResolveSmartRoutingInteraction(context.Context, *service.APIKey, string) (service.SmartRoutingContinuationBinding, error)
+}
+
 // smartRoutingExecution 仅存在于本次 HTTP 请求，禁止共享认证快照保存尝试状态。
 type smartRoutingExecution struct {
 	base                 *gin.Context
@@ -225,7 +229,14 @@ func prepareSmartRoutingExecution(c *gin.Context, key *service.APIKey) *smartRou
 		state.keyID = key.ID
 		// 不可重放只禁止本次换组，不能同时关闭失败组的冷却观测。
 		// 显式生图端点的换组由共享生图策略按“未生成”证据把关，正文里的生图意图本就是这类请求的常态，不能据此一律阻断。
-		if !smartRoutingImageEndpoint(c) {
+		if c.Request.URL.Path == geminiInteractionsPath {
+			// 远端历史只回原组原账号。服务端工具可能已经执行，不能重复调用。
+			if gjson.GetBytes(body, "previous_interaction_id").Exists() {
+				state.replayBlockReason = "previous_interaction_id"
+			} else if tools := gjson.GetBytes(body, "tools"); tools.Exists() && (!tools.IsArray() || tools.Get("#").Int() > 0) {
+				state.replayBlockReason = "interaction_tools"
+			}
+		} else if !smartRoutingImageEndpoint(c) {
 			state.replayBlockReason = smartRoutingReplayBlockReason(body)
 		}
 		// 各轮重新检查资格，但同一客户端请求的全局 RPM 只能递增一次。
@@ -299,6 +310,9 @@ func smartRoutingReplayEndpoint(c *gin.Context) bool {
 		return false
 	}
 	path := strings.TrimSuffix(c.Request.URL.Path, "/")
+	if path == geminiInteractionsPath {
+		return true
+	}
 	if isGeminiNativeModelEndpoint(path) {
 		return strings.HasSuffix(path, ":generateContent") || strings.HasSuffix(path, ":streamGenerateContent") || strings.HasSuffix(path, ":countTokens")
 	}
@@ -345,7 +359,7 @@ func smartRoutingReplayBlockReason(body []byte) string {
 
 // continuationRequiresSameCandidate 禁止借冷却跳过可能持有远端上下文的候选。
 func (s *smartRoutingExecution) continuationRequiresSameCandidate() bool {
-	return s.replayBlockReason == "previous_response_id" || s.replayBlockReason == "opaque_compaction_history"
+	return s.replayBlockReason == "previous_response_id" || s.replayBlockReason == "previous_interaction_id" || s.replayBlockReason == "opaque_compaction_history"
 }
 
 func smartRoutingUpstreamRetryable(c *gin.Context) bool {

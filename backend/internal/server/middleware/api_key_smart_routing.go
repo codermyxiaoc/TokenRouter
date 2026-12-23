@@ -22,6 +22,7 @@ import (
 )
 
 const smartRoutingResolverContextKey = "smart_routing_resolver"
+const geminiInteractionsPath = "/v1beta/interactions"
 
 // abortSmartRoutingKeyError 区分调用参数错误与临时服务不可用，保留协议原生错误结构。
 func abortSmartRoutingKeyError(c *gin.Context, err error) {
@@ -98,7 +99,22 @@ func resolveSmartRoutingAPIKeyRequest(c *gin.Context, apiKeyService *service.API
 		execution.model, execution.endpoint = model, c.Request.URL.Path
 		requestCtx = service.WithSmartRoutingAccountCooldown(requestCtx, apiKey.ID, execution.cooldown, model, c.Request.URL.Path)
 		c.Request = c.Request.WithContext(requestCtx)
-		if accountCooldown && execution.continuationRequiresSameCandidate() && !execution.continuationResolved {
+		if execution.replayBlockReason == "previous_interaction_id" {
+			// 不能把未知归属的交互历史送到首个同名模型分组。
+			owner, ok := resolver.(smartRoutingInteractionResolver)
+			if !ok {
+				return nil, infraerrors.New(http.StatusServiceUnavailable, "SMART_ROUTING_UNAVAILABLE", "Unable to verify interaction routing")
+			}
+			binding, lookupErr := owner.ResolveSmartRoutingInteraction(requestCtx, apiKey, gjson.GetBytes(execution.body, "previous_interaction_id").String())
+			if lookupErr != nil {
+				return nil, infraerrors.New(http.StatusServiceUnavailable, "SMART_ROUTING_UNAVAILABLE", "Unable to verify interaction routing")
+			}
+			if binding.GroupID <= 0 || binding.AccountID <= 0 {
+				return nil, infraerrors.New(http.StatusNotFound, "SMART_ROUTING_INTERACTION_NOT_FOUND", "Previous interaction not found or expired")
+			}
+			execution.continuationGroupID = binding.GroupID
+			service.SetSmartRoutingContinuationAccount(requestCtx, binding.AccountID)
+		} else if accountCooldown && execution.continuationRequiresSameCandidate() && !execution.continuationResolved {
 			if ownerResolver, ok := resolver.(smartRoutingContinuationResolver); ok {
 				binding, err := ownerResolver.ResolveSmartRoutingContinuation(requestCtx, apiKey, gjson.GetBytes(execution.body, "previous_response_id").String())
 				if err != nil {
@@ -250,6 +266,9 @@ func smartRoutingRequestModel(c *gin.Context) (string, error) {
 	}
 	mediaType, params, _ := mime.ParseMediaType(c.GetHeader("Content-Type"))
 	if strings.HasPrefix(mediaType, "multipart/") {
+		if c.Request.URL.Path == geminiInteractionsPath || strings.HasSuffix(c.Request.URL.Path, "/systemone") {
+			return "", invalid
+		}
 		body, err := readAndRestoreRequestBody(c.Request)
 		if err != nil {
 			return "", smartRoutingBodyError(err, missing)
@@ -320,6 +339,14 @@ func smartRoutingRequestModel(c *gin.Context) (string, error) {
 	if model.Type != gjson.String || strings.TrimSpace(model.String()) == "" {
 		return "", missing
 	}
+	if c.Request.URL.Path == geminiInteractionsPath {
+		// 与转发层使用同一解析规则，包括 models/ 前缀和续接标识校验。
+		name, _, _, parseErr := service.ParseGeminiInteractionRequest(body)
+		if parseErr != nil {
+			return "", infraerrors.BadRequest("SMART_ROUTING_INVALID_REQUEST", parseErr.Error())
+		}
+		return name, nil
+	}
 	return strings.TrimSpace(model.String()), nil
 }
 
@@ -355,6 +382,10 @@ func smartRoutingModelEndpoint(c *gin.Context) bool {
 	}
 	if c.Request.Method != http.MethodPost {
 		return false
+	}
+	// Interactions 从 JSON 提取模型，不属于带模型路径的 /v1beta/models。
+	if path == geminiInteractionsPath || path == "/v1/systemone" || path == "/systemone" {
+		return true
 	}
 	for _, prefix := range []string{"/antigravity", "/backend-api/codex", "/v1"} {
 		path = strings.TrimPrefix(path, prefix)

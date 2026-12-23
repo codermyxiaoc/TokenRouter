@@ -12,6 +12,7 @@
 - [Anthropic 百万上下文目录](#anthropic_long_context)：修改能力同步、派生目录与上下文选号时读取。
 - [目录元数据查询](#目录元数据查询)：修改名称写法、档位别名及能力来源时读取。
 - [价格展示](#价格展示)：修改渠道价格、倍率或未知价格时读取。
+- [图片价格展示](#marketplace_image_pricing)：修改 Nano Banana 3 的尺寸报价、按图和 Token 定价优先级时读取。
 - [语音价格展示](#marketplace_audio_pricing)：修改 Grok TTS/STT/Realtime 分组价格、计费单位和模型卡片时读取。
 - [容量与可用性](#容量与可用性)：修改公开容量或探测时间序列时读取。
 - [一致性边界](#一致性边界)：核对目录、市场和真实调度是否一致。
@@ -151,6 +152,11 @@ GPT 6.1 Sol 标准输入/输出/缓存写入/缓存读取为每百万 token 2/10
 GPT 6 Astra 的 `ultrafast` 对最终普通 token 价应用固定 6 倍，包括缓存；普通 Fast 的渠道倍率不改变此倍率。分组/渠道/区间基础价和显式零价继续有效，不用官方价覆盖已配置价卡。服务档排名区分 Ultrafast 与 Fast，明确降档只按降后的档位结算；Codex OAuth 的 `default` 回显仍按原有非权威规则处理。
 
 未知或歧义价格使用 `unpriced`/unknown 状态，不填 0。显式价格指针为 0 才表示免费。Qoder 内置别名和路由键要求手工渠道价格，不能回退通用模型价；具体优先级见[Qoder 原生上游](qoder_upstream.md)。
+
+<a id="marketplace_image_pricing"></a>
+### 图片价格展示
+
+Nano Banana 3 的目录同时包含输入、输出 Token 和按图价格。没有分组逐模型或渠道价卡时，广场按 `1K/2K/4K/8K` 展示与[实际图片结算](../domains/routing_and_billing.md#价格口径)一致的每张价格。分组逐模型价卡优先。按图或按次计费时，分组的 `image_price_8k` 等单档配置仅覆盖渠道或默认价中的对应尺寸，其他尺寸沿用原价。图片报价使用图片倍率，未启用独立倍率时沿用分组倍率。分组逐模型或渠道价卡明确选用 Token 时，广场保留 Token 价格和普通分组倍率。
 
 <a id="marketplace_audio_pricing"></a>
 ### 语音价格展示

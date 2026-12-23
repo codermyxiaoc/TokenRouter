@@ -33,6 +33,13 @@ func (s *GeminiMessagesCompatService) prepareGeminiResponseFailover(ctx context.
 		isImageGenerationModel(model) || geminiRequestHasGenerationSideEffects(requestBody) {
 		return nil
 	}
+	return s.inspectGeminiResponsePrefix(ctx, c, account, resp, stream, geminiResponseIsPreamble, func(payload []byte) error {
+		return s.geminiPreOutputFailure(ctx, c, account, model, requestID, payload, stream)
+	})
+}
+
+// inspectGeminiResponsePrefix 统一对 JSON 和 SSE 做有界预读。各协议只判断自己的前导帧和错误形状。
+func (s *GeminiMessagesCompatService) inspectGeminiResponsePrefix(ctx context.Context, c *gin.Context, account *Account, resp *http.Response, stream bool, isPreamble func([]byte) bool, check func([]byte) error) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -61,7 +68,7 @@ func (s *GeminiMessagesCompatService) prepareGeminiResponseFailover(ctx context.
 			}
 			return s.handleUpstreamTransportError(ctx, c, account, err)
 		}
-		return s.geminiPreOutputFailure(ctx, c, account, model, requestID, body, false)
+		return check(body)
 	}
 
 	// SSE 前导注释和元数据留在有界缓冲中；确认真实输出后原样回放，不拼接不同账号的输出。
@@ -102,8 +109,8 @@ func (s *GeminiMessagesCompatService) prepareGeminiResponseFailover(ctx context.
 		case trimmed == "":
 			if eventData.Len() > 0 {
 				payload := eventData.Bytes()
-				if !geminiResponseIsPreamble(payload) {
-					if failure := s.geminiPreOutputFailure(ctx, c, account, model, requestID, payload, true); failure != nil {
+				if !isPreamble(payload) {
+					if failure := check(payload); failure != nil {
 						return failure
 					}
 					return nil
@@ -127,15 +134,15 @@ func (s *GeminiMessagesCompatService) prepareGeminiResponseFailover(ctx context.
 				return s.handleUpstreamTransportError(ctx, c, account, err)
 			}
 			if eventData.Len() > 0 {
-				if geminiResponseIsPreamble(eventData.Bytes()) {
-					return s.geminiPreOutputFailure(ctx, c, account, model, requestID, nil, true)
+				if isPreamble(eventData.Bytes()) {
+					return check(nil)
 				}
-				return s.geminiPreOutputFailure(ctx, c, account, model, requestID, eventData.Bytes(), true)
+				return check(eventData.Bytes())
 			}
 			if !sawData && rawBody.Len() > 0 {
-				return s.geminiPreOutputFailure(ctx, c, account, model, requestID, rawBody.Bytes(), true)
+				return check(rawBody.Bytes())
 			}
-			return s.geminiPreOutputFailure(ctx, c, account, model, requestID, nil, true)
+			return check(nil)
 		}
 	}
 }
@@ -313,6 +320,11 @@ func (s *GeminiMessagesCompatService) geminiPreOutputFailure(ctx context.Context
 			sig.Reason, sig.Message = geminiSignalEmptyStreamReason, "Gemini upstream returned an empty stream body"
 		}
 	}
+	return s.geminiFailoverForSignal(ctx, c, account, model, requestID, body, sig)
+}
+
+// geminiFailoverForSignal 对可重试的带内错误复用账号策略和运维记录。
+func (s *GeminiMessagesCompatService) geminiFailoverForSignal(ctx context.Context, c *gin.Context, account *Account, model, requestID string, body []byte, sig geminiResponseSignal) error {
 	if sig.Kind != geminiSignalError && sig.Kind != geminiSignalAbnormalStop {
 		return nil
 	}

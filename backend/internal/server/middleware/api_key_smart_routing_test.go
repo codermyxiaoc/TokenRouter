@@ -39,6 +39,48 @@ func smartRoutingTestKey() *service.APIKey {
 	return key
 }
 
+// 同时覆盖正式鉴权、入口归一化、分组选择与真正送给处理器的请求体。
+func TestSmartRoutingStructuredModelEndpoints(t *testing.T) {
+	for _, tc := range []struct{ path, platform, model, body string }{
+		{"/v1beta/interactions", service.PlatformGemini, "gemini-2.5-pro", `{"model":"models/alias","input":"hello"}`},
+		{"/v1/systemone", service.PlatformTypeSafe, "jev-1.14", `{"model":"alias","state":"hello"}`},
+		{"/systemone", service.PlatformTypeSafe, "jev-1.14", `{"model":"alias","state":"hello"}`},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			key := smartRoutingTestKey()
+			key.ModelMapping = map[string]string{"alias": tc.model}
+			key.CompositeGroups[2].Group.Platform = tc.platform
+			repo := &stubApiKeyRepo{getByKey: func(context.Context, string) (*service.APIKey, error) { return key, nil }}
+			cfg := &config.Config{RunMode: config.RunModeStandard}
+			keys := service.NewAPIKeyService(repo, nil, nil, nil, nil, nil, cfg)
+			auth := gin.HandlerFunc(NewAPIKeyAuthMiddleware(keys, nil, cfg))
+			if tc.platform == service.PlatformGemini {
+				auth = APIKeyAuthWithSubscriptionGoogle(keys, nil, cfg)
+			}
+			resolver := smartRoutingResolverStub{check: func(_ context.Context, group *service.Group, model, endpoint string) (service.SmartRoutingGroupAvailability, error) {
+				require.Equal(t, tc.model, model)
+				require.Equal(t, tc.path, endpoint)
+				eligible := group.Platform == tc.platform
+				return service.SmartRoutingGroupAvailability{HasModel: eligible, Schedulable: eligible}, nil
+			}}
+			router := gin.New()
+			router.POST(tc.path, WithSmartRoutingResolver(resolver, auth), func(c *gin.Context) {
+				selected, ok := GetAPIKeyFromContext(c)
+				require.True(t, ok)
+				require.Equal(t, int64(3), selected.Group.ID)
+				body, err := io.ReadAll(c.Request.Body)
+				require.NoError(t, err)
+				require.Equal(t, tc.model, gjson.GetBytes(body, "model").String())
+				c.JSON(200, gin.H{"ok": true})
+			})
+			response := callFailoverRouter(router, tc.path, tc.body)
+			require.Equal(t, 200, response.Code, response.Body.String())
+			require.JSONEq(t, `{"ok":true}`, response.Body.String())
+			require.Nil(t, key.GroupID)
+		})
+	}
+}
+
 func TestSmartRoutingOrderedCandidatesAndModelRedirect(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	for _, firstAvailable := range []bool{false, true} {

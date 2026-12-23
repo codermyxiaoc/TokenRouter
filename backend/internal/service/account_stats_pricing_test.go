@@ -1314,3 +1314,32 @@ func newTestChannelServiceForStats(t *testing.T, channel *Channel, groupID int64
 	cs.cache.Store(cache)
 	return cs
 }
+
+// 同一条无图记录，按图账号成本为零，按次和按令牌的上游合同仍各自生效。
+func TestAccountStatsGeminiImageCardNoOutput(t *testing.T) {
+	const model = "gemini-nano-banana-3"
+	mode := string(BillingModeImage)
+	price := 0.42
+	for _, tc := range []struct {
+		mode BillingMode
+		want float64
+	}{
+		{BillingModeImage, 0}, {BillingModePerRequest, 0.42}, {BillingModeToken, 0.04},
+	} {
+		t.Run(string(tc.mode), func(t *testing.T) {
+			card := ChannelModelPricing{Models: []string{model}, Platform: PlatformGemini, BillingMode: tc.mode, PerRequestPrice: &price}
+			if tc.mode == BillingModeToken {
+				card.PerRequestPrice = nil
+				card.InputPrice = testPtrFloat64(0.001)
+			}
+			channel := &Channel{ID: 1, Status: StatusActive, AccountStatsPricingRules: []AccountStatsPricingRule{
+				{AccountIDs: []int64{1}, Pricing: []ChannelModelPricing{card}},
+			}}
+			cs := newTestChannelServiceForStats(t, channel, 10, PlatformGemini)
+			log := &UsageLog{BillingMode: &mode}
+			applyAccountStatsCost(t.Context(), log, cs, nil, 1, 10, model, model, "", UsageTokens{InputTokens: 40}, 0)
+			require.NotNil(t, log.AccountStatsCost)
+			require.InDelta(t, tc.want, *log.AccountStatsCost, 1e-10)
+		})
+	}
+}

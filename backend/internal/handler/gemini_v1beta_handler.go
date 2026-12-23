@@ -1225,6 +1225,5 @@ func (h *GatewayHandler) antigravityGeminiModels(c *gin.Context, apiKey *service
 
 // 不在缓存键中暴露交互标识，按 API Key 隔离同组用户。
 func geminiInteractionStickyKey(apiKeyID int64, interactionID string) string {
-	sum := sha256.Sum256([]byte(strconv.FormatInt(apiKeyID, 10) + ":" + strings.TrimSpace(interactionID)))
-	return "gemini:interaction:" + hex.EncodeToString(sum[:16])
+	return service.GeminiInteractionStickyKey(apiKeyID, interactionID)
 }

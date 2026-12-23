@@ -293,24 +293,39 @@ func (s *GeminiMessagesCompatService) ForwardInteractions(
 	if requestID == "" {
 		requestID = resp.Header.Get("x-goog-request-id")
 	}
-	if requestID != "" {
-		c.Header("x-request-id", requestID)
-	}
-
+	isStream := stream && strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream")
 	if resp.StatusCode >= 400 {
 		respBody := s.readUpstreamErrorBody(resp)
 		return nil, "", s.nativeUpstreamError(ctx, c, account, resp, respBody, mappedModel, requestID, checkedPolicy, false)
 	}
 
+	// 继续原交互、媒体生成和服务端工具都可能产生不可重放的外部状态。
+	if geminiInteractionCanRetry(body, originalModel, mappedModel) {
+		err := s.inspectGeminiResponsePrefix(ctx, c, account, resp, isStream, geminiInteractionPreamble, func(payload []byte) error {
+			if !geminiInteractionHasNoOutputOrUsage(payload) {
+				return nil
+			}
+			sig, ok := detectGeminiInteractionFailureSignal(payload)
+			if !ok {
+				return nil
+			}
+			return s.geminiFailoverForSignal(ctx, c, account, mappedModel, requestID, payload, sig)
+		})
+		if err != nil {
+			return nil, "", err
+		}
+	}
+	if requestID != "" {
+		c.Header("x-request-id", requestID)
+	}
+
 	var usage *ClaudeUsage
 	var firstTokenMs *int
 	clientDisconnect := false
-	streamFinished := false
 	interactionFailed := false
 	var interactionID string
-	var terminalPayload []byte
 
-	if stream && strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
+	if isStream {
 		streamRes, err := s.handleInteractionsStreamingResponse(c, resp, startTime, account, requestID)
 		if err != nil {
 			return nil, "", err
@@ -318,10 +333,8 @@ func (s *GeminiMessagesCompatService) ForwardInteractions(
 		usage = streamRes.usage
 		firstTokenMs = streamRes.firstTokenMs
 		clientDisconnect = streamRes.clientDisconnect
-		streamFinished = streamRes.finished
 		interactionFailed = streamRes.failed
 		interactionID = streamRes.interactionID
-		terminalPayload = streamRes.lastInteractionBody
 	} else {
 		usageResp, respBody, failed, err := s.handleInteractionsNonStreamingResponse(c, resp, account, requestID)
 		if err != nil {
@@ -330,7 +343,6 @@ func (s *GeminiMessagesCompatService) ForwardInteractions(
 		usage = usageResp
 		interactionFailed = failed
 		interactionID = extractGeminiInteractionIDFromPayload(respBody)
-		terminalPayload = respBody
 	}
 
 	if usage == nil {
@@ -342,10 +354,8 @@ func (s *GeminiMessagesCompatService) ForwardInteractions(
 
 	imageInputSize := extractGeminiImageInputSize(body)
 	imageSize := normalizeOpenAIImageSizeTier(imageInputSize)
+	// 仅结算实际交付的图片；失败、纯文本、空终态或中断不能按模型名补一张。
 	imageCount := observedGeminiImageOutputs(c)
-	if imageCount == 0 && !interactionFailed && (!clientDisconnect || streamFinished) && !hasExplicitTextOnlyInteractionOutput(terminalPayload, usage) {
-		imageCount = resolveGeminiImageCount(c, originalModel, mappedModel)
-	}
 
 	return &ForwardResult{
 		RequestID:                 requestID,
@@ -360,7 +370,7 @@ func (s *GeminiMessagesCompatService) ForwardInteractions(
 		FirstTokenMs:              firstTokenMs,
 		ClientDisconnect:          clientDisconnect,
 		ImageCount:                imageCount,
-		geminiImageOutputObserved: observedGeminiImageOutputs(c) > 0,
+		geminiImageOutputObserved: imageCount > 0,
 		ImageSize:                 imageSize,
 		ImageInputSize:            imageInputSize,
 		// Vertex 多区域按实际目标计入上游成本，与原生生成保持一致。
@@ -405,13 +415,11 @@ func (s *GeminiMessagesCompatService) handleInteractionsNonStreamingResponse(
 }
 
 type geminiInteractionsStreamResult struct {
-	usage               *ClaudeUsage
-	firstTokenMs        *int
-	clientDisconnect    bool
-	finished            bool
-	failed              bool
-	interactionID       string
-	lastInteractionBody []byte
+	usage            *ClaudeUsage
+	firstTokenMs     *int
+	clientDisconnect bool
+	failed           bool
+	interactionID    string
 }
 
 func (s *GeminiMessagesCompatService) handleInteractionsStreamingResponse(
@@ -458,7 +466,7 @@ func (s *GeminiMessagesCompatService) handleInteractionsStreamingResponse(
 	failed := false
 	sawDataEvent := false
 	var bestSignal geminiResponseSignal
-	var lastInteractionBody []byte
+	var interactionID string
 	tracker := newInteractionStreamImageTracker()
 	var counters geminiUsageCounters
 
@@ -483,7 +491,9 @@ func (s *GeminiMessagesCompatService) handleInteractionsStreamingResponse(
 					}
 				}
 				if interaction := gjson.GetBytes(rawBytes, "interaction"); interaction.IsObject() {
-					lastInteractionBody = []byte(interaction.Raw)
+					if id := strings.TrimSpace(interaction.Get("id").String()); id != "" {
+						interactionID = id
+					}
 					switch strings.ToLower(strings.TrimSpace(interaction.Get("status").String())) {
 					case "completed":
 						finished = true
@@ -492,7 +502,9 @@ func (s *GeminiMessagesCompatService) handleInteractionsStreamingResponse(
 						failed = true
 					}
 				} else if isTopLevelInteractionObject(rawBytes) {
-					lastInteractionBody = append([]byte(nil), rawBytes...)
+					if id := extractGeminiInteractionIDFromPayload(rawBytes); id != "" {
+						interactionID = id
+					}
 					switch strings.ToLower(strings.TrimSpace(gjson.GetBytes(rawBytes, "status").String())) {
 					case "completed":
 						finished = true
@@ -518,11 +530,20 @@ func (s *GeminiMessagesCompatService) handleInteractionsStreamingResponse(
 		flusher.Flush()
 	}
 	if err := scanner.Err(); err != nil {
-		if !geminiStreamAbortedWithBillableOutput(c, err, usage) {
+		// 终态已交付时，随后出现的传输错误不影响结果。部分交付也要保留已产生用量，不能重发。
+		if !usage.hasObservedTokens() && observedGeminiImageOutputs(c) == 0 {
 			return nil, err
 		}
-		clientDisconnect = true
-		logger.LegacyPrintf("service.gemini_interactions", "[GeminiAPI] Client disconnected during interactions stream (account=%d), billing collected usage: %v", account.ID, err)
+		clientDisconnect = geminiStreamAbortedWithBillableOutput(c, err, usage)
+		if !finished {
+			failed = true
+			bestSignal = geminiResponseSignal{Kind: geminiSignalAbnormalStop, Status: http.StatusBadGateway, Reason: "STREAM_INTERRUPTED", Message: "Gemini interaction stream interrupted"}
+		}
+		logger.LegacyPrintf("service.gemini_interactions", "[GeminiAPI] Interactions stream interrupted (account=%d), billing collected usage: %v", account.ID, err)
+	}
+	if !finished {
+		// 只允许成功完成的交互创建续接绑定。
+		interactionID = ""
 	}
 
 	if !clientDisconnect {
@@ -535,13 +556,11 @@ func (s *GeminiMessagesCompatService) handleInteractionsStreamingResponse(
 	}
 
 	return &geminiInteractionsStreamResult{
-		usage:               usage,
-		firstTokenMs:        firstTokenMs,
-		clientDisconnect:    clientDisconnect,
-		finished:            finished,
-		failed:              failed,
-		interactionID:       extractGeminiInteractionIDFromPayload(lastInteractionBody),
-		lastInteractionBody: lastInteractionBody,
+		usage:            usage,
+		firstTokenMs:     firstTokenMs,
+		clientDisconnect: clientDisconnect,
+		failed:           failed,
+		interactionID:    interactionID,
 	}, nil
 }
 
@@ -671,38 +690,68 @@ func isGeminiInteractionEmptyResponseBody(body []byte) bool {
 	return !hasKeys
 }
 
-func hasExplicitTextOnlyInteractionOutput(payload []byte, usage *ClaudeUsage) bool {
-	if usage != nil && usage.ImageOutputTokens > 0 {
+// geminiInteractionCanRetry 将首帧恢复限制在无外部副作用的首次文本请求。
+func geminiInteractionCanRetry(body []byte, models ...string) bool {
+	if gjson.GetBytes(body, "previous_interaction_id").Exists() || isGeminiImageGenerationIntent(body, models...) || geminiRequestHasGenerationSideEffects(body) {
 		return false
 	}
-	if len(payload) == 0 || !gjson.ValidBytes(payload) {
+	for _, tool := range gjson.GetBytes(body, "tools").Array() {
+		if tool.Get("type").String() != "function" {
+			return false
+		}
+	}
+	for _, field := range []string{"response_format", "responseFormat"} {
+		for _, format := range gjson.GetBytes(body, field).Array() {
+			if strings.EqualFold(format.Get("type").String(), "audio") {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// 只在明确的元数据帧后继续预读，防止将可见内容、工具输出或用量当作前导帧。
+func geminiInteractionPreamble(payload []byte) bool {
+	event := gjson.GetBytes(payload, "event_type").String()
+	return (event == "interaction.created" || event == "interaction.start") &&
+		!gjson.GetBytes(payload, "error").Exists() && !gjson.GetBytes(payload, "interaction.error").Exists() &&
+		geminiInteractionHasNoOutputOrUsage(payload)
+}
+
+// 顶层或嵌套的任何输出、非零计量以及未知扩展都关闭重试窗口。
+func geminiInteractionHasNoOutputOrUsage(payload []byte) bool {
+	if !gjson.ValidBytes(payload) {
 		return false
 	}
 	root := gjson.ParseBytes(payload)
-	if interaction := root.Get("interaction"); interaction.IsObject() {
-		root = interaction
+	if !root.IsObject() {
+		return false
 	}
-	if outputs := root.Get("outputs"); outputs.IsArray() && len(outputs.Array()) > 0 {
-		return countGeminiInteractionImageOutputs(payload) == 0
-	}
-	if steps := root.Get("steps"); steps.IsArray() && len(steps.Array()) > 0 {
-		hasModelStepOutput := false
-		steps.ForEach(func(_, step gjson.Result) bool {
-			if strings.EqualFold(strings.TrimSpace(step.Get("type").String()), "thought") {
-				return true
+	empty := true
+	for _, obj := range []gjson.Result{root, root.Get("interaction")} {
+		obj.ForEach(func(k, v gjson.Result) bool {
+			switch k.String() {
+			case "error", "id", "object", "model", "event_type", "status", "message", "created", "updated":
+			case "interaction":
+				empty = v.IsObject()
+			case "steps", "outputs":
+				empty = v.IsArray() && v.Get("#").Int() == 0
+			case "usage", "usage_metadata", "usageMetadata":
+				empty = v.IsObject()
+				v.ForEach(func(_, count gjson.Result) bool {
+					empty = count.Type == gjson.Number && count.Float() == 0
+					return empty
+				})
+			default:
+				empty = false
 			}
-			if (step.Get("outputs").IsArray() && len(step.Get("outputs").Array()) > 0) ||
-				(step.Get("content").IsArray() && len(step.Get("content").Array()) > 0) {
-				hasModelStepOutput = true
-				return false
-			}
-			return true
+			return empty
 		})
-		if hasModelStepOutput {
-			return countGeminiInteractionImageOutputs(payload) == 0
+		if !empty {
+			return false
 		}
 	}
-	return false
+	return true
 }
 
 func detectGeminiInteractionFailureSignal(payload []byte) (geminiResponseSignal, bool) {

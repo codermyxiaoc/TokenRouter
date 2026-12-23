@@ -1846,3 +1846,50 @@ func TestGatewayServiceRecordUsage_FastSpeedHonouredKeepsPremium(t *testing.T) {
 	require.NoError(t, err)
 	require.InDelta(t, fastCost.TotalCost, usageRepo.lastLog.TotalCost, 1e-10)
 }
+
+// 对照同一条 Gemini 用量在不同价卡下的账本命令，只有按图模式依赖真实张数。
+func TestGatewayRecordUsageGeminiImageCardActualOutputs(t *testing.T) {
+	const model = "gemini-nano-banana-3"
+	price, inputPrice := 0.42, 0.001
+	for _, tc := range []struct {
+		name   string
+		mode   BillingMode
+		images int
+		input  int
+		want   float64
+	}{
+		{"拒绝且无图", BillingModeImage, 0, 0, 0},
+		{"只有文字", BillingModeImage, 0, 40, 0},
+		{"实际两张", BillingModeImage, 2, 40, 0.84},
+		{"按次保留一份", BillingModePerRequest, 0, 40, 0.42},
+		{"按令牌保留文本用量", BillingModeToken, 0, 40, 0.04},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := &openAIRecordUsageLogRepoStub{}
+			ledger := &openAIRecordUsageBillingRepoStub{result: &UsageBillingApplyResult{Applied: true}}
+			gw := newGatewayRecordUsageServiceWithBillingRepoForTest(logs, ledger, &openAIRecordUsageUserRepoStub{}, &openAIRecordUsageSubRepoStub{})
+			gw.resolver = NewModelPricingResolver(nil, gw.billingService)
+			card := ChannelModelPricing{Platform: PlatformGemini, Models: []string{model}, BillingMode: tc.mode, PerRequestPrice: &price}
+			if tc.mode == BillingModeToken {
+				card.PerRequestPrice = nil
+				card.InputPrice = &inputPrice
+			}
+			group := &Group{ID: 501, Platform: PlatformGemini, RateMultiplier: 1, AllowImageGeneration: true, ModelPricing: []ChannelModelPricing{card}}
+			err := gw.RecordUsage(t.Context(), &RecordUsageInput{
+				Result: &ForwardResult{RequestID: "gemini-pricing", Model: model, UpstreamModel: model, ImageCount: tc.images, ImageSize: "8K", Usage: ClaudeUsage{InputTokens: tc.input}},
+				APIKey: &APIKey{ID: 502, GroupID: &group.ID, Group: group, Quota: 100},
+				User:   &User{ID: 503}, Account: &Account{ID: 504, Platform: PlatformGemini, Type: AccountTypeAPIKey},
+				APIKeyService: &openAIRecordUsageAPIKeyQuotaStub{},
+			})
+			require.NoError(t, err)
+			require.NotNil(t, logs.lastLog)
+			require.Equal(t, tc.images, logs.lastLog.ImageCount)
+			require.NotNil(t, logs.lastLog.BillingMode)
+			require.Equal(t, string(tc.mode), *logs.lastLog.BillingMode)
+			require.NotNil(t, ledger.lastCmd)
+			require.InDelta(t, tc.want, ledger.lastCmd.BaseAmountUSD, 1e-10)
+			require.InDelta(t, tc.want, ledger.lastCmd.BillableAmountUSD, 1e-10)
+			require.InDelta(t, tc.want, ledger.lastCmd.APIKeyQuotaCost, 1e-10)
+		})
+	}
+}

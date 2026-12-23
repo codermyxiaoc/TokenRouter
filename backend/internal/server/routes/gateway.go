@@ -115,7 +115,7 @@ func enforceSmartRoutingRetryProtocol(c *gin.Context) bool {
 	if strings.Contains(path, "/systemone") {
 		return true
 	}
-	if strings.Contains(path, "/v1beta/models/") {
+	if path == "/v1beta/interactions" || strings.Contains(path, "/v1beta/models/") {
 		return enforceGroupClientProtocol(c, service.GroupClientProtocolGeminiGenerateContent, groupClientProtocolErrorGoogle)
 	}
 	if strings.Contains(path, "/messages") {

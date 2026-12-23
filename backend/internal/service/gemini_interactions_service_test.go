@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/TokenFlux/TokenRouter/internal/config"
 	"github.com/TokenFlux/TokenRouter/internal/pkg/tlsfingerprint"
@@ -548,4 +549,60 @@ func TestGeminiForwardInteractions_VertexRegionAndMappedModel(t *testing.T) {
 	require.Equal(t, "my-flash", result.Model)
 	require.Equal(t, "gemini-3.7-flash", result.UpstreamModel)
 	require.InDelta(t, 1.1, result.UpstreamPriceMultiplier, 1e-12)
+}
+
+// 服务器端工具、历史续接、媒体生成和已有计量或内容都不能跨账号重发。
+func TestGeminiForwardInteractionsPreservesNonReplayableFailures(t *testing.T) {
+	const failure = `{"error":{"code":503,"message":"unavailable"}}`
+	for _, tc := range []struct {
+		name, request, body string
+		stream              bool
+	}{
+		{"history", `{"previous_interaction_id":"last"}`, failure, false},
+		{"image", `{"response_format":{"type":"image"}}`, failure, false},
+		{"server tools", `{"tools":[{"type":"google_search"}]}`, failure, false},
+		{"safety", `{}`, `{"status":"failed","error":{"code":"SAFETY","message":"blocked"}}`, false},
+		{"metered", `{}`, `{"error":{"code":503},"usage":{"total_input_tokens":7}}`, false},
+		{"output", `{}`, `{"error":{"code":503},"outputs":[{"type":"text","text":"partial"}]}`, false},
+		{"stream output", `{}`, "data: " + `{"event_type":"content.delta","delta":{"text":"partial"}}` + "\n\ndata: " + failure + "\n\n", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			contentType := "application/json"
+			if tc.stream {
+				contentType = "text/event-stream"
+			}
+			svc := newGeminiSignalService(contentType, tc.body)
+			c, rec := newGeminiNativeTestContext(t)
+			result, id, err := svc.ForwardInteractions(t.Context(), c, geminiSignalTestAccount(), "gemini-2.5-pro", tc.stream, []byte(tc.request))
+			require.NoError(t, err)
+			require.Empty(t, id)
+			require.NotNil(t, result)
+			require.Equal(t, tc.body, rec.Body.String())
+			if tc.name == "metered" {
+				require.Equal(t, 7, result.Usage.InputTokens)
+			}
+		})
+	}
+}
+
+// 中途断流仍应保留分项累计用量，不能把未完成的交互视为可续接的成功任务。
+func TestGeminiForwardInteractionsPartialReadRetainsUsage(t *testing.T) {
+	const body = "data: " + `{"event_type":"interaction.created","interaction":{"id":"incomplete","status":"in_progress","usage":{"total_input_tokens":12}}}` + "\n\n"
+	stub := &interactionsHTTPStub{resp: &http.Response{
+		StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"text/event-stream"}},
+		Body: io.NopCloser(io.MultiReader(strings.NewReader(body), iotest.ErrReader(io.ErrUnexpectedEOF))),
+	}}
+	svc := &GeminiMessagesCompatService{httpUpstream: stub, cfg: &config.Config{}}
+	c, rec := newGeminiNativeTestContext(t)
+	result, id, err := svc.ForwardInteractions(t.Context(), c, geminiSignalTestAccount(), "gemini-2.5-pro", true, []byte(`{"input":"hello","stream":true}`))
+	require.NoError(t, err)
+	require.Empty(t, id)
+	require.NotNil(t, result)
+	require.Equal(t, 12, result.Usage.InputTokens)
+	require.False(t, result.ClientDisconnect)
+	require.Equal(t, body, rec.Body.String())
+	require.Equal(t, 1, stub.calls)
+	signal, ok := GetOpsStreamError(c)
+	require.True(t, ok)
+	require.Equal(t, "STREAM_INTERRUPTED", signal.Code)
 }

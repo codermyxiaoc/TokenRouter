@@ -1128,6 +1128,11 @@ func (s *GatewayService) calculateTokenCost(
 
 	// 分组或渠道显式价格优先，并保留 fork 的计费模型来源选择与 Qoder 约束。
 	if resolved, resolvedModel := s.resolveChannelPricingForUsage(ctx, billingModel, requestedModel, billingModelSource, channelMappedModel, result.UpstreamModel, apiKey, account); resolved != nil {
+		// 按图价卡只能对实际产出计费。纯文本和失败响应没有图片，不能套用按次路径默认的一次。
+		// 保留独立的搜索、缓存费用及账号实际 Token 统计。
+		if resolved.Mode == BillingModeImage && result.ImageCount <= 0 {
+			return zeroCostBreakdown(BillingModeImage)
+		}
 		gid := apiKey.Group.ID
 		cost, err = s.billingService.CalculateCostUnified(CostInput{
 			Ctx:             ctx,

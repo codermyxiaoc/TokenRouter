@@ -166,6 +166,35 @@ func TestSmartRoutingAccountFailureExcludesSameAccountAcrossGroups(t *testing.T)
 	}
 }
 
+// 私有会话按分组与 Key 隔离，不能把其他候选的同名交互当作本组历史。
+func TestSmartRoutingInteractionResolvesAuthorizedOwner(t *testing.T) {
+	ctx := context.Background()
+	cache := &smartRoutingContinuationCache{}
+	svc := NewSmartRoutingService(&GatewayService{cache: cache}, nil)
+	key := &APIKey{ID: 9, User: &User{ID: 7}, CompositeGroups: []APIKeyCompositeGroup{
+		{GroupID: 1, Group: &Group{ID: 1, Platform: PlatformGemini, Status: StatusActive}},
+		{GroupID: 2, Group: &Group{ID: 2, Platform: PlatformGemini, Status: StatusActive}},
+	}}
+	hash := GeminiInteractionStickyKey(key.ID, "int_second")
+	require.NoError(t, cache.SetSessionAccountID(ctx, 2, hash, 20, time.Hour))
+	binding, err := svc.ResolveSmartRoutingInteraction(ctx, key, "int_second")
+	require.NoError(t, err)
+	require.Equal(t, SmartRoutingContinuationBinding{GroupID: 2, AccountID: 20}, binding)
+	key.ID = 10
+	binding, err = svc.ResolveSmartRoutingInteraction(ctx, key, "int_second")
+	require.NoError(t, err)
+	require.Zero(t, binding)
+	key.ID = 9
+	key.CompositeGroups[1].Group.IsExclusive = true
+	binding, err = svc.ResolveSmartRoutingInteraction(ctx, key, "int_second")
+	require.NoError(t, err)
+	require.Zero(t, binding, "撤销授权后不能继续使用旧历史")
+	key.CompositeGroups[1].Group.IsExclusive = false
+	require.NoError(t, cache.SetSessionAccountID(ctx, 1, hash, 11, time.Hour))
+	_, err = svc.ResolveSmartRoutingInteraction(ctx, key, "int_second")
+	require.Error(t, err, "归属冲突不能猜测账号")
+}
+
 func TestSmartRoutingContinuationResolvesOnlyAuthorizedOwner(t *testing.T) {
 	cache := &smartRoutingContinuationCache{}
 	upstream := &OpenAIGatewayService{cache: cache}

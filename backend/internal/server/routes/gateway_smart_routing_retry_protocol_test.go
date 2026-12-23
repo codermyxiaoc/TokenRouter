@@ -49,6 +49,7 @@ func TestSmartRoutingRetryProtocolOnCopiedRoute(t *testing.T) {
 		{"/messages/count_tokens", "/messages/count_tokens", service.PlatformAnthropic, service.GroupClientProtocolAnthropicMessages, groupClientProtocolErrorAnthropic},
 		{"/v1/chat/completions", "/v1/chat/completions", service.PlatformOpenAI, service.GroupClientProtocolOpenAIChatCompletions, groupClientProtocolErrorOpenAI},
 		{"/chat/completions", "/chat/completions", service.PlatformOpenAI, service.GroupClientProtocolOpenAIChatCompletions, groupClientProtocolErrorOpenAI},
+		{"/v1beta/interactions", "/v1beta/interactions", service.PlatformGemini, service.GroupClientProtocolGeminiGenerateContent, groupClientProtocolErrorGoogle},
 		{"/v1beta/models/gemini-2.5-pro:generateContent", "/v1beta/models/*modelAction", service.PlatformGemini, service.GroupClientProtocolGeminiGenerateContent, groupClientProtocolErrorGoogle},
 		{"/v1beta/models/gemini-2.5-pro:streamGenerateContent", "/v1beta/models/*modelAction", service.PlatformGemini, service.GroupClientProtocolGeminiGenerateContent, groupClientProtocolErrorGoogle},
 		{"/v1beta/models/gemini-2.5-pro:countTokens", "/v1beta/models/*modelAction", service.PlatformGemini, service.GroupClientProtocolGeminiGenerateContent, groupClientProtocolErrorGoogle},

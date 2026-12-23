@@ -23,6 +23,13 @@ type smartRoutingAccountResolver struct {
 }
 
 func (r *smartRoutingAccountResolver) UsesSmartRoutingAccountCooldown() bool { return true }
+func (r *smartRoutingAccountResolver) ResolveSmartRoutingInteraction(_ context.Context, _ *service.APIKey, id string) (service.SmartRoutingContinuationBinding, error) {
+	if id == "int_bound" {
+		return r.binding, nil
+	}
+	return service.SmartRoutingContinuationBinding{}, nil
+}
+
 func (r *smartRoutingAccountResolver) ResolveSmartRoutingContinuation(_ context.Context, _ *service.APIKey, id string) (service.SmartRoutingContinuationBinding, error) {
 	if id == "" {
 		return service.SmartRoutingContinuationBinding{}, nil
@@ -110,6 +117,51 @@ func TestSmartRoutingAccountFailoverNeverRepeatsSharedAccountAcrossGroups(t *tes
 	response = callFailoverRouter(router, "/v1/responses", `{"model":"target"}`)
 	require.Equal(t, 200, response.Code, response.Body.String())
 	require.Equal(t, []int64{22}, attempts, "前一组冷却账号不能遮挡后一组的健康账号")
+}
+
+// 新文本请求允许在未产生输出时换组，续接只允许原组原账号，远端工具请求不重放。
+func TestSmartRoutingInteractionContinuationAndRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name, fields string
+		wantGroups   []int64
+		status       int
+	}{
+		{"fresh", "", []int64{1, 2}, 200},
+		{"bound", `,"previous_interaction_id":"int_bound"`, []int64{2}, 503},
+		{"unbound", `,"previous_interaction_id":"int_unknown"`, nil, 404},
+		{"server_tool", `,"tools":[{"type":"code_execution"}]`, []int64{1}, 503},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			key := smartRoutingTestKey()
+			for i := range key.CompositeGroups {
+				key.CompositeGroups[i].Group.Platform = service.PlatformGemini
+			}
+			resolver := &smartRoutingAccountResolver{
+				accounts: map[int64][]int64{1: {11}, 2: {22, 23}, 3: {33}},
+				binding:  service.SmartRoutingContinuationBinding{GroupID: 2, AccountID: 22},
+			}
+			repo := &stubApiKeyRepo{getByKey: func(context.Context, string) (*service.APIKey, error) { return key, nil }}
+			cfg := &config.Config{RunMode: config.RunModeStandard}
+			auth := APIKeyAuthWithSubscriptionGoogle(service.NewAPIKeyService(repo, nil, nil, nil, nil, nil, cfg), nil, cfg)
+			router := gin.New()
+			var visits []int64
+			router.POST(geminiInteractionsPath, WithSmartRoutingResolver(resolver, auth, func(*gin.Context) bool { return true }), func(c *gin.Context) {
+				selected, _ := GetAPIKeyFromContext(c)
+				visits = append(visits, selected.Group.ID)
+				if tc.name == "bound" {
+					require.Equal(t, int64(22), service.SmartRoutingRequiredAccountID(c.Request.Context()))
+				}
+				if len(visits) == 1 {
+					upstreamFailure(c, http.StatusServiceUnavailable, "unavailable")
+					return
+				}
+				c.JSON(200, gin.H{"ok": true})
+			})
+			response := callFailoverRouter(router, geminiInteractionsPath, `{"model":"gemini-2.5-pro","input":"hello"`+tc.fields+`}`)
+			require.Equal(t, tc.status, response.Code, response.Body.String())
+			require.Equal(t, tc.wantGroups, visits)
+		})
+	}
 }
 
 func TestSmartRoutingAccountContinuationUsesVerifiedOwnerAndNeverDrifts(t *testing.T) {

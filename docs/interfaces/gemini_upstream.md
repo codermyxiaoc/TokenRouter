@@ -41,6 +41,10 @@ Gemini 分组的 `POST /v1beta/interactions` 复用原生生成协议开关、�
 
 成功交互返回的 ID 仅在当前 API Key 和分组内绑定原账号。传入 `previous_interaction_id` 时绑定缺失或过期返回 404，账号不可用时返回 503，不跨账号重放历史。该绑定只记录路由，独立于 Responses 的历史保存机制。
 
+Interactions 首次文本请求在下发 JSON 或 SSE 前，按原生 Gemini 的预读上限检查可恢复的上游错误。仅收到创建元数据后遇到明确的 429 或 5xx 等错误，并且没有输出、工具执行或用量时，可以按账号策略切换同组账号。首账号的前导帧不会发给用户。续接原交互、生成媒体和使用服务端工具的请求不参加这种带内错误重发。已出现非零用量、可见内容或未知输出字段时，保留原始响应并结束换号机会。
+
+Interactions 的 SSE 已交付图片或已有分项用量时，即使上游读取异常，也按已观测结果结算一次。成功终帧之后的传输异常保留完整结果。未收到完成标记的中断不建立历史绑定，也不因模型名或请求尺寸补算一张图片。
+
 Nano Banana 3 支持 `1K/2K/4K/8K` 图片计价，分组可配置 `image_price_8k`。生成请求通过 `image_config` 或 Interactions 的 `response_format` 指定尺寸。真实图片产出按张计费时排除思考草稿，SVG 和同张预览不重复收费，流式增量与最终快照避免重复统计。失败或仅返回文本时，不因模型名称推断成功生图。
 
 Gemini SDK/CLI 使用 `/v1beta/models`、`/v1beta/models/{model}` 和 `{model}:{action}` 形状，保持 Google 请求、流和错误语义。Anthropic Messages、Count Tokens、OpenAI Responses 与 Chat Completions 入口则先归一化，再由 Gemini 兼容服务转换为上游请求，响应恢复为原客户端协议。

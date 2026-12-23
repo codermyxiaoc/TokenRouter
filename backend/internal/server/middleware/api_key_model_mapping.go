@@ -54,6 +54,10 @@ func apiKeyRequestModel(c *gin.Context) (string, bool, bool) {
 		return model, true, err == nil && strings.TrimSpace(model) != ""
 	}
 	model, err := compositeModelFromRequest(c.Request)
+	if c.Request.URL.Path == geminiInteractionsPath {
+		// 预选组与实际转发按相同的 Gemini 模型名匹配密钥别名。
+		model = strings.TrimPrefix(strings.TrimSpace(model), "models/")
+	}
 	return model, false, err == nil && strings.TrimSpace(model) != ""
 }
 

@@ -567,6 +567,24 @@ func (s *ModelMarketplaceService) getPublicModelDisplayPricing(ctx context.Conte
 			GroupID: &groupID,
 			Group:   group,
 		})
+		// @project-doc docs/interfaces/model_catalog_and_marketplace.md#marketplace_image_pricing
+		// Nano Banana 3 的目录同时含 Token 和按图价。只有分组或渠道显式选用
+		// Token 价卡才按 Token 展示，内置报价与图片结算共用各尺寸的默认单价。
+		if isGeminiNanoBanana3Model(model) {
+			if resolved.Source != PricingSourceGroup && resolved.Source != PricingSourceChannel {
+				return s.billingService.getDisplayPricing(model, group.RateMultiplier, imageRateMultiplier, imageConfig)
+			}
+			// 与网关按图结算一致：分组逐模型价优先，普通分组尺寸价仅覆盖渠道的对应档。
+			if resolved.Source == PricingSourceChannel && (resolved.Mode == BillingModeImage || resolved.Mode == BillingModePerRequest) {
+				price := func(size string) float64 {
+					if override := group.GetImagePrice(size); override != nil {
+						return *override * imageRateMultiplier
+					}
+					return resolvedRequestTierPrice(resolved.RequestTiers, size, resolved.DefaultPerRequestPrice) * imageRateMultiplier
+				}
+				return buildImageDisplayPricing(price(ImageBillingSize1K), price(ImageBillingSize2K), price(ImageBillingSize4K), price(ImageBillingSize8K))
+			}
+		}
 		return s.billingService.getDisplayPricingWithResolvedMultipliers(model, group.RateMultiplier, imageRateMultiplier, imageConfig, resolved)
 	}
 	return s.billingService.getDisplayPricing(model, group.RateMultiplier, imageRateMultiplier, imageConfig)

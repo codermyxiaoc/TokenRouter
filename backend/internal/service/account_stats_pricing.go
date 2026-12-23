@@ -335,7 +335,11 @@ func calculatePerRequestStatsCost(pricing *ChannelModelPricing, requestCount int
 	if pricing.PerRequestPrice == nil {
 		return nil
 	}
+	// 按图的零产出是明确数量，普通按次价仍按一次请求处理。
 	if requestCount <= 0 {
+		if pricing.BillingMode == BillingModeImage {
+			return new(float64)
+		}
 		requestCount = 1
 	}
 	cost := *pricing.PerRequestPrice * float64(requestCount)
@@ -430,7 +434,8 @@ func applyAccountStatsCost(
 		model = requestedModel
 	}
 	requestCount := 1
-	if usageLog != nil && usageLog.ImageCount > 0 {
+	// 没有图片的按图记录也要传递真实张数，避免账号自定义图价误消耗额度。
+	if usageLog != nil && (usageLog.ImageCount > 0 || (usageLog.BillingMode != nil && *usageLog.BillingMode == string(BillingModeImage))) {
 		requestCount = usageLog.ImageCount
 	}
 	serviceTier := ""

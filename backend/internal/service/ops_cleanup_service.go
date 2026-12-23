@@ -19,7 +19,8 @@ import (
 )
 
 const (
-	opsCleanupJobName = "ops_cleanup"
+	opsCleanupJobName          = "ops_cleanup"
+	requestCacheCleanupJobName = "request_cache_cleanup"
 
 	opsCleanupLeaderLockKeyDefault = "ops:cleanup:leader"
 	opsCleanupLeaderLockTTLDefault = 30 * time.Minute
@@ -34,11 +35,7 @@ end
 return 0
 `)
 
-// OpsCleanupService periodically deletes old ops data to prevent unbounded DB growth.
-//
-// - Scheduling: 5-field cron spec (minute hour dom month dow).
-// - Multi-instance: best-effort Redis leader lock so only one node runs cleanup.
-// - Safety: deletes in batches to avoid long transactions.
+// OpsCleanupService 在同一时区调度运维保留策略和请求缓存全清，两项同时到期时共用维护锁。
 type OpsCleanupService struct {
 	opsRepo     OpsRepository
 	db          *sql.DB
@@ -48,9 +45,7 @@ type OpsCleanupService struct {
 
 	instanceID string
 
-	// mu 守护 cron 实例切换 + effective 配置切换。
-	// 这里不再用 startOnce/stopOnce，是因为 Reload 需要"停旧 cron 重启新 cron"，
-	// 而 Once 一旦触发就无法再次执行；改为 started/stopped 布尔配合 mu。
+	// 保护调度器生命周期与当前运维保留设置。
 	mu        sync.Mutex
 	cron      *cron.Cron
 	started   bool
@@ -77,13 +72,10 @@ func NewOpsCleanupService(
 	}
 }
 
-// Start 首次启动 cron 调度。Enabled / Schedule 由 effective 配置决定（settings 优先 cfg）。
-// 重复调用幂等。
+// Start 用单个分钟时钟检查两个五段计划，避免同一分钟的清理任务互相抢锁。
+// @project-doc docs/operations/observability_and_data_lifecycle.md#request_cache_scheduled_clear
 func (s *OpsCleanupService) Start() {
-	if s == nil {
-		return
-	}
-	if s.cfg != nil && !s.cfg.Ops.Enabled {
+	if s == nil || (s.cfg != nil && !s.cfg.Ops.Enabled) {
 		return
 	}
 	if s.opsRepo == nil || s.db == nil {
@@ -96,96 +88,54 @@ func (s *OpsCleanupService) Start() {
 	if s.started || s.stopped {
 		return
 	}
-	s.started = true
-	if err := s.applyScheduleLocked(context.Background()); err != nil {
-		logger.LegacyPrintf("service.ops_cleanup", "[OpsCleanup] not started: %v", err)
+	loc := time.Local
+	if s.cfg != nil && strings.TrimSpace(s.cfg.Timezone) != "" {
+		if parsed, err := time.LoadLocation(strings.TrimSpace(s.cfg.Timezone)); err == nil {
+			loc = parsed
+		}
 	}
+	c := cron.New(cron.WithParser(opsCleanupCronParser), cron.WithLocation(loc))
+	if _, err := c.AddFunc("* * * * *", func() { s.runScheduled(time.Now().In(loc)) }); err != nil {
+		logger.LegacyPrintf("service.ops_cleanup", "[OpsCleanup] not started: %v", err)
+		return
+	}
+	s.started = true
+	s.cron = c
+	c.Start()
 }
 
-// Stop 关闭 cron。幂等。
+// Stop 停止调度，在锁外等待已进入的任务退出。
 func (s *OpsCleanupService) Stop() {
 	if s == nil {
 		return
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.stopped {
-		return
-	}
 	s.stopped = true
-	s.stopCronLocked()
-}
-
-// stopCronLocked 停掉当前 cron 实例（带 3s 超时）。调用方持锁。
-func (s *OpsCleanupService) stopCronLocked() {
-	if s.cron == nil {
+	c := s.cron
+	s.cron = nil
+	s.mu.Unlock()
+	if c == nil {
 		return
 	}
-	ctx := s.cron.Stop()
+	ctx := c.Stop()
 	select {
 	case <-ctx.Done():
 	case <-time.After(opsCleanupCronStopTimeout):
 		logger.LegacyPrintf("service.ops_cleanup", "[OpsCleanup] cron stop timed out")
 	}
-	s.cron = nil
 }
 
-// applyScheduleLocked 重新计算 effective 配置并按其 schedule 重建 cron。调用方持锁。
-// 若 effective.Enabled=false（用户在 UI 关闭清理），停旧 cron 后直接返回，不创建新 cron。
-func (s *OpsCleanupService) applyScheduleLocked(ctx context.Context) error {
-	s.computeEffectiveLocked(ctx)
-	s.stopCronLocked()
-
-	if !s.effective.Enabled {
-		logger.LegacyPrintf("service.ops_cleanup", "[OpsCleanup] cron disabled by settings")
-		return nil
-	}
-
-	schedule := strings.TrimSpace(s.effective.Schedule)
-	if schedule == "" {
-		schedule = opsCleanupDefaultSchedule
-	}
-
-	loc := time.Local
-	if s.cfg != nil && strings.TrimSpace(s.cfg.Timezone) != "" {
-		if parsed, err := time.LoadLocation(strings.TrimSpace(s.cfg.Timezone)); err == nil && parsed != nil {
-			loc = parsed
-		}
-	}
-
-	c := cron.New(cron.WithParser(opsCleanupCronParser), cron.WithLocation(loc))
-	if _, err := c.AddFunc(schedule, func() { s.runScheduled() }); err != nil {
-		return fmt.Errorf("invalid schedule %q: %w", schedule, err)
-	}
-	c.Start()
-	s.cron = c
-	logger.LegacyPrintf("service.ops_cleanup",
-		"[OpsCleanup] scheduled (schedule=%q tz=%s retention_days=err:%d/system:%d/min:%d/hour:%d batch=%d pause_ms=%d)",
-		schedule, loc.String(),
-		s.effective.ErrorLogRetentionDays,
-		s.effective.SystemLogRetentionDays,
-		s.effective.MinuteMetricsRetentionDays,
-		s.effective.HourlyMetricsRetentionDays,
-		s.effective.BatchSize,
-		s.effective.BatchPauseMS,
-	)
-	return nil
-}
-
-// Reload 重新读取 ops_advanced_settings.data_retention 并按新配置重建 cron。
-// 适用于 admin 在 UI 修改清理设置后立即生效（schedule / enabled 改动需要 Reload；
-// retention 改动 runScheduled 顶部也会刷新，下一次触发即生效）。
-// 若 service 还未 Start 或已 Stop，Reload 不做任何事。
+// Reload 立即更新当前保留设置，调度器在下一个分钟边界重新核对持久化配置。
 func (s *OpsCleanupService) Reload(ctx context.Context) error {
 	if s == nil {
 		return nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.started || s.stopped {
-		return nil
+	if s.started && !s.stopped {
+		s.computeEffectiveLocked(ctx)
 	}
-	return s.applyScheduleLocked(ctx)
+	return nil
 }
 
 // computeEffectiveLocked 计算"生效配置"并写入 s.effective。调用方持锁。
@@ -196,7 +146,8 @@ func (s *OpsCleanupService) Reload(ctx context.Context) error {
 //   - *RetentionDays：settings >=0 时覆盖（包括 0=TRUNCATE），<0 沿用 cfg
 //
 // 若 settings 表无该 key（ErrSettingNotFound）或解析失败，整体 fallback 到 cfg.Ops.Cleanup。
-func (s *OpsCleanupService) computeEffectiveLocked(ctx context.Context) {
+// 返回值表示运维计划可用于本轮调度。读取异常时不得在部署配置的默认时间意外执行清除。
+func (s *OpsCleanupService) computeEffectiveLocked(ctx context.Context) bool {
 	base := config.OpsCleanupConfig{}
 	if s.cfg != nil {
 		base = s.cfg.Ops.Cleanup
@@ -210,22 +161,25 @@ func (s *OpsCleanupService) computeEffectiveLocked(ctx context.Context) {
 
 	if s.settingRepo == nil {
 		s.effective = base
-		return
+		return true
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	scheduleValid := true
 	raw, err := s.settingRepo.GetValue(ctx, SettingKeyOpsAdvancedSettings)
 	if err != nil {
 		if !errors.Is(err, ErrSettingNotFound) {
+			scheduleValid = false
 			logger.LegacyPrintf("service.ops_cleanup",
-				"[OpsCleanup] read advanced settings failed, using cfg: %v", err)
+				"[OpsCleanup] read advanced settings failed, skipping retention: %v", err)
 		}
 	} else if strings.TrimSpace(raw) != "" {
 		var adv OpsAdvancedSettings
 		if err := json.Unmarshal([]byte(raw), &adv); err != nil {
+			scheduleValid = false
 			logger.LegacyPrintf("service.ops_cleanup",
-				"[OpsCleanup] parse advanced settings failed, using cfg: %v", err)
+				"[OpsCleanup] parse advanced settings failed, skipping retention: %v", err)
 		} else {
 			dr := adv.DataRetention
 			base.Enabled = dr.CleanupEnabled
@@ -265,24 +219,51 @@ func (s *OpsCleanupService) computeEffectiveLocked(ctx context.Context) {
 		}
 	}
 	s.effective = base
+	return scheduleValid
 }
 
-// snapshotEffective 取一份 effective 副本（runCleanupOnce 等读路径使用）。
-func (s *OpsCleanupService) snapshotEffective() config.OpsCleanupConfig {
+// 每分钟重新读取设置，跨实例修改从下一个分钟边界生效。
+func (s *OpsCleanupService) refreshEffectiveBeforeRun(ctx context.Context) (config.OpsCleanupConfig, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.effective
+	valid := s.computeEffectiveLocked(ctx)
+	return s.effective, valid
 }
 
-// refreshEffectiveBeforeRun 在 cron 触发时刷新 effective，让 retention 改动当次即生效。
-// schedule 改动不影响当次（cron 调度由库管理，需要 Reload 才换 schedule）。
-func (s *OpsCleanupService) refreshEffectiveBeforeRun(ctx context.Context) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.computeEffectiveLocked(ctx)
+// 五段 Cron 的最小粒度为分钟，使用服务时区匹配当前分钟，忽略唤醒的秒级偏差。
+func opsCleanupDue(now time.Time, spec string) bool {
+	schedule, err := opsCleanupCronParser.Parse(spec)
+	if err != nil {
+		logger.LegacyPrintf("service.ops_cleanup", "[OpsCleanup] invalid schedule: %v", err)
+		return false
+	}
+	minute := now.Truncate(time.Minute)
+	return schedule.Next(minute.Add(-time.Minute)).Equal(minute)
 }
 
-func (s *OpsCleanupService) runScheduled() {
+// 缓存计划独立于错误日志保留期。旧配置没有独立计划时仅跟随已启用的运维清理。
+func (s *OpsCleanupService) requestCacheClearDue(ctx context.Context, now time.Time, opsDue bool) bool {
+	if s.settingRepo == nil {
+		return false
+	}
+	raw, err := s.settingRepo.GetValue(ctx, SettingKeyRequestDataCacheSettings)
+	if err != nil {
+		if !errors.Is(err, ErrSettingNotFound) {
+			logger.LegacyPrintf("service.ops_cleanup", "[OpsCleanup] skipping request cache cleanup: %v", err)
+		}
+		return false
+	}
+	cfg := parseRequestDataCacheSettings(raw)
+	if !cfg.ScheduledClearAll || ValidateRequestDataCacheSettings(cfg) != nil {
+		return false
+	}
+	if cfg.ClearAllSchedule == "" {
+		return opsDue
+	}
+	return opsCleanupDue(now, cfg.ClearAllSchedule)
+}
+
+func (s *OpsCleanupService) runScheduled(now time.Time) {
 	if s == nil || s.db == nil || s.opsRepo == nil {
 		return
 	}
@@ -290,11 +271,19 @@ func (s *OpsCleanupService) runScheduled() {
 	ctx, cancel := context.WithTimeout(context.Background(), opsCleanupRunTimeout)
 	defer cancel()
 
-	// 让 retention 改动当次生效（schedule/enabled 改动需要 Reload）。
-	s.refreshEffectiveBeforeRun(ctx)
-	// 跨实例关闭计划后，即使本机仍持有旧 cron，也不能继续清空缓存。
-	if !s.snapshotEffective().Enabled {
+	effective, valid := s.refreshEffectiveBeforeRun(ctx)
+	schedule := strings.TrimSpace(effective.Schedule)
+	if schedule == "" {
+		schedule = opsCleanupDefaultSchedule
+	}
+	opsDue := valid && effective.Enabled && opsCleanupDue(now, schedule)
+	clearAll := s.requestCacheClearDue(ctx, now, opsDue)
+	if !opsDue && !clearAll {
 		return
+	}
+	jobName := opsCleanupJobName
+	if !opsDue {
+		jobName = requestCacheCleanupJobName
 	}
 
 	release, ok := s.tryAcquireLeaderLock(ctx)
@@ -307,27 +296,26 @@ func (s *OpsCleanupService) runScheduled() {
 
 	releaseMaintenance, acquired, lockErr := tryAcquireDatabaseHeavyMaintenanceLock(ctx, s.db)
 	if lockErr != nil {
-		s.recordHeartbeatError(time.Now().UTC(), 0, lockErr)
+		s.recordHeartbeatError(jobName, time.Now().UTC(), 0, lockErr)
 		logger.LegacyPrintf("service.ops_cleanup", "[OpsCleanup] acquire maintenance lock failed: %v", lockErr)
 		return
 	}
 	if !acquired {
-		s.recordHeartbeatError(time.Now().UTC(), 0, ErrDatabaseMaintenanceBusy)
+		s.recordHeartbeatError(jobName, time.Now().UTC(), 0, ErrDatabaseMaintenanceBusy)
 		logger.LegacyPrintf("service.ops_cleanup", "[OpsCleanup] skipped: database maintenance task is running")
 		return
 	}
 	defer releaseMaintenance()
 
 	startedAt := time.Now().UTC()
-	runAt := startedAt
-
-	counts, err := s.runCleanupOnce(ctx)
+	effective.Enabled = opsDue
+	counts, err := s.runCleanupOnce(ctx, effective, clearAll)
 	if err != nil {
-		s.recordHeartbeatError(runAt, time.Since(startedAt), err)
+		s.recordHeartbeatError(jobName, startedAt, time.Since(startedAt), err)
 		logger.LegacyPrintf("service.ops_cleanup", "[OpsCleanup] cleanup failed: %v", err)
 		return
 	}
-	s.recordHeartbeatSuccess(runAt, time.Since(startedAt), counts)
+	s.recordHeartbeatSuccess(jobName, startedAt, time.Since(startedAt), counts)
 	// 成功完成属于常规运行事件，显式写入 info 并保留可查询的删除计数字段。
 	logger.L().Info("[OpsCleanup] cleanup complete",
 		zap.String("component", "service.ops_cleanup"),
@@ -335,34 +323,14 @@ func (s *OpsCleanupService) runScheduled() {
 	)
 }
 
-// 每次任务重新读取数据缓存配置，避免在管理员关闭开关后沿用旧的全清授权。
-// @project-doc docs/operations/observability_and_data_lifecycle.md#request_cache_scheduled_clear
-func (s *OpsCleanupService) scheduledRequestCacheClearAll(ctx context.Context) bool {
-	if s.settingRepo == nil {
-		return false
-	}
-	raw, err := s.settingRepo.GetValue(ctx, SettingKeyRequestDataCacheSettings)
-	if err != nil {
-		if !errors.Is(err, ErrSettingNotFound) {
-			logger.LegacyPrintf("service.ops_cleanup", "[OpsCleanup] request cache settings unavailable, using expiration cleanup: %v", err)
-		}
-		return false
-	}
-	cfg := parseRequestDataCacheSettings(raw)
-	return cfg.ScheduledClearAll && ValidateRequestDataCacheSettings(cfg) == nil
-}
-
-func (s *OpsCleanupService) runCleanupOnce(ctx context.Context) (opsCleanupDeletedCounts, error) {
+// runCleanupOnce 只执行本轮到期的任务。缓存清理只允许通过仓库整表清空。
+func (s *OpsCleanupService) runCleanupOnce(ctx context.Context, effective config.OpsCleanupConfig, clearAll bool) (opsCleanupDeletedCounts, error) {
 	out := opsCleanupDeletedCounts{}
-	if s == nil || s.db == nil || s.cfg == nil {
+	if s == nil || s.db == nil {
 		return out, nil
 	}
 
-	effective := s.snapshotEffective()
-	now := time.Now().UTC()
-
 	// 优先释放快照空间，直接复用手动“清除全部”的 TRUNCATE。估算为零也表示本轮已处理。
-	clearAll := s.scheduledRequestCacheClearAll(ctx)
 	var clearErr error
 	if clearAll {
 		if s.opsRepo == nil {
@@ -384,17 +352,20 @@ func (s *OpsCleanupService) runCleanupOnce(ctx context.Context) (opsCleanupDelet
 		}
 	}
 
+	// 仅缓存计划到期时，不得触碰运维日志、错误记录及指标表。
+	if !effective.Enabled {
+		return out, clearErr
+	}
+	now := time.Now().UTC()
 	targets := []opsCleanupTarget{
-		{effective.ErrorLogRetentionDays, "ops_error_logs", "created_at", false, &out.errorLogs, ""},
-		{effective.ErrorLogRetentionDays, "ops_ingress_reject_aggregates", "bucket_start", false, &out.ingressRejects, ""},
-		{effective.ErrorLogRetentionDays, "ops_alert_events", "fired_at", false, &out.alertEvents, ""},
-		{effective.SystemLogRetentionDays, "ops_system_logs", "created_at", false, &out.systemLogs, ""},
-		{effective.ErrorLogRetentionDays, "ops_system_log_cleanup_audits", "created_at", false, &out.logAudits, ""},
-		// 设置了数据缓存时间的快照只按自身 expires_at 过期，保留天数仅清理未设置到期时间的历史快照。
-		{effective.ErrorLogRetentionDays, "ops_request_details", "created_at", false, &out.requestDetails, "expires_at IS NULL"},
-		{effective.MinuteMetricsRetentionDays, "ops_system_metrics", "created_at", false, &out.systemMetrics, ""},
-		{effective.HourlyMetricsRetentionDays, "ops_metrics_hourly", "bucket_start", false, &out.hourlyPreagg, ""},
-		{effective.HourlyMetricsRetentionDays, "ops_metrics_daily", "bucket_date", true, &out.dailyPreagg, ""},
+		{effective.ErrorLogRetentionDays, "ops_error_logs", "created_at", false, &out.errorLogs},
+		{effective.ErrorLogRetentionDays, "ops_ingress_reject_aggregates", "bucket_start", false, &out.ingressRejects},
+		{effective.ErrorLogRetentionDays, "ops_alert_events", "fired_at", false, &out.alertEvents},
+		{effective.SystemLogRetentionDays, "ops_system_logs", "created_at", false, &out.systemLogs},
+		{effective.ErrorLogRetentionDays, "ops_system_log_cleanup_audits", "created_at", false, &out.logAudits},
+		{effective.MinuteMetricsRetentionDays, "ops_system_metrics", "created_at", false, &out.systemMetrics},
+		{effective.HourlyMetricsRetentionDays, "ops_metrics_hourly", "bucket_start", false, &out.hourlyPreagg},
+		{effective.HourlyMetricsRetentionDays, "ops_metrics_daily", "bucket_date", true, &out.dailyPreagg},
 	}
 	batchSize := effective.BatchSize
 	if batchSize <= 0 {
@@ -406,14 +377,11 @@ func (s *OpsCleanupService) runCleanupOnce(ctx context.Context) (opsCleanupDelet
 	}
 
 	for _, t := range targets {
-		if clearAll && t.table == "ops_request_details" {
-			continue
-		}
 		cutoff, truncate, ok := opsCleanupPlan(now, t.retentionDays)
 		if !ok {
 			continue
 		}
-		result, err := opsCleanupRunOne(ctx, s.db, truncate, cutoff, t.table, t.timeCol, t.castDate, t.filter, batchSize, batchPause)
+		result, err := opsCleanupRunOne(ctx, s.db, truncate, cutoff, t.table, t.timeCol, t.castDate, batchSize, batchPause)
 		if err != nil {
 			return out, errors.Join(clearErr, err)
 		}
@@ -426,19 +394,7 @@ func (s *OpsCleanupService) runCleanupOnce(ctx context.Context) (opsCleanupDelet
 	}
 
 	// 全清失败也不回退到逐行删除，其他表处理完再将错误交给心跳。
-	if clearAll {
-		return out, clearErr
-	}
-	// 请求数据缓存按每条快照的 expires_at 过期，到期行在保留天数之外额外清理。
-	expired, err := deleteOldRowsByCTID(ctx, s.db, "ops_request_details", "expires_at", now, batchSize, batchPause, false)
-	if err != nil {
-		return out, err
-	}
-	out.requestDetails += expired.deleted
-	out.batches += expired.batches
-	out.throttled += expired.throttled
-
-	return out, nil
+	return out, clearErr
 }
 
 func (s *OpsCleanupService) tryAcquireLeaderLock(ctx context.Context) (func(), bool) {
@@ -482,7 +438,7 @@ func (s *OpsCleanupService) tryAcquireLeaderLock(ctx context.Context) (func(), b
 	return release, true
 }
 
-func (s *OpsCleanupService) recordHeartbeatSuccess(runAt time.Time, duration time.Duration, counts opsCleanupDeletedCounts) {
+func (s *OpsCleanupService) recordHeartbeatSuccess(jobName string, runAt time.Time, duration time.Duration, counts opsCleanupDeletedCounts) {
 	if s == nil || s.opsRepo == nil {
 		return
 	}
@@ -492,7 +448,7 @@ func (s *OpsCleanupService) recordHeartbeatSuccess(runAt time.Time, duration tim
 	ctx, cancel := context.WithTimeout(context.Background(), opsCleanupHeartbeatTimeout)
 	defer cancel()
 	_ = s.opsRepo.UpsertJobHeartbeat(ctx, &OpsUpsertJobHeartbeatInput{
-		JobName:        opsCleanupJobName,
+		JobName:        jobName,
 		LastRunAt:      &runAt,
 		LastSuccessAt:  &now,
 		LastDurationMs: &durMs,
@@ -500,7 +456,7 @@ func (s *OpsCleanupService) recordHeartbeatSuccess(runAt time.Time, duration tim
 	})
 }
 
-func (s *OpsCleanupService) recordHeartbeatError(runAt time.Time, duration time.Duration, err error) {
+func (s *OpsCleanupService) recordHeartbeatError(jobName string, runAt time.Time, duration time.Duration, err error) {
 	if s == nil || s.opsRepo == nil || err == nil {
 		return
 	}
@@ -510,7 +466,7 @@ func (s *OpsCleanupService) recordHeartbeatError(runAt time.Time, duration time.
 	ctx, cancel := context.WithTimeout(context.Background(), opsCleanupHeartbeatTimeout)
 	defer cancel()
 	_ = s.opsRepo.UpsertJobHeartbeat(ctx, &OpsUpsertJobHeartbeatInput{
-		JobName:        opsCleanupJobName,
+		JobName:        jobName,
 		LastRunAt:      &runAt,
 		LastErrorAt:    &now,
 		LastError:      &msg,

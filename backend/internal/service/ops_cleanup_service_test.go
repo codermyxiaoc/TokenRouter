@@ -11,41 +11,33 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// 完整失败请求正文必须随错误日志保留期清理，不能因为新增快照表而无限累积。
-func TestOpsCleanupIncludesRequestPayloadDetails(t *testing.T) {
-	db, mock, err := sqlmock.New()
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		// SQL 连接清理也纳入测试断言，避免资源释放错误被静默忽略。
+// 错误日志的保留策略不再决定任何请求快照的清理时机，零天也不例外。
+func TestOpsCleanupRetentionNeverTouchesRequestDetails(t *testing.T) {
+	for _, days := range []int{7, 0} {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		svc := &OpsCleanupService{db: db}
+		cfg := config.OpsCleanupConfig{
+			Enabled: true, ErrorLogRetentionDays: days, SystemLogRetentionDays: -1,
+			MinuteMetricsRetentionDays: -1, HourlyMetricsRetentionDays: -1, BatchSize: 100,
+		}
+		for _, table := range []string{"ops_error_logs", "ops_ingress_reject_aggregates", "ops_alert_events", "ops_system_log_cleanup_audits"} {
+			if days == 0 {
+				mock.ExpectQuery("SELECT COALESCE").WithArgs(table).WillReturnRows(sqlmock.NewRows([]string{"estimate"}).AddRow(2))
+				mock.ExpectExec("TRUNCATE TABLE " + table + "$").WillReturnResult(sqlmock.NewResult(0, 0))
+			} else {
+				mock.ExpectExec("DELETE FROM "+table+" AS target").WithArgs(sqlmock.AnyArg(), 100).WillReturnResult(sqlmock.NewResult(0, 2))
+			}
+		}
+		counts, err := svc.runCleanupOnce(t.Context(), cfg, false)
+		require.NoError(t, err)
+		require.EqualValues(t, 2, counts.errorLogs)
+		require.Zero(t, counts.requestDetails)
+		require.False(t, counts.requestDetailsTruncated)
 		mock.ExpectClose()
 		require.NoError(t, db.Close())
-	})
-	svc := &OpsCleanupService{db: db, cfg: &config.Config{}, effective: config.OpsCleanupConfig{
-		ErrorLogRetentionDays: 7, SystemLogRetentionDays: -1,
-		MinuteMetricsRetentionDays: -1, HourlyMetricsRetentionDays: -1,
-		BatchSize: 100, BatchPauseMS: 1,
-	}}
-	for _, table := range []string{"ops_error_logs", "ops_ingress_reject_aggregates", "ops_alert_events", "ops_system_log_cleanup_audits", "ops_request_details"} {
-		deleted := int64(0)
-		if table == "ops_request_details" {
-			deleted = 3
-		}
-		pattern := `(?s)WITH batch AS MATERIALIZED.*DELETE FROM ` + table + ` AS target`
-		if table == "ops_request_details" {
-			// 设置了数据缓存时间的快照不受保留天数影响，只按自身 expires_at 过期。
-			pattern = `(?s)WHERE created_at < \$1 AND \(expires_at IS NULL\).*DELETE FROM ops_request_details AS target`
-		}
-		mock.ExpectExec(pattern).
-			WithArgs(sqlmock.AnyArg(), 100).WillReturnResult(sqlmock.NewResult(0, deleted))
+		require.NoError(t, mock.ExpectationsWereMet())
 	}
-	// 数据缓存按 expires_at 到期的快照额外清理，计入同一计数。
-	mock.ExpectExec(`(?s)WHERE expires_at < \$1.*DELETE FROM ops_request_details AS target`).
-		WithArgs(sqlmock.AnyArg(), 100).WillReturnResult(sqlmock.NewResult(0, 2))
-	counts, err := svc.runCleanupOnce(context.Background())
-	require.NoError(t, err)
-	require.EqualValues(t, 5, counts.requestDetails)
-	require.Contains(t, counts.String(), "request_details=5")
-	require.NoError(t, mock.ExpectationsWereMet())
 }
 
 func TestOpsCleanupPlan(t *testing.T) {
@@ -168,6 +160,7 @@ func (e fakeErr) Error() string { return string(e) }
 
 // 通过与手动全清相同的空类别调用仓库，不能对任一类别再次批删。
 type scheduledCacheRepo struct {
+	heartbeats []*OpsUpsertJobHeartbeatInput
 	OpsRepository
 	kinds     []string
 	estimated int64
@@ -179,78 +172,142 @@ func (r *scheduledCacheRepo) DeleteRequestDataCache(ctx context.Context, kind st
 	return r.estimated, r.err
 }
 
+func (r *scheduledCacheRepo) UpsertJobHeartbeat(_ context.Context, beat *OpsUpsertJobHeartbeatInput) error {
+	r.heartbeats = append(r.heartbeats, beat)
+	return nil
+}
+
+// 独立计划应在运维保留策略关闭时照常执行，保存本身不清空任何缓存。
 func TestOpsCleanupScheduledRequestDataCache(t *testing.T) {
 	db, mock, err := sqlmock.New()
 	require.NoError(t, err)
 	defer db.Close()
 	settings := newRuntimeSettingRepoStub()
 	repo := &scheduledCacheRepo{estimated: 42}
-	svc := &OpsCleanupService{db: db, cfg: &config.Config{}, settingRepo: settings, opsRepo: repo, effective: config.OpsCleanupConfig{
-		Enabled: true, ErrorLogRetentionDays: 7, SystemLogRetentionDays: -1, MinuteMetricsRetentionDays: -1, HourlyMetricsRetentionDays: -1, BatchSize: 100,
-	}}
-	ctx := context.Background()
+	cfg := &config.Config{RunMode: config.RunModeSimple}
+	cfg.Ops.Cleanup = config.OpsCleanupConfig{Schedule: "0 3 * * *", ErrorLogRetentionDays: 7, SystemLogRetentionDays: -1, MinuteMetricsRetentionDays: -1, HourlyMetricsRetentionDays: -1, BatchSize: 100}
+	svc := NewOpsCleanupService(repo, db, nil, cfg, settings)
 	admin := &OpsService{opsRepo: repo, settingRepo: settings}
-	cfg := DefaultRequestDataCacheSettings()
-	require.False(t, cfg.ScheduledClearAll)
-	cfg.ScheduledClearAll = true
-	_, err = admin.UpdateRequestDataCacheSettings(ctx, &cfg)
+	ctx := t.Context()
+	cache := DefaultRequestDataCacheSettings()
+	require.False(t, cache.ScheduledClearAll)
+	cache.ScheduledClearAll = true
+	cache.ClearAllSchedule = "15 */6 * * *"
+	_, err = admin.UpdateRequestDataCacheSettings(ctx, &cache)
 	require.NoError(t, err)
+	require.Empty(t, repo.kinds)
 	loaded, err := admin.GetRequestDataCacheSettings(ctx)
 	require.NoError(t, err)
-	require.True(t, loaded.ScheduledClearAll)
-	require.Empty(t, repo.kinds, "保存开关不能立即删除")
-	expectOtherTables := func() {
+	require.Equal(t, cache.ClearAllSchedule, loaded.ClearAllSchedule)
+	loc := time.FixedZone("UTC+8", 8*3600)
+	now := time.Date(2026, 12, 24, 6, 15, 2, 0, loc)
+	expectLock := func() {
+		mock.ExpectQuery("SELECT pg_try_advisory_lock").WithArgs(databaseHeavyMaintenanceLockID).
+			WillReturnRows(sqlmock.NewRows([]string{"locked"}).AddRow(true))
+	}
+	expectUnlock := func() {
+		mock.ExpectExec("SELECT pg_advisory_unlock").WithArgs(databaseHeavyMaintenanceLockID).
+			WillReturnResult(sqlmock.NewResult(0, 1))
+	}
+	expectLogs := func() {
 		for _, table := range []string{"ops_error_logs", "ops_ingress_reject_aggregates", "ops_alert_events", "ops_system_log_cleanup_audits"} {
-			mock.ExpectExec("DELETE FROM "+table+" AS target").WithArgs(sqlmock.AnyArg(), 100).WillReturnResult(sqlmock.NewResult(0, 0))
+			mock.ExpectExec("DELETE FROM "+table+" AS target").WithArgs(sqlmock.AnyArg(), 100).WillReturnResult(sqlmock.NewResult(0, 3))
 		}
 	}
-	for _, estimate := range []int64{42, 0} {
-		repo.estimated = estimate
-		expectOtherTables()
-		counts, err := svc.runCleanupOnce(ctx)
-		require.NoError(t, err)
-		require.Equal(t, estimate, counts.requestDetails)
-		require.Contains(t, counts.String(), "request_details_truncated=true")
-		require.NoError(t, mock.ExpectationsWereMet())
-	}
-	require.Equal(t, []string{"", ""}, repo.kinds)
-	// 关闭后恢复旧快照保留天数和两类快照自己的到期规则。
-	cfg.ScheduledClearAll = false
-	_, err = admin.UpdateRequestDataCacheSettings(ctx, &cfg)
+
+	// 非计划时间不得锁库。按服务所在时区运行，不把 UTC 日程误作本地时间。
+	svc.runScheduled(now.Add(-time.Minute))
+	svc.runScheduled(now.UTC())
+	require.Empty(t, repo.heartbeats)
+	expectLock()
+	expectUnlock()
+	svc.runScheduled(now)
+	require.Equal(t, []string{""}, repo.kinds)
+	require.Len(t, repo.heartbeats, 1)
+	require.Equal(t, requestCacheCleanupJobName, repo.heartbeats[0].JobName)
+	require.NotNil(t, repo.heartbeats[0].LastResult)
+	require.Contains(t, *repo.heartbeats[0].LastResult, "request_details=42 request_details_truncated=true")
+
+	// 同一分钟两项都到期，只全清一次；其余表继续执行自己的保留策略。
+	cfg.Ops.Cleanup.Enabled = true
+	cache.ClearAllSchedule = "0 3 * * *"
+	_, err = admin.UpdateRequestDataCacheSettings(ctx, &cache)
 	require.NoError(t, err)
-	expectOtherTables()
-	mock.ExpectExec(`(?s)expires_at IS NULL.*DELETE FROM ops_request_details`).WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectExec(`(?s)WHERE expires_at < .*DELETE FROM ops_request_details`).WillReturnResult(sqlmock.NewResult(0, 3))
-	counts, err := svc.runCleanupOnce(ctx)
-	require.NoError(t, err)
-	require.False(t, counts.requestDetailsTruncated)
-	require.EqualValues(t, 4, counts.requestDetails)
+	repo.estimated = 0
+	atThree := time.Date(2026, 12, 25, 3, 0, 0, 0, loc)
+	expectLock()
+	expectLogs()
+	expectUnlock()
+	svc.runScheduled(atThree)
 	require.Equal(t, []string{"", ""}, repo.kinds)
+	require.Len(t, repo.heartbeats, 2)
+	require.Equal(t, opsCleanupJobName, repo.heartbeats[1].JobName)
+	require.Contains(t, *repo.heartbeats[1].LastResult, "request_details=0 request_details_truncated=true")
+
+	// 关闭全清后即使运维任务到期，普通、错误以及历史快照也不能被批删。
+	cache.ScheduledClearAll = false
+	_, err = admin.UpdateRequestDataCacheSettings(ctx, &cache)
+	require.NoError(t, err)
+	expectLock()
+	expectLogs()
+	expectUnlock()
+	svc.runScheduled(atThree.Add(24 * time.Hour))
+	require.Equal(t, []string{"", ""}, repo.kinds)
+	require.Len(t, repo.heartbeats, 3)
+	require.Contains(t, *repo.heartbeats[2].LastResult, "request_details_truncated=false")
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
-func TestOpsCleanupScheduledRequestDataCacheErrors(t *testing.T) {
+// 已启用的旧配置跟随运维计划，旧的分类时长不再触发任何任务。
+func TestOpsCleanupRequestCacheLegacyAndInvalidSchedule(t *testing.T) {
 	settings := newRuntimeSettingRepoStub()
-	ctx := context.Background()
-	svc := &OpsCleanupService{settingRepo: settings, cfg: &config.Config{}}
-	for _, raw := range []string{"", `{}`, `{"scheduled_clear_all":"true"}`, `{"scheduled_clear_all":true,`, `{"scheduled_clear_all":true,"error":{"ttl_minutes":9999999}}`} {
+	svc := &OpsCleanupService{settingRepo: settings}
+	ctx := t.Context()
+	now := time.Date(2026, 12, 24, 3, 0, 0, 0, time.UTC)
+	for _, raw := range []string{"", `{}`, `{"scheduled_clear_all":"true"}`, `{"scheduled_clear_all":true,`, `{"scheduled_clear_all":true,"clear_all_schedule":"bad"}`, `{"scheduled_clear_all":false,"clear_all_schedule":"* * * * *"}`} {
 		settings.values[SettingKeyRequestDataCacheSettings] = raw
-		require.False(t, svc.scheduledRequestCacheClearAll(ctx))
+		require.False(t, svc.requestCacheClearDue(ctx, now, true))
 	}
+	settings.values[SettingKeyRequestDataCacheSettings] = `{"scheduled_clear_all":true,"error":{"ttl_minutes":60},"normal":{"ttl_minutes":10}}`
+	require.True(t, svc.requestCacheClearDue(ctx, now, true))
+	require.False(t, svc.requestCacheClearDue(ctx, now, false))
+	settings.values[SettingKeyRequestDataCacheSettings] = `{"scheduled_clear_all":true,"clear_all_schedule":"0 4 * * *"}`
+	require.False(t, svc.requestCacheClearDue(ctx, now, true))
+	require.True(t, svc.requestCacheClearDue(ctx, now.Add(time.Hour), false))
 	settings.getValueFn = func(string) (string, error) { return "", errors.New("读取失败") }
-	require.False(t, svc.scheduledRequestCacheClearAll(ctx))
-	settings.getValueFn = nil
+	require.False(t, svc.requestCacheClearDue(ctx, now, true))
+}
+
+// 跟随运维的旧计划不得在运维配置不可读时按部署默认值误清空。
+func TestOpsCleanupRequestCacheSkipsUnreadableRetention(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+	settings := newRuntimeSettingRepoStub()
+	settings.values[SettingKeyOpsAdvancedSettings] = "{"
 	settings.values[SettingKeyRequestDataCacheSettings] = `{"scheduled_clear_all":true}`
+	cfg := &config.Config{RunMode: config.RunModeSimple}
+	cfg.Ops.Cleanup.Enabled = true
+	cfg.Ops.Cleanup.Schedule = "0 3 * * *"
+	repo := &scheduledCacheRepo{}
+	svc := NewOpsCleanupService(repo, db, nil, cfg, settings)
+	svc.runScheduled(time.Date(2026, 12, 24, 3, 0, 0, 0, time.UTC))
+	require.Empty(t, repo.kinds)
+	require.Empty(t, repo.heartbeats)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+// 全清失败禁止回退到 DELETE，且其他表仍应按计划清理。
+func TestOpsCleanupScheduledRequestDataCacheErrors(t *testing.T) {
 	db, mock, err := sqlmock.New()
 	require.NoError(t, err)
 	defer db.Close()
 	repo := &scheduledCacheRepo{err: errors.New("表锁超时")}
-	svc.db, svc.opsRepo = db, repo
-	svc.effective = config.OpsCleanupConfig{ErrorLogRetentionDays: -1, SystemLogRetentionDays: 7, MinuteMetricsRetentionDays: 1, HourlyMetricsRetentionDays: -1}
-	// 请求快照抢锁失败，系统日志和指标仍应按计划删除。
+	svc := &OpsCleanupService{db: db, opsRepo: repo}
+	effective := config.OpsCleanupConfig{Enabled: true, ErrorLogRetentionDays: -1, SystemLogRetentionDays: 7, MinuteMetricsRetentionDays: 1, HourlyMetricsRetentionDays: -1}
 	mock.ExpectExec("DELETE FROM ops_system_logs AS target").WillReturnResult(sqlmock.NewResult(0, 3))
 	mock.ExpectExec("DELETE FROM ops_system_metrics AS target").WillReturnResult(sqlmock.NewResult(0, 7))
-	counts, err := svc.runCleanupOnce(ctx)
+	counts, err := svc.runCleanupOnce(t.Context(), effective, true)
 	require.EqualValues(t, 3, counts.systemLogs)
 	require.EqualValues(t, 7, counts.systemMetrics)
 	require.ErrorIs(t, err, repo.err)

@@ -298,8 +298,10 @@ func TestRefreshEffectiveBeforeRun_UpdatesSnapshot(t *testing.T) {
 		ErrorLogRetentionDays: 7,
 	})
 
-	svc.refreshEffectiveBeforeRun(context.Background())
-	snap := svc.snapshotEffective()
+	snap, valid := svc.refreshEffectiveBeforeRun(context.Background())
+	if !valid {
+		t.Fatal("正常运维配置应可用于调度")
+	}
 	if snap.ErrorLogRetentionDays != 7 {
 		t.Fatalf("after refresh, retention should be 7, got %d", snap.ErrorLogRetentionDays)
 	}

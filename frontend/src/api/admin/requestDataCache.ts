@@ -1,13 +1,11 @@
 /**
- * 请求数据缓存（数据缓存设置）管理端接口：普通请求与错误请求分开配置，支持统计与手动清除。
+ * 请求数据缓存（数据缓存设置）管理端接口：按类别控制采集，统一安排定时全清。
  */
 import { apiClient } from '../client'
 
 /** 一类请求（普通/错误）的缓存配置。 */
 export interface RequestDataCacheScope {
   enabled: boolean
-  /** 缓存时长（分钟）。 */
-  ttl_minutes: number
   /** 为 true 时缓存全部分组，否则只缓存 group_ids 中的分组。 */
   all_groups: boolean
   group_ids: number[]
@@ -16,8 +14,10 @@ export interface RequestDataCacheScope {
 }
 
 export interface RequestDataCacheSettings {
-  /** 保存时不清理，下一次 Ops 清理任务清空全部普通和错误快照。 */
+  /** 保存不会立即清理，在计划时间统一清空所有请求快照。 */
   scheduled_clear_all: boolean
+  /** 五段 Cron，空字符串沿用运维数据保留计划。 */
+  clear_all_schedule: string
   normal: RequestDataCacheScope
   error: RequestDataCacheScope
 }

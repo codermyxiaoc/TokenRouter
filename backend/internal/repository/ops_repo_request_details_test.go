@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"errors"
 	"regexp"
 	"testing"
 	"time"
@@ -63,7 +64,7 @@ func TestCountRequestDataCacheSplitsKinds(t *testing.T) {
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
-// 按类别清除分批删除，直到某批不足批大小；清除全部直接 TRUNCATE。
+// 手动按类别清除分批删除，直到某批不足批大小。
 func TestDeleteRequestDataCacheBatchesByKind(t *testing.T) {
 	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
 	require.NoError(t, err)
@@ -80,17 +81,49 @@ func TestDeleteRequestDataCacheBatchesByKind(t *testing.T) {
 		WithArgs(requestDataCacheDeleteBatch).WillReturnResult(sqlmock.NewResult(0, 0))
 	_, err = (&opsRepository{db: db}).DeleteRequestDataCache(context.Background(), service.RequestDataCacheKindError)
 	require.NoError(t, err)
-	// 清除全部改为 TRUNCATE：先读估算行数，再整表清空，不走分批 DELETE。
-	mock.ExpectQuery(`(?s)reltuples.*ops_request_details`).
-		WillReturnRows(sqlmock.NewRows([]string{"estimated"}).AddRow(int64(42)))
-	mock.ExpectBegin()
-	mock.ExpectExec(`^SET LOCAL lock_timeout = '2s'$`).WillReturnResult(sqlmock.NewResult(0, 0))
-	mock.ExpectExec(`^TRUNCATE TABLE ops_request_details$`).WillReturnResult(sqlmock.NewResult(0, 0))
-	mock.ExpectCommit()
-	all, err := (&opsRepository{db: db}).DeleteRequestDataCache(context.Background(), "")
-	require.NoError(t, err)
-	require.Equal(t, int64(42), all)
 	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+// 两种全清入口共用空类别，未能读取估算值不能跳过清空，锁超时也不能改走 DELETE。
+func TestDeleteRequestDataCacheAllRequiresTruncate(t *testing.T) {
+	locked := errors.New("lock timeout")
+	for _, tc := range []struct {
+		name        string
+		estimateErr bool
+		truncateErr error
+		wantRows    int64
+	}{
+		{name: "统计可用", wantRows: 42},
+		{name: "统计不可用仍清空", estimateErr: true},
+		{name: "清空失败回滚", truncateErr: locked},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, mock, err := sqlmock.New()
+			require.NoError(t, err)
+			defer func() { _ = db.Close() }()
+
+			estimate := mock.ExpectQuery(`reltuples.*to_regclass\('ops_request_details'\)`)
+			if tc.estimateErr {
+				estimate.WillReturnError(errors.New("statistics unavailable"))
+			} else {
+				estimate.WillReturnRows(sqlmock.NewRows([]string{"estimated"}).AddRow(int64(42)))
+			}
+			mock.ExpectBegin()
+			mock.ExpectExec(`^SET LOCAL lock_timeout = '2s'$`).WillReturnResult(sqlmock.NewResult(0, 0))
+			truncate := mock.ExpectExec(`^TRUNCATE TABLE ops_request_details;$`)
+			if tc.truncateErr != nil {
+				truncate.WillReturnError(tc.truncateErr)
+				mock.ExpectRollback()
+			} else {
+				truncate.WillReturnResult(sqlmock.NewResult(0, 0))
+				mock.ExpectCommit()
+			}
+			rows, err := (&opsRepository{db: db}).DeleteRequestDataCache(t.Context(), "")
+			require.ErrorIs(t, err, tc.truncateErr)
+			require.Equal(t, tc.wantRows, rows)
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
 }
 
 func TestListRequestDetailsSLAOnlyUsesSLAErrorScope(t *testing.T) {

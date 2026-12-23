@@ -75,11 +75,21 @@ func TestOpsRequestCacheTruncateReclaimsSpace(t *testing.T) {
 			RequestBody: strings.Repeat("x", 1200), CreatedAt: now, CompletedAt: now, ExpiresAt: expires,
 		}))
 	}
-	write("normal", service.RequestDataCacheKindNormal, &future)
-	write("error", service.RequestDataCacheKindError, &future)
+	// 新快照没有分类过期时间，旧快照可能已到期、尚未到期或未指定过期时间。
+	write("normal", service.RequestDataCacheKindNormal, nil)
+	write("error", service.RequestDataCacheKindError, nil)
+	past := now.Add(-time.Hour)
+	write("expired", service.RequestDataCacheKindNormal, &past)
+	write("future", service.RequestDataCacheKindError, &future)
 	write("legacy", service.RequestDataCacheKindError, nil)
 
-	// 估算行数不作为依据。检查实际行数和堆文件，排除仅执行 DELETE 的情况。
+	// 统计过滤过期快照，整表清空覆盖所有行。显式刷新小表统计，确认估算取自当前临时表。
+	stats, err := repo.CountRequestDataCache(ctx, now)
+	require.NoError(t, err)
+	require.Equal(t, &service.RequestDataCacheStats{Normal: 1, Error: 3}, stats)
+	_, err = db.ExecContext(ctx, "ANALYZE pg_temp.ops_request_details")
+	require.NoError(t, err)
+	// 检查实际行数和堆文件，排除仅执行 DELETE 的情况。
 	size := func(want int) int64 {
 		t.Helper()
 		var rows int
@@ -90,11 +100,12 @@ func TestOpsRequestCacheTruncateReclaimsSpace(t *testing.T) {
 		require.Equal(t, want, rows)
 		return bytes
 	}
-	require.Positive(t, size(3))
-	_, err := repo.DeleteRequestDataCache(ctx, "")
+	require.Positive(t, size(5))
+	estimated, err := repo.DeleteRequestDataCache(ctx, "")
 	require.NoError(t, err)
+	require.Equal(t, int64(5), estimated)
 	require.Zero(t, size(0))
-	write("after", service.RequestDataCacheKindNormal, &future)
+	write("after", service.RequestDataCacheKindNormal, nil)
 	require.Positive(t, size(1))
 }
 

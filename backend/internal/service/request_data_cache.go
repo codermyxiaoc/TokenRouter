@@ -12,21 +12,13 @@ import (
 	infraerrors "github.com/TokenFlux/TokenRouter/internal/pkg/errors"
 )
 
-// 请求数据缓存沿用错误请求的快照链路（ops_request_details）：
-// 错误请求一直会写入快照；普通请求在开启缓存后以同样方式写入。两类请求各自配置开关、缓存时长与分组范围。
+// 普通与错误请求分别配置写入范围，共用 ops_request_details 和一份整表清理计划。
 const (
 	// RequestDataCacheKindNormal 表示成功请求的快照。
 	RequestDataCacheKindNormal = "normal"
 	// RequestDataCacheKindError 表示失败请求的快照（与历史数据一致）。
 	RequestDataCacheKindError = "error"
 
-	// requestDataCacheMinTTLMinutes / requestDataCacheMaxTTLMinutes 限定缓存时长范围（1 分钟 ~ 365 天）。
-	requestDataCacheMinTTLMinutes = 1
-	requestDataCacheMaxTTLMinutes = 365 * 24 * 60
-	// requestDataCacheDefaultNormalTTLMinutes 普通请求默认缓存 1 天。
-	requestDataCacheDefaultNormalTTLMinutes = 24 * 60
-	// requestDataCacheDefaultErrorTTLMinutes 错误请求默认缓存 30 天，与错误日志默认保留天数一致。
-	requestDataCacheDefaultErrorTTLMinutes = 30 * 24 * 60
 	// requestDataCacheMaxGroupIDs 限制分组白名单长度，避免异常配置拖慢热路径判断。
 	requestDataCacheMaxGroupIDs = 1000
 )
@@ -35,8 +27,6 @@ const (
 type RequestDataCacheScope struct {
 	// Enabled 关闭时该类请求不写入快照。
 	Enabled bool `json:"enabled"`
-	// TTLMinutes 缓存时长（分钟），到期后不再返回并由清理任务删除。
-	TTLMinutes int `json:"ttl_minutes"`
 	// AllGroups 为 true 时缓存全部分组；为 false 时只缓存 GroupIDs 中的分组。
 	AllGroups bool `json:"all_groups"`
 	// GroupIDs 仅在 AllGroups 为 false 时生效。
@@ -47,10 +37,12 @@ type RequestDataCacheScope struct {
 
 // RequestDataCacheSettings 是请求数据缓存的完整配置。
 type RequestDataCacheSettings struct {
-	// ScheduledClearAll 只在 Ops 定时清理执行时全清，保存设置本身不删除快照。
-	ScheduledClearAll bool                  `json:"scheduled_clear_all"`
-	Normal            RequestDataCacheScope `json:"normal"`
-	Error             RequestDataCacheScope `json:"error"`
+	// ScheduledClearAll 只在计划触发时全清，保存设置本身不删除快照。
+	ScheduledClearAll bool `json:"scheduled_clear_all"`
+	// ClearAllSchedule 为空时沿用运维清理计划，兼容旧版已开启定时全清的设置。
+	ClearAllSchedule string                `json:"clear_all_schedule"`
+	Normal           RequestDataCacheScope `json:"normal"`
+	Error            RequestDataCacheScope `json:"error"`
 }
 
 // DefaultRequestDataCacheSettings 返回默认配置：普通请求默认不缓存；
@@ -58,14 +50,12 @@ type RequestDataCacheSettings struct {
 func DefaultRequestDataCacheSettings() RequestDataCacheSettings {
 	return RequestDataCacheSettings{
 		Normal: RequestDataCacheScope{
-			Enabled:    false,
-			TTLMinutes: requestDataCacheDefaultNormalTTLMinutes,
-			AllGroups:  true,
-			GroupIDs:   []int64{},
+			Enabled:   false,
+			AllGroups: true,
+			GroupIDs:  []int64{},
 		},
 		Error: RequestDataCacheScope{
 			Enabled:          true,
-			TTLMinutes:       requestDataCacheDefaultErrorTTLMinutes,
 			AllGroups:        true,
 			GroupIDs:         []int64{},
 			IncludeUngrouped: true,
@@ -73,11 +63,8 @@ func DefaultRequestDataCacheSettings() RequestDataCacheSettings {
 	}
 }
 
-// normalizeRequestDataCacheScope 去重排序分组并修正非法时长。
-func normalizeRequestDataCacheScope(scope *RequestDataCacheScope, defaultTTL int) {
-	if scope.TTLMinutes <= 0 {
-		scope.TTLMinutes = defaultTTL
-	}
+// normalizeRequestDataCacheScope 对缓存分组去重并排序。
+func normalizeRequestDataCacheScope(scope *RequestDataCacheScope) {
 	seen := make(map[int64]struct{}, len(scope.GroupIDs))
 	ids := make([]int64, 0, len(scope.GroupIDs))
 	for _, id := range scope.GroupIDs {
@@ -99,15 +86,13 @@ func NormalizeRequestDataCacheSettings(cfg *RequestDataCacheSettings) {
 	if cfg == nil {
 		return
 	}
-	normalizeRequestDataCacheScope(&cfg.Normal, requestDataCacheDefaultNormalTTLMinutes)
-	normalizeRequestDataCacheScope(&cfg.Error, requestDataCacheDefaultErrorTTLMinutes)
+	cfg.ClearAllSchedule = strings.TrimSpace(cfg.ClearAllSchedule)
+	normalizeRequestDataCacheScope(&cfg.Normal)
+	normalizeRequestDataCacheScope(&cfg.Error)
 }
 
 // validateRequestDataCacheScope 校验单类配置，name 用于错误提示。
 func validateRequestDataCacheScope(name string, scope RequestDataCacheScope) error {
-	if scope.TTLMinutes < requestDataCacheMinTTLMinutes || scope.TTLMinutes > requestDataCacheMaxTTLMinutes {
-		return fmt.Errorf("%s.ttl_minutes must be between %d and %d", name, requestDataCacheMinTTLMinutes, requestDataCacheMaxTTLMinutes)
-	}
 	if len(scope.GroupIDs) > requestDataCacheMaxGroupIDs {
 		return fmt.Errorf("%s.group_ids must not exceed %d entries", name, requestDataCacheMaxGroupIDs)
 	}
@@ -121,6 +106,15 @@ func validateRequestDataCacheScope(name string, scope RequestDataCacheScope) err
 
 // ValidateRequestDataCacheSettings 校验整份配置。
 func ValidateRequestDataCacheSettings(cfg RequestDataCacheSettings) error {
+	if schedule := strings.TrimSpace(cfg.ClearAllSchedule); schedule != "" {
+		// 仅接受服务时区下的五段计划，禁止在表达式中另行指定时区。
+		if len(strings.Fields(schedule)) != 5 || strings.HasPrefix(schedule, "TZ=") || strings.HasPrefix(schedule, "CRON_TZ=") {
+			return errors.New("clear_all_schedule must be a five-field cron expression without a timezone")
+		}
+		if _, err := opsCleanupCronParser.Parse(schedule); err != nil {
+			return fmt.Errorf("invalid clear_all_schedule: %w", err)
+		}
+	}
 	if err := validateRequestDataCacheScope("normal", cfg.Normal); err != nil {
 		return err
 	}
@@ -163,11 +157,10 @@ func newRequestDataCacheRuntime(cfg RequestDataCacheSettings) *requestDataCacheR
 	}
 }
 
-// RequestDataCacheDecision 是单个请求是否写入快照及其缓存时长的判定结果。
+// RequestDataCacheDecision 表示当前请求是否写入快照及其类别。
 type RequestDataCacheDecision struct {
 	Cache bool
 	Kind  string
-	TTL   time.Duration
 }
 
 // decide 根据请求类别与分组判定是否缓存。groupID 为 nil 表示请求未绑定分组。
@@ -180,7 +173,7 @@ func (r *requestDataCacheRuntime) decide(isError bool, groupID *int64) RequestDa
 		groups = r.errorGroups
 		kind = RequestDataCacheKindError
 	}
-	decision := RequestDataCacheDecision{Kind: kind, TTL: time.Duration(scope.TTLMinutes) * time.Minute}
+	decision := RequestDataCacheDecision{Kind: kind}
 	if !scope.Enabled {
 		return decision
 	}

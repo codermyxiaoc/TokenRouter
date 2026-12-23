@@ -99,10 +99,10 @@ func TestRequestDataCacheSkipsNormalRequestsByDefault(t *testing.T) {
 	}
 }
 
-// 开启普通请求缓存后成功请求写入快照，带归属、类别与过期时间。
+// 开启普通请求缓存后成功请求写入快照，保留归属和类别，不设置独立过期时间。
 func TestRequestDataCacheRecordsNormalRequestWhenEnabled(t *testing.T) {
 	cfg := service.DefaultRequestDataCacheSettings()
-	cfg.Normal = service.RequestDataCacheScope{Enabled: true, TTLMinutes: 60, GroupIDs: []int64{5}}
+	cfg.Normal = service.RequestDataCacheScope{Enabled: true, GroupIDs: []int64{5}}
 	r, repo := newRequestDataCacheTestRouter(t, cfg, http.StatusOK)
 	serveRequestDataCacheRequest(r)
 	select {
@@ -112,8 +112,7 @@ func TestRequestDataCacheRecordsNormalRequestWhenEnabled(t *testing.T) {
 		require.Equal(t, int64(7), *detail.UserID)
 		require.Equal(t, int64(11), *detail.APIKeyID)
 		require.Equal(t, int64(5), *detail.GroupID)
-		require.NotNil(t, detail.ExpiresAt)
-		require.WithinDuration(t, detail.CompletedAt.Add(time.Hour), *detail.ExpiresAt, time.Second)
+		require.Nil(t, detail.ExpiresAt)
 		require.Equal(t, "/v1/responses", detail.Path)
 	case <-time.After(2 * time.Second):
 		t.Fatal("normal request was not cached")
@@ -123,7 +122,7 @@ func TestRequestDataCacheRecordsNormalRequestWhenEnabled(t *testing.T) {
 // 错误请求按错误缓存设置独立判断：分组不在范围内时不写入。
 func TestRequestDataCacheErrorScopeIsIndependent(t *testing.T) {
 	cfg := service.DefaultRequestDataCacheSettings()
-	cfg.Error = service.RequestDataCacheScope{Enabled: true, TTLMinutes: 60, GroupIDs: []int64{9}}
+	cfg.Error = service.RequestDataCacheScope{Enabled: true, GroupIDs: []int64{9}}
 	r, repo := newRequestDataCacheTestRouter(t, cfg, http.StatusBadGateway)
 	serveRequestDataCacheRequest(r)
 	select {
@@ -138,6 +137,7 @@ func TestRequestDataCacheErrorScopeIsIndependent(t *testing.T) {
 	select {
 	case detail := <-repo.details:
 		require.Equal(t, service.RequestDataCacheKindError, detail.Kind)
+		require.Nil(t, detail.ExpiresAt)
 		raw, _ := json.Marshal(detail)
 		require.Contains(t, string(raw), "req-cache-1")
 	case <-time.After(2 * time.Second):
@@ -146,7 +146,7 @@ func TestRequestDataCacheErrorScopeIsIndependent(t *testing.T) {
 }
 
 // HTTP 200 的 SSE 带内失败（如 Gemini RESOURCE_EXHAUSTED）已登记为流失败，必须按错误请求缓存：
-// 只开普通缓存时不写入，开启错误缓存时以 error 类别和错误缓存时间写入。
+// 只开普通缓存时不写入，开启错误缓存时以 error 类别写入。
 func TestRequestDataCacheClassifiesMarkedStreamFailureAsError(t *testing.T) {
 	respond := func(c *gin.Context) {
 		service.MarkOpsStreamFailure(c, "rate_limit_error", "RESOURCE_EXHAUSTED", "quota exhausted", http.StatusTooManyRequests)
@@ -156,8 +156,8 @@ func TestRequestDataCacheClassifiesMarkedStreamFailureAsError(t *testing.T) {
 	}
 
 	normalOnly := service.DefaultRequestDataCacheSettings()
-	normalOnly.Normal = service.RequestDataCacheScope{Enabled: true, TTLMinutes: 1440, AllGroups: true}
-	normalOnly.Error = service.RequestDataCacheScope{Enabled: false, TTLMinutes: 60, AllGroups: true}
+	normalOnly.Normal = service.RequestDataCacheScope{Enabled: true, AllGroups: true}
+	normalOnly.Error = service.RequestDataCacheScope{Enabled: false, AllGroups: true}
 	r, repo := newRequestDataCacheTestRouterWith(t, normalOnly, respond)
 	serveRequestDataCacheRequest(r)
 	select {
@@ -167,14 +167,13 @@ func TestRequestDataCacheClassifiesMarkedStreamFailureAsError(t *testing.T) {
 	}
 
 	errorOn := normalOnly
-	errorOn.Error = service.RequestDataCacheScope{Enabled: true, TTLMinutes: 60, AllGroups: true}
+	errorOn.Error = service.RequestDataCacheScope{Enabled: true, AllGroups: true}
 	r, repo = newRequestDataCacheTestRouterWith(t, errorOn, respond)
 	serveRequestDataCacheRequest(r)
 	select {
 	case detail := <-repo.details:
 		require.Equal(t, service.RequestDataCacheKindError, detail.Kind)
-		require.NotNil(t, detail.ExpiresAt)
-		require.WithinDuration(t, detail.CompletedAt.Add(time.Hour), *detail.ExpiresAt, time.Second)
+		require.Nil(t, detail.ExpiresAt)
 	case <-time.After(2 * time.Second):
 		t.Fatal("stream failure was not cached as error request")
 	}

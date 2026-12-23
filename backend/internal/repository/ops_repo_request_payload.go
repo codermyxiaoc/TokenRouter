@@ -185,7 +185,7 @@ func sqlNullInt64Ptr(v sql.NullInt64) *int64 {
 	return &out
 }
 
-// requestDataCacheDeleteBatch 是手动清除与过期清理的单批删除行数，避免一次性长事务锁表。
+// requestDataCacheDeleteBatch 仅用于手动按类别清除，避免长事务。
 const requestDataCacheDeleteBatch = 5000
 
 // CountRequestDataCache 统计两类缓存中仍在有效期内的条数。
@@ -206,7 +206,7 @@ WHERE expires_at IS NULL OR expires_at > $1`, now).Scan(&stats.Normal, &stats.Er
 	return stats, nil
 }
 
-// DeleteRequestDataCache 分批删除指定类别的缓存；kind 为空时删除全部。
+// DeleteRequestDataCache 手动分类清除保留另一类数据，手动和定时全清统一传空类别。
 func (r *opsRepository) DeleteRequestDataCache(ctx context.Context, kind string) (int64, error) {
 	if r == nil || r.db == nil {
 		return 0, fmt.Errorf("nil ops repository")
@@ -224,15 +224,18 @@ func (r *opsRepository) DeleteRequestDataCache(ctx context.Context, kind string)
 	return r.deleteRequestDetailsInBatches(ctx, where)
 }
 
-// truncateRequestDetails 清除全部缓存：直接 TRUNCATE，立即把磁盘空间还给系统，避免 DELETE 留下大量死元组。
-// TRUNCATE 不返回行数，返回值取自表统计信息的估算行数（从未 ANALYZE 时为 0）。
+// truncateRequestDetails 强制整表清空以释放磁盘，失败时不回退到逐行删除。
+// @project-doc docs/operations/observability_and_data_lifecycle.md#request_cache_scheduled_clear
 func (r *opsRepository) truncateRequestDetails(ctx context.Context) (int64, error) {
+	// 估算只用于展示。沿用清空语句的表名解析规则，事务外限时查询，统计不可用也要继续清空。
 	var estimated int64
-	if err := r.db.QueryRowContext(ctx, `
-SELECT COALESCE((
-  SELECT GREATEST(reltuples, 0)::bigint FROM pg_class WHERE oid = to_regclass('public.ops_request_details')
-), 0)`).Scan(&estimated); err != nil {
-		return 0, fmt.Errorf("estimate ops_request_details rows: %w", err)
+	estimateCtx, cancel := context.WithTimeout(ctx, time.Second)
+	err := r.db.QueryRowContext(estimateCtx, `
+SELECT GREATEST(reltuples, 0)::bigint FROM pg_catalog.pg_class
+WHERE oid = pg_catalog.to_regclass('ops_request_details')`).Scan(&estimated)
+	cancel()
+	if err != nil {
+		estimated = 0
 	}
 	// 禁止整表清理长时间排在业务读写前。事务结束即恢复连接原有超时设置。
 	tx, err := r.db.BeginTx(ctx, nil)
@@ -243,7 +246,7 @@ SELECT COALESCE((
 	if _, err := tx.ExecContext(ctx, `SET LOCAL lock_timeout = '2s'`); err != nil {
 		return 0, fmt.Errorf("set request cache lock timeout: %w", err)
 	}
-	if _, err := tx.ExecContext(ctx, `TRUNCATE TABLE ops_request_details`); err != nil {
+	if _, err := tx.ExecContext(ctx, `TRUNCATE TABLE ops_request_details;`); err != nil {
 		return 0, fmt.Errorf("truncate ops_request_details: %w", err)
 	}
 	if err := tx.Commit(); err != nil {

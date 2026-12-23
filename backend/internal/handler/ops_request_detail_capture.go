@@ -177,6 +177,7 @@ func recordRequestPayloadDetail(c *gin.Context, ops *service.OpsService, writer 
 	requestBody, requestTruncated := bodyReader.snapshot()
 	responseBody, responseTruncated := writer.responseSnapshot()
 	clientRequestID, _ := c.Request.Context().Value(ctxkey.ClientRequestID).(string)
+	// 新快照统一按整表计划清理，不再设置分类过期时间。
 	detail := &service.OpsRequestPayloadDetail{
 		RequestID:         requestID,
 		ClientRequestID:   clientRequestID,
@@ -208,10 +209,6 @@ func recordRequestPayloadDetail(c *gin.Context, ops *service.OpsService, writer 
 			apiKeyID := apiKey.ID
 			detail.APIKeyID = &apiKeyID
 		}
-	}
-	if decision.TTL > 0 {
-		expiresAt := detail.CompletedAt.Add(decision.TTL)
-		detail.ExpiresAt = &expiresAt
 	}
 	// 中间件不能阻塞用户响应，数据库写入使用短超时的后台上下文。
 	go func() {

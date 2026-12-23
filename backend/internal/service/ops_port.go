@@ -13,7 +13,7 @@ type OpsRepository interface {
 	ListRequestDetails(ctx context.Context, filter *OpsRequestDetailFilter) ([]*OpsRequestDetail, int64, error)
 	UpsertRequestPayloadDetail(ctx context.Context, detail *OpsRequestPayloadDetail) error
 	GetRequestPayloadDetail(ctx context.Context, requestID string) (*OpsRequestPayloadDetail, error)
-	// 请求数据缓存：按类别统计有效条数与手动清除（kind 为空表示全部）；过期行由运维清理任务删除。
+	// 请求数据缓存按类别统计和手动清除，整表清空（kind 为空）也供定时任务使用。
 	CountRequestDataCache(ctx context.Context, now time.Time) (*RequestDataCacheStats, error)
 	DeleteRequestDataCache(ctx context.Context, kind string) (int64, error)
 	BatchInsertSystemLogs(ctx context.Context, inputs []*OpsInsertSystemLogInput) (int64, error)
@@ -94,7 +94,7 @@ type OpsRequestPayloadDetail struct {
 	UserID   *int64 `json:"user_id,omitempty"`
 	APIKeyID *int64 `json:"api_key_id,omitempty"`
 	GroupID  *int64 `json:"group_id,omitempty"`
-	// ExpiresAt 为空表示沿用错误日志保留天数；非空时到期后不再返回。
+	// ExpiresAt 仅用于旧快照的过期访问限制。新快照不设到期时间，随整表清理。
 	ExpiresAt *time.Time `json:"expires_at,omitempty"`
 }
 

@@ -40,7 +40,7 @@ Gemini 原生的 Google 错误体没有 OpenAI/Claude 的 `type` 字段，因此
 
 请求详情的可选 `first_token_ms` 分别来自成功用量的 `first_token_ms` 和错误记录的 `time_to_first_token_ms`。TTFT 卡片使用 `ttft_desc` 排序并展示首 token 耗时；缺少观测显示为空，不能用总耗时替代，数据库排序将空值放在最后。错误详情表在弹窗内优先排列时间与响应摘要，完整错误展开与采集、恢复成功标记仍保持原有行为。
 
-管理员点击错误日志的端点列时，可通过 `/admin/ops/requests/:request_id/detail` 查看失败请求的端点、请求头、请求体、响应头和响应体快照。使用记录不再写入或打开请求详情，避免成功请求持续放大存储量。使用记录中的计费 request ID 可能带有 `client:` 前缀，错误详情查询会同时匹配内部 request ID 和原始 client request ID。快照独立存放在 `ops_request_details`，请求头写入前会脱敏并限制为 16 KiB；失败请求体按入口 `MaxRequestBodySize` 完整保存并脱敏，响应体仍限制为 64 KiB，超过时标记截断。该表跟随错误日志保留天数清理，普通用户接口、用户错误页和用量接口不会返回这些字段。管理端弹窗对 JSON 请求体和响应体按两空格格式化，非 JSON 内容按原文展示。
+管理员点击错误日志的端点列时，可通过 `/admin/ops/requests/:request_id/detail` 查看失败请求的端点、请求头、请求体、响应头和响应体快照。成功请求是否保留快照取决于普通请求缓存开关。使用记录中的计费 request ID 可能带有 `client:` 前缀，错误详情查询会同时匹配内部 request ID 和原始 client request ID。快照独立存放在 `ops_request_details`，请求头写入前会脱敏并限制为 16 KiB；失败请求体按入口 `MaxRequestBodySize` 完整保存并脱敏，响应体仍限制为 64 KiB，超过时标记截断。请求快照由[定时全清计划](observability_and_data_lifecycle.md#request_cache_scheduled_clear)统一管理，与错误日志保留天数分离。普通用户接口只返回本人请求的端点元数据，不返回头部或正文。管理端弹窗对 JSON 请求体和响应体按两空格格式化，非 JSON 内容按原文展示。
 
 Token 统计表按模型汇总有效请求的总输出 Token 与总耗时，计算耗时加权的平均 TPS。
 

@@ -1114,7 +1114,10 @@ func recordGrokMediaUsage(
 		}
 		if recordErr != nil {
 			if videoTaskID != "" && !seedance {
-				if releaseErr := h.gatewayService.ReleaseGrokVideoBilling(ctx, videoTaskID, subject.UserID, apiKey.ID); releaseErr != nil {
+				// 结算超时后仍要归还认领权，允许下次轮询重新结算。
+				releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+				defer cancel()
+				if releaseErr := h.gatewayService.ReleaseGrokVideoBilling(releaseCtx, videoTaskID, subject.UserID, apiKey.ID); releaseErr != nil {
 					reqLog.Warn("grok_media.video_billing_claim_release_failed",
 						zap.String("request_id", videoTaskID),
 						zap.Error(releaseErr),
@@ -1156,9 +1159,9 @@ func recordGrokMediaUsage(
 	return nil
 }
 
-// submitMediaUsageRecordTask 保证已领取结算权的方舟任务不会被队列丢弃，其它媒体沿用原策略。
+// submitMediaUsageRecordTask 保证已生成图片、视频及按输出计费的方舟任务不会被队列丢弃。
 func (h *OpenAIGatewayHandler) submitMediaUsageRecordTask(c *gin.Context, result *service.OpenAIForwardResult, task service.UsageRecordTask) {
-	if result != nil && strings.HasPrefix(result.ResponseID, "seedance:") {
+	if result != nil && (result.VideoCount > 0 || result.ImageCount > 0 || strings.HasPrefix(result.ResponseID, "seedance:")) {
 		h.submitMandatoryUsageRecordTask(c, task)
 		return
 	}

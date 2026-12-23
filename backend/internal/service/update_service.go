@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"github.com/TokenFlux/TokenRouter/internal/pkg/sysutil"
 	"io"
 	"os"
 	"path/filepath"
@@ -215,7 +216,11 @@ func (s *UpdateService) applyReleaseAssets(ctx context.Context, version string, 
 	}
 
 	// Extract binary from archive
-	newBinaryPath := filepath.Join(tempDir, "sub2api")
+	name := "sub2api"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	newBinaryPath := filepath.Join(tempDir, name)
 	if err := s.extractBinary(archivePath, newBinaryPath); err != nil {
 		return fmt.Errorf("extraction failed: %w", err)
 	}
@@ -229,6 +234,11 @@ func (s *UpdateService) applyReleaseAssets(ctx context.Context, version string, 
 	// 1. Rename current -> backup (atomic on Unix)
 	// 2. Rename new -> current (atomic on Unix, same filesystem)
 	// If step 2 fails, restore backup
+	// 仅在已核对校验和的安装包中预检当前平台二进制，失败时保留原程序。
+	if err := sysutil.VerifyBinaryRunnable(ctx, newBinaryPath); err != nil {
+		return fmt.Errorf("verify new executable: %w", err)
+	}
+
 	backupPath := exePath + ".backup"
 
 	// Remove old backup if exists
@@ -269,7 +279,10 @@ func (s *UpdateService) Rollback() error {
 		return fmt.Errorf("no backup found")
 	}
 
-	// Replace current with backup
+	// 回退前先检查备份的操作系统和架构。
+	if err := sysutil.VerifyBinaryForCurrentPlatform(backupFile); err != nil {
+		return fmt.Errorf("verify backup executable: %w", err)
+	}
 	if err := os.Rename(backupFile, exePath); err != nil {
 		return fmt.Errorf("rollback failed: %w", err)
 	}

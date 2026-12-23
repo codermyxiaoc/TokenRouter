@@ -579,6 +579,7 @@ func RegisterGatewayRoutes(
 	gemini.Use(h.Gateway.SmartRoutingAuth(middleware.APIKeyAuthWithSubscriptionGoogle(apiKeyService, subscriptionService, cfg), retryGuard(requireGroupGoogle)))
 	gemini.Use(requireGroupGoogle)
 	{
+		gemini.POST("/interactions", withGroupClientProtocol(service.GroupClientProtocolGeminiGenerateContent, groupClientProtocolErrorGoogle, h.Gateway.GeminiV1BetaInteractions))
 		gemini.POST("/cachedContents", withGroupClientProtocol(service.GroupClientProtocolGeminiGenerateContent, groupClientProtocolErrorGoogle, h.Gateway.GeminiCachedContentsCreate))
 		gemini.GET("/cachedContents", h.Gateway.GeminiCachedContentsList)
 		gemini.GET("/cachedContents/:cacheID", h.Gateway.GeminiCachedContentsGet)

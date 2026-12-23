@@ -673,6 +673,7 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { buildGatewayUrl } from '@/api/url'
 import { useAuthStore, useAppStore } from '@/stores'
 import {
   performUpdate,
@@ -894,57 +895,80 @@ async function handleRollback() {
   }
 }
 
+let stopRestartPolling: (() => void) | undefined
+
 async function handleRestart() {
   if (restarting.value) return
 
   restarting.value = true
   restartCountdown.value = 8
+  let previousBootId: string | undefined
 
   try {
-    await restartService()
-    // Service will restart, page will reload automatically or show disconnected
-  } catch (error) {
-    // Expected - connection will be lost during restart
+    const res = await restartService()
+    previousBootId = res?.boot_id
+  } catch {
+    // 服务进程可能在响应返回前就已退出。
     console.log('Service restarting...')
   }
 
-  // Start countdown
-  const countdownInterval = setInterval(() => {
-    restartCountdown.value--
-    if (restartCountdown.value <= 0) {
-      clearInterval(countdownInterval)
-      // Try to check if service is back before reload
-      checkServiceAndReload()
-    }
+  // 重启请求返回时组件可能已被卸载。
+  if (!restarting.value) return
+
+  // 滚动重启时原进程仍可能响应健康检查，需识别新的启动标识。
+  // 旧版服务没有启动标识，保留原来的八秒等待。
+  const initialDelay = previousBootId ? 600 : 8000
+  const interval = previousBootId ? 500 : 1000
+  const healthUrl = buildGatewayUrl('/health')
+  const countdown = setInterval(() => {
+    restartCountdown.value = Math.max(previousBootId ? 1 : 0, restartCountdown.value - 1)
   }, 1000)
-}
+  let nextProbe: ReturnType<typeof setTimeout>
+  let probe: AbortController | undefined
 
-async function checkServiceAndReload() {
-  const maxRetries = 5
-  const retryDelay = 1000
+  function reload() {
+    if (!restarting.value) return
+    stopRestartPolling?.()
+    restartCountdown.value = 0
+    window.location.reload()
+  }
 
-  for (let i = 0; i < maxRetries; i++) {
+  // 即使反向代理阻塞探测也要按时结束等待。
+  const deadline = setTimeout(reload, initialDelay + (previousBootId ? 30000 : 10000))
+  stopRestartPolling = () => {
+    restarting.value = false
+    clearInterval(countdown)
+    clearTimeout(nextProbe)
+    clearTimeout(deadline)
+    probe?.abort()
+    stopRestartPolling = undefined
+  }
+
+  async function poll() {
+    const controller = new AbortController()
+    probe = controller
+    const timeout = setTimeout(() => controller.abort(), 2500)
     try {
-      const response = await fetch('/health', {
-        method: 'GET',
-        cache: 'no-cache'
-      })
-      if (response.ok) {
-        // Service is back, reload page
-        window.location.reload()
+      const response = await fetch(healthUrl, { cache: 'no-store', signal: controller.signal })
+      const bootId = response.headers.get('x-sub2api-boot-id')
+      // 回滚后的旧版服务可能没有标识，须验证健康响应以排除代理返回的网页。
+      if (
+        response.ok &&
+        (!previousBootId || bootId !== previousBootId) &&
+        (await response.json())?.status === 'ok'
+      ) {
+        reload()
         return
       }
     } catch {
-      // Service not ready yet
+      // 暂时断开、探测超时或返回网页时继续轮询。
+    } finally {
+      clearTimeout(timeout)
     }
-
-    if (i < maxRetries - 1) {
-      await new Promise((resolve) => setTimeout(resolve, retryDelay))
-    }
+    if (restarting.value) nextProbe = setTimeout(poll, interval)
   }
 
-  // After retries, reload anyway
-  window.location.reload()
+  nextProbe = setTimeout(poll, initialDelay)
 }
 
 function handleClickOutside(event: MouseEvent) {
@@ -964,6 +988,8 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  restarting.value = false
+  stopRestartPolling?.()
   document.removeEventListener('click', handleClickOutside)
 })
 </script>

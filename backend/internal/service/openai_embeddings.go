@@ -117,6 +117,7 @@ func (s *OpenAIGatewayService) ForwardEmbeddings(
 		upstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(respBody))
 		upstreamMsg = sanitizeUpstreamErrorMessage(upstreamMsg)
 		if isOpenAIClientInvalidRequestError(resp.StatusCode, upstreamMsg, respBody) {
+			MarkOpsRequestScopedError(c, openAIUpstreamClientErrorFallbackType)
 			recordOpenAIEmbeddingsHTTPError(c, account, resp, upstreamMsg)
 			writeOpenAIEmbeddingsUpstreamResponse(c, resp, respBody, s.responseHeaderFilter)
 			return nil, fmt.Errorf("upstream invalid request: %d", resp.StatusCode)
@@ -165,6 +166,9 @@ func (s *OpenAIGatewayService) ForwardEmbeddings(
 				return nil, newOpenAIUpstreamFailoverError(resp.StatusCode, resp.Header, respBody, upstreamMsg, retryableOnSameAccount)
 			}
 			return nil, &UpstreamFailoverError{StatusCode: resp.StatusCode, ResponseBody: respBody, RetryableOnSameAccount: retryableOnSameAccount}
+		}
+		if resp.StatusCode == http.StatusBadRequest {
+			MarkOpsRequestScopedError(c, openAIUpstreamClientErrorFallbackType)
 		}
 		recordOpenAIEmbeddingsHTTPError(c, account, resp, upstreamMsg)
 		writeOpenAIEmbeddingsUpstreamResponse(c, resp, respBody, s.responseHeaderFilter)

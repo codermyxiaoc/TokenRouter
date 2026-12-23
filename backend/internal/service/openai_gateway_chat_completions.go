@@ -436,31 +436,45 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 		return nil, fmt.Errorf("get access token: %w", err)
 	}
 
-	// 6. Build upstream request
-	upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
-	upstreamReq, err := s.buildUpstreamRequest(upstreamCtx, c, account, responsesBody, token, true, promptCacheKey, false, tlsRouterMatch...)
-	releaseUpstreamCtx()
-	if err != nil {
-		return nil, fmt.Errorf("build upstream request: %w", err)
-	}
-
-	if promptCacheKey != "" {
-		apiKeyID := getAPIKeyIDFromContext(c)
-		sessionKey := promptCacheKey
-		if !compatPromptCacheTenantIsolated {
-			sessionKey = isolateOpenAIUpstreamSessionID(apiKeyID, codexAccountIdentitySource(c, account), promptCacheKey)
-		}
-		upstreamReq.Header.Set("session_id", generateSessionUUID(sessionKey))
-	}
-
-	// 7. Send request
+	// 与 Messages 桥共用明确拒绝后的字段清理和请求级重试预算。
 	proxyURL := ""
 	if account.Proxy != nil {
 		proxyURL = account.Proxy.URL()
 	}
-	resp, err := s.doOpenAIUpstream(upstreamReq, proxyURL, account, s.resolveOpenAITLSProfile(account, tlsRouterMatch...))
-	if err != nil {
-		return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)
+	rejectedFields := openAIResponsesRejectedFieldRetryStateForRequest(c, responsesBody)
+	var resp *http.Response
+	for {
+		upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
+		upstreamReq, err := s.buildUpstreamRequest(upstreamCtx, c, account, responsesBody, token, true, promptCacheKey, false, tlsRouterMatch...)
+		releaseUpstreamCtx()
+		if err != nil {
+			return nil, fmt.Errorf("build upstream request: %w", err)
+		}
+
+		if promptCacheKey != "" {
+			apiKeyID := getAPIKeyIDFromContext(c)
+			sessionKey := promptCacheKey
+			if !compatPromptCacheTenantIsolated {
+				sessionKey = isolateOpenAIUpstreamSessionID(apiKeyID, codexAccountIdentitySource(c, account), promptCacheKey)
+			}
+			upstreamReq.Header.Set("session_id", generateSessionUUID(sessionKey))
+		}
+
+		resp, err = s.doOpenAIUpstream(upstreamReq, proxyURL, account, s.resolveOpenAITLSProfile(account, tlsRouterMatch...))
+		if err != nil {
+			if resp != nil && resp.Body != nil {
+				_ = resp.Body.Close()
+			}
+			return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)
+		}
+		retryBody, retryErr := s.compatResponsesFieldRetry(resp, responsesBody, rejectedFields)
+		if retryErr != nil {
+			return nil, retryErr
+		}
+		if retryBody == nil {
+			break
+		}
+		responsesBody = retryBody
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -491,6 +505,10 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	} else {
 		result, handleErr = s.handleChatBufferedStreamingResponse(resp, c, account, originalModel, billingModel, upstreamModel, startTime)
 	}
+	if handleErr != nil && result != nil && openAIStreamHasBillableResult(&result.Usage, result.ImageCount) {
+		// 部分结果必须交由原账号结算，禁止外层智能路由改组后重放。
+		MarkSmartRoutingAttemptNonReplayable(ctx, "upstream_stream_output_or_usage")
+	}
 	if GetOpsCyberPolicy(c) != nil {
 		if handleErr == nil {
 			handleErr = errOpenAICyberPolicyForwarded
@@ -502,7 +520,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	// 计费 tier 优先采用上游回显值；上游未回显时回退到最终出站 body（经过
 	// fast policy filter/force 之后）里的 tier，policy filter 删掉字段后不再
 	// 按原请求 Fast 计费。
-	if handleErr == nil && result != nil {
+	if result != nil {
 		if tier := resolvedOpenAIUpstreamServiceTier(c, extractOpenAIServiceTierFromBody(responsesBody)); tier != nil {
 			result.ServiceTier = tier
 		}
@@ -590,14 +608,22 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 ) (*OpenAIForwardResult, error) {
 	requestID := resp.Header.Get("x-request-id")
 
-	finalResponse, usage, acc, err := s.readOpenAICompatBufferedTerminal(resp, c, account, "openai chat_completions buffered", requestID)
+	var evidence openAICompatBufferedEvidence
+	finalResponse, usage, acc, err := s.readOpenAICompatBufferedTerminal(resp, c, account, "openai chat_completions buffered", requestID, &evidence)
+	payload := evidence.payload
+	partial := func() *OpenAIForwardResult {
+		return evidence.partialResult(c, resp, usage, originalModel, billingModel, upstreamModel, startTime)
+	}
 	if err != nil {
+		if result := partial(); result != nil {
+			return result, err
+		}
 		return nil, s.newOpenAICompatBufferedReadFailoverError(c, account, resp, requestID, err)
 	}
 
 	if finalResponse == nil {
 		writeChatCompletionsError(c, http.StatusBadGateway, "api_error", "Upstream stream ended without a terminal response event")
-		return nil, fmt.Errorf("upstream stream ended without terminal event")
+		return partial(), fmt.Errorf("upstream stream ended without terminal event")
 	}
 	observer := upstreamResponseModelObserverFromContext(c)
 	if observer == nil {
@@ -606,7 +632,10 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 	observer.Observe(finalResponse.Model, true)
 	observer.ObserveServiceTier(finalResponse.ServiceTier, true)
 	if strings.TrimSpace(finalResponse.Status) == "failed" {
-		payload, _ := json.Marshal(gin.H{"type": "response.failed", "response": finalResponse})
+		if len(payload) == 0 {
+			payload, _ = json.Marshal(gin.H{"type": "response.failed", "response": finalResponse})
+		}
+		observeOpenAISafety(c, http.StatusOK, payload)
 		if hit, code, msg := detectOpenAICyberPolicy(payload); hit {
 			MarkOpsCyberPolicy(c, CyberPolicyMark{
 				Code:           code,
@@ -629,9 +658,13 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 		)
 		if decision.ShouldReturnGenericError() {
 			writeChatCompletionsError(c, http.StatusInternalServerError, "api_error", "Upstream gateway error")
-			return nil, fmt.Errorf("upstream response failed: status=%d (not in custom error codes)", policyStatus)
+			return partial(), fmt.Errorf("upstream response failed: status=%d (not in custom error codes)", policyStatus)
 		}
-		if decision.ShouldFailover(account, policyStatus, openAIStreamFailedEventShouldFailover(payload, message)) {
+		retry := openAIStreamFailedEventShouldFailover(payload, message)
+		if gjson.GetBytes(payload, "type").String() == "error" {
+			retry = openAIStreamErrorEventShouldFailover(payload, message)
+		}
+		if !openAIStreamHasBillableResult(&usage, evidence.images.Count()) && decision.ShouldFailover(account, policyStatus, retry) {
 			markOpenAIWSFailureSideEffectsApplied(c, policyStatus, decision.StopScheduling)
 			return nil, s.newOpenAIStreamPolicyFailoverErrorWithModel(
 				c, account, false, requestID, resp.Header, policyStatus, payload, message,
@@ -649,10 +682,15 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 			}
 			MarkResponseCommitted(c)
 			writeChatCompletionsError(c, status, errType, errMsg)
-			return nil, fmt.Errorf("upstream response failed (passthrough): %s", errMsg)
+			return partial(), fmt.Errorf("upstream response failed (passthrough): %s", errMsg)
+		}
+		if IsOpsRequestScopedError(c) {
+			MarkResponseCommitted(c)
+			writeChatCompletionsError(c, http.StatusBadRequest, openAIUpstreamClientErrorFallbackType, message)
+			return partial(), fmt.Errorf("upstream response failed: %s", message)
 		}
 		writeChatCompletionsError(c, http.StatusBadGateway, "upstream_error", message)
-		return nil, fmt.Errorf("upstream response failed: %s", message)
+		return partial(), fmt.Errorf("upstream response failed: %s", message)
 	}
 
 	if requiresBillableGrokChatUsage(account, billingModel, upstreamModel, finalResponse.Model) &&
@@ -681,6 +719,8 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 		RequestID:                   requestID,
 		UpstreamHeaders:             resp.Header,
 		Usage:                       usage,
+		ImageCount:                  evidence.images.Count(),
+		ImageOutputSizes:            evidence.images.Sizes(),
 		Model:                       originalModel,
 		BillingModel:                billingModel,
 		UpstreamModel:               upstreamModel,
@@ -795,11 +835,14 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 		intervalCh = intervalTicker.C
 	}
 
+	images := newOpenAIImageOutputCounter()
 	resultWithUsage := func() *OpenAIForwardResult {
 		out := &OpenAIForwardResult{
 			RequestID:                   requestID,
 			UpstreamHeaders:             resp.Header,
 			Usage:                       usage,
+			ImageCount:                  images.Count(),
+			ImageOutputSizes:            images.Sizes(),
 			Model:                       originalModel,
 			BillingModel:                billingModel,
 			UpstreamModel:               upstreamModel,
@@ -836,15 +879,17 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 			return false
 		}
 		observeOpenAIServiceTierInContext(c, []byte(payload), event.Type)
+		observeOpenAICompatImages(images, []byte(payload), event.Type)
+		s.parseSSEUsageBytesWithType([]byte(payload), event.Type, &usage)
 		refusalDetector.ObservePayload([]byte(payload))
 
 		isTerminalEvent := isOpenAICompatResponsesTerminalEvent(event.Type)
 		if isTerminalEvent {
 			if event.Usage != nil {
-				usage = copyOpenAIUsageFromResponsesUsage(event.Usage)
+				mergeOpenAIUsageNonZero(&usage, copyOpenAIUsageFromResponsesUsage(event.Usage))
 			}
 			if event.Response != nil && event.Response.Usage != nil {
-				usage = copyOpenAIUsageFromResponsesUsage(event.Response.Usage)
+				mergeOpenAIUsageNonZero(&usage, copyOpenAIUsageFromResponsesUsage(event.Response.Usage))
 			}
 		}
 		if strings.TrimSpace(event.Type) == "response.failed" || strings.TrimSpace(event.Type) == "error" {
@@ -879,7 +924,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 				c.Request.Context(), account, upstreamModel, resp.Header, payloadBytes, message,
 			)
 			policyGeneric := decision.ShouldReturnGenericError()
-			if !clientOutputStarted && decision.ShouldFailover(account, policyStatus, openAIStreamFailedEventShouldFailover(payloadBytes, message)) {
+			if !clientOutputStarted && !openAIStreamHasBillableResult(&usage, images.Count()) && decision.ShouldFailover(account, policyStatus, openAIStreamFailedEventShouldFailover(payloadBytes, message)) {
 				markOpenAIWSFailureSideEffectsApplied(c, policyStatus, decision.StopScheduling)
 				streamFailoverErr = s.newOpenAIStreamPolicyFailoverErrorWithModel(
 					c, account, false, requestID, resp.Header, policyStatus, payloadBytes, message,
@@ -889,6 +934,9 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 			}
 			message = s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", payloadBytes, message)
 			defaultStatus, defaultErrType, defaultMsg := http.StatusBadGateway, "upstream_error", message
+			if IsOpsRequestScopedError(c) {
+				defaultStatus, defaultErrType = http.StatusBadRequest, openAIUpstreamClientErrorFallbackType
+			}
 			if policyGeneric {
 				defaultStatus, defaultErrType, defaultMsg = http.StatusInternalServerError, "upstream_error", "Upstream gateway error"
 			}
@@ -1031,7 +1079,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 			}
 		}
 		if !clientDisconnected && !clientOutputStarted {
-			if refusalDetector.IsSilentRefusal() {
+			if refusalDetector.IsSilentRefusal() && !openAIStreamHasBillableResult(&usage, images.Count()) {
 				return nil, newOpenAISilentRefusalFailoverError(c, account, requestID)
 			}
 			if len(pendingSSE) > 0 {

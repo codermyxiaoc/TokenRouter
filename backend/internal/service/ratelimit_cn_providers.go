@@ -193,6 +193,8 @@ const cnFrequencyLimitQuotaGuardPercent = 90
 // 智谱实测文案：“您的账户已达到速率限制，请您控制请求频率”。
 // 智谱平台过载（错误码 1305）的实测文案「该模型当前访问量过大，请您稍后再试」
 // 与账号额度无关，同样按秒级冷却处理。
+// Kimi（Moonshot）引擎过载的 429 文案「The engine is currently overloaded,
+// please try again later」（type engine_overloaded_error）同理（#8371）。
 var cnFrequencyLimitMarkers = []string{
 	"速率限制",
 	"请求频率",
@@ -204,6 +206,7 @@ var cnFrequencyLimitMarkers = []string{
 	"rate_limit_exceeded",
 	"ratelimit exceeded",
 	"访问量过大",
+	"overloaded",
 }
 
 // cnQuotaExhaustionMarkers 是额度耗尽类文案；命中任一即认为 429 与额度有关，绝不降级为短冷却，
@@ -350,7 +353,11 @@ func (s *RateLimitService) applyCNProviderReactive429(
 		s.handleCNProviderInsufficientBalance(ctx, account, extractUpstreamErrorMessage(responseBody))
 		return true
 	}
-	// 2) 频率型 429（“速率限制”“请求频率”）与滚动窗口额度无关，交给默认 429 兜底的秒级冷却
+	// 智谱周、月窗口与五小时窗口共存，优先使用本次错误明确给出的重置时间。
+	if s.cooldownZhipuQuotaToStatedReset(ctx, account, responseBody) {
+		return true
+	}
+	// 3) 频率型 429（“速率限制”“请求频率”）与滚动窗口额度无关，交给默认 429 兜底的秒级冷却
 	// （管理端可配，默认 5 秒），避免一次并发突发把账号冷却到 5h 窗口结束。护栏：快照显示窗口
 	// 用量已接近耗尽时不降级，仍按窗口冷却。同步上游 Sub2API de908ed6d，改用本站统一用量快照。
 	if account.IsCodingPlan() &&
@@ -363,7 +370,7 @@ func (s *RateLimitService) applyCNProviderReactive429(
 		)
 		return false
 	}
-	// 3) Coding Plan 窗口耗尽：冷却到快照中最早的窗口重置点（见
+	// 4) Coding Plan 窗口耗尽：冷却到快照中最早的窗口重置点（见
 	// cnProviderQuotaSnapshotReset：429 多由 5h 窗口触发，取较早点避免过度停调）。
 	if account.IsCodingPlan() {
 		if until := cnProviderQuotaSnapshotReset(account, time.Now()); until != nil {

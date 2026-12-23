@@ -36,6 +36,8 @@ OpenAI OAuth 账号的 `extra.codex_fingerprint_mode` 控制 Codex Responses 的
 
 OpenAI 兼容请求的显式粘性会话头按 `session-id`、`session_id`、`conversation_id`、OpenCode 会话头和 CodeBuddy 会话头依次读取；其中 `session-id` 是 Codex 客户端使用的连字符形式，优先于旧下划线形式。WebSocket 会话日志采用相同优先级，缺少显式会话头时才回退到 `prompt_cache_key`，避免重连时因头名差异漂移到其它账号。
 
+直连 HTTP Responses 的 OpenAI OAuth 请求缺少 `prompt_cache_key` 时，网关可从同一组显式会话头派生缓存键。标识按本站 API Key 和上游凭据隔离。已提供的字段（含空字符串）不会被此规则替换。Compact、WebSocket、Messages 兼容桥及透传不使用此回退，不以请求 ID 或正文推导缓存键。
+
 <a id="openai_protocol_dispatch"></a>
 ## 协议与传输
 
@@ -103,6 +105,8 @@ Responses 回退已经收到并成功解码的完整图片不会因随后 `respo
 
 OpenAI 分组支持 Messages、Responses 和 Chat，新建时默认启用 Responses 与 Chat；三项都可关闭。已有分组迁移时仅在旧 `allow_messages_dispatch` 开启时加入 Messages。该旧字段只作为 Messages 的弃用兼容镜像，专用 `messages_dispatch_model_config` 仍只负责 Claude 到 GPT 模型映射；系列和精确映射都只在目标值非空时生效，全部留空时不执行分组层模型映射。Responses WebSocket 是 OpenAI/Grok 的原生传输能力，不因其它平台启用兼容 Responses 而开放。
 
+当 Messages 或 Responses 账号回落至 Chat Completions 时，日志和计价只取协议转换与全局策略执行后的出站 `service_tier`。入站指定但未实际发送的加速档位不参与计费。上游回显的档位单独记录，仍按已有实际降档规则处理。
+
 管理员可在 OpenAI/Composite 分组上设置 `force_openai_fast`。网关在 HTTP Responses、Chat/Messages 转换、passthrough 和 Responses WebSocket 的 `response.create` 中统一把组级强制意图规范化为 `service_tier=priority`，再执行全局 Fast/Flex 策略；全局 `filter`/`block` 以及 API Key `force_off` 不会被绕过。该字段随 API Key 认证快照传递，快照版本变更后旧缓存必须重建；其它平台的值由管理服务清零。
 
 `force_openai_ultrafast` 走同一条 `resolveOpenAIFastModeDecision` 链路，HTTP、Chat/Messages 转换、passthrough 与 WebSocket 一致：支持的模型写 `ultrafast`，其余模型按 `force_openai_fast` 或客户端取值，再交给全局 Fast/Flex 策略裁决。GPT-6.2 订阅账号只在套餐包含时（`gpt62PlanIncludesUltrafast`）才强制 Ultrafast。认证快照升级到 v41 以携带该字段。
@@ -156,6 +160,8 @@ GPT-6.1 Sol、Terra、GPT-6.2 Sol、Astra 和 GPT-6.3 Astra 带工具的请求�
 
 Responses 输入中的 `configuration_update.reasoning.effort` 以最后一个可识别的档位为本轮选择，空值和未知值不会覆盖先前的有效配置。分组只对本轮选择应用映射和上限。只有未知字符串时，用量记录不从顶层推断档位。用量记录分别保留客户端选档与实际转发档位，WS 重放沿用当前轮的客户端选档。
 
+Responses 兼容层清理顶层 `tools` 中显式为空的占位，保留 `tool_choice="none"` 和正常工具定义。Codex OAuth 丢弃上游拒绝的 `max_tool_calls` 及顶层、输入项、内容块的 `prompt_cache_breakpoint`，保留普通请求的 `max_output_tokens`。显式 null 和旧版 Compact 请求移除该上限。兼容上游以 HTTP 400 明确拒绝已知字段时，按现有字段降级预算移除并重试，最多六次。用户文本和工具参数中的同名键保持原样。
+
 网关生成的 Responses 事件写出 `sequence_number`；compact 合成流从 0 递增，无法取得上游序号的合成错误/终止帧写 0。原生透传不重新排序或重编号。
 
 Responses 转 Messages 按输出项和内容索引记录已发文本；done 只补已发前缀之后的尾文，终态正文仅在此前没有正文时恢复，未知索引不猜配，message_stop 后不追加。服务层仍先识别失败：恢复正文不能把 failed 变成成功，也不能解除已输出后的禁止重放；失败日志、部分用量和智能路由的恢复记录仍需保存。
@@ -163,7 +169,9 @@ Responses 转 Messages 按输出项和内容索引记录已发文本；done 只�
 仅 Responses 转 Chat 合并开头的 system/developer 指令，并把会话中途的 system/developer 转为原位置的 user，以适配 Chat 上游；保留其图片等多模态内容和工具顺序。这会改变该兼容路径的指令权重与缓存前缀，原生 Chat 请求不执行此规范化。Codex `agent_message` 的 input_text 和客户端携带的 encrypted_content 字符串作为正文保留，不执行解密或记录密文；任务边界清理旧 reasoning，避免跨轮附着。
 
 <a id="opencode_deepseek_roles"></a>
-原生 Chat 的唯一例外是 OpenCode 转发 DeepSeek：账号为 API Key 类型，且是 OpenCode 平台或目标地址为官方 HTTPS `opencode.ai`，映射后的出站模型（去掉 `opencode-go/` 等前缀）以 `deepseek` 开头时，选定账号与目标地址后把 `messages` 中的 `developer` 角色改为 `system`，避免 DeepSeek 返回 422。只改角色字段，不合并、不重排消息，也不降级为 user，未知字段与数字精度保留；没有 developer 时正文字节不变。改写只作用于本次出站正文，换号重试的其它账号仍收到原始 developer。同步自上游 Sub2API 18bfa4bf2/ba5b21879 的 OpenCode 分支；上游对 DeepSeek、Kimi、智谱平台及其官方域名的整体规范化未引入，这些通道和 OpenCode 的其它模型保持原样。
+原生 Chat 的角色改写例外是 OpenCode 转发 DeepSeek：账号为 API Key 类型，且是 OpenCode 平台或目标地址为官方 HTTPS `opencode.ai`，映射后的出站模型（去掉 `opencode-go/` 等前缀）以 `deepseek` 开头时，选定账号与目标地址后把 `messages` 中的 `developer` 角色改为 `system`，避免 DeepSeek 返回 422。只改角色字段，不合并、不重排消息，也不降级为 user，未知字段与数字精度保留；没有 developer 时正文字节不变。改写只作用于本次出站正文，换号重试的其它账号仍收到原始 developer。同步自上游 Sub2API 18bfa4bf2/ba5b21879 的 OpenCode 分支；上游对 DeepSeek、Kimi、智谱平台及其官方域名的整体规范化未引入，这些通道和 OpenCode 的其它模型保持原样。
+
+发送到 DeepSeek API，或 OpenCode Zen 的 `deepseek-*` 上游型号时，Chat 请求中的数值 `temperature` 小于 0 改为 0，大于或等于 2 改为 1.99。Grok 的 Responses 推理项缺少有效 `summary` 时补空数组，移除无效密文后没有其余内容的推理项不再进入重试。
 
 Chat 转 Responses 保留 `developer` 角色；指定函数的 `tool_choice` 转为 Responses 顶层名称。旧版 `function_call` 与 `role=function` 按函数名和历史顺序配对成稳定、无冲突的调用 ID，未知调用结果继续按原函数名兼容。Responses 转 Chat 会保留拒绝正文和流式拒绝增量，非流式聚合也能从增量恢复；思考块始终带 `signature`，尚无签名时使用空字符串。所有缓冲 Anthropic 聚合器忽略负数内容块索引，避免异常上游帧导致进程崩溃。
 
@@ -182,9 +190,13 @@ TokenRouter 同时兼容原生 Remote Compaction V2 和旧版 Compact 端点。�
 
 账号设置页中的“原生 V2 压缩”和“旧版 Compact 端点”都是各自协议的能力覆盖，不是协议开关。两者均提供 `auto`、`force_on`、`force_off`：自动模式跟随各自独立的探测结果，未探测账号保持可选以兼容历史配置，明确不支持时排除；强制开启始终允许，强制关闭始终排除。V2 模式只筛选原生 V2 请求，旧版模式只筛选 `/responses/compact`；两者都不会把普通 Responses 或另一条压缩协议改写成自己的路径。原生 V2 即使强制开启仍须满足普通 Responses 端点能力，不能把不支持 Responses 的 API Key 上游纳入候选。旧端点的 OpenAI OAuth GPT-5.6 请求还会把 `reasoning.effort=max` 降为 `xhigh`，原生 V2 则保留常规 Responses 推理强度语义。
 
+全局 `gateway.openai_compact_model` 对非 OpenAI 平台只在显式映射命中该名称或最终白名单允许时生效。无关模型映射和隐式透传均不能授权全局压缩模型。账号独立压缩映射优先。WebSocket 原生压缩按当前轮次的真实请求体识别，切换账号重放仍沿用本轮标记。
+
 管理端连接测试的 `compact` 模式是原生 V2 健康检查，使用普通账号模型映射并要求响应实际出现 compaction item；`legacy_compact` 是旧端点兼容性测试，才使用 `compact_model_mapping`。两种测试的可用状态、最后状态、错误和时间戳完全隔离，旧端点 404 不得改变 V2 能力判定。
 
 官方 Codex WebSocket v2 会先发送 `generate=false` 的预热 `response.create`，再以预热响应 ID 作为业务请求的 `previous_response_id`。严格续接比较会忽略逐请求变化的 `client_metadata`、仅用于传输的 `stream_options`，并把 `generate=false` 与后续省略该字段视为等价；`generate=true` 以及 model、instructions、tools、reasoning、store 等上下文字段仍必须保持一致，避免把无关请求错误串接。
+
+原生 WebSocket 保留客户端的 `additional_tools` 声明 ID，避免预热后正式请求的工具引用失效。切到 HTTP 桥后按 HTTP 侧规则统一压缩声明和引用。
 
 OpenAI OAuth 的 HTTP、passthrough、旧版 Compact 与 WebSocket 出站会在模型映射和本地 fast 策略处理完成后，由网关生成 `x-codex-routing-hint`。提示至少包含最终上游模型；只有有效的 `priority` 或 `flex` 才附带 tier，`fast` 先规范化为 `priority`，`default`、未知值和空值均保持 model-only。旧版 Compact 规范化必须保留 `service_tier`，否则提示会丢失已经生效的路由层级。该头由网关独占控制：所有账号类型都会先删除调用方及账号覆盖提供的任意大小写变体，只有 OpenAI OAuth 路径会重新生成；API Key 路径不得透传伪造提示。OAuth HTTP 也不再自动注入或透传旧版 `responses=experimental` beta 标记，但同一头中的其它独立 beta 项仍保留。
 
@@ -197,6 +209,8 @@ Responses WebSocket 的 TTFT 只从实际 token delta 计算；若上游没有 d
 Responses HTTP/SSE 同样区分结构进度与可见输出：`response.created`、空 reasoning item 等进度可以提交当前 attempt、解除首输出超时并关闭 pre-output failover 窗口，但不记录 TTFT；非空文本/工具 delta、完整文本或工具参数、图片结果以及终态内实际 output 才开始 TTFT。只携带 usage 的终态必须保持 TTFT 未观测。
 
 管理员可以为 OpenAI OAuth 类账号和 Setup Token 单独开启 `extra.codex_latest_instructions_enabled`。默认关闭，保留旧版模板与回退顺序。启用后只在原本需要补入基础指令的位置，按实际出站模型（包括账号映射和 Compact 映射）选择新模板。使用上游 v0.2.29 收录的 Codex v0.172.0 指令和 GPT-6.3 Astra 的 v0.177.3 指令，模板随程序发布。不会扩展可用型号、改变定价、覆盖显式指令或替换管理员模板。普通 Chat、Messages 和原生 WebSocket 不因该开关新增指令注入。切换模板可能改变会话的缓存前缀。
+
+开启新版指令的 GPT-6.2 与 GPT-6.3 在 Codex 兼容转换中把输入里的 `system` 角色原地改为 `developer`，不再把这段文本拷贝到顶层 `instructions`。完整请求需要补默认指令时放入可缓存的开发者消息前缀，已有系统或开发者前缀优先，续接请求不重复补入。内置 Codex CLI 回退版本为 0.177.3，显式账号配置和管理员设置继续优先。
 
 OAuth passthrough 的 Codex 请求可以省略 `instructions`，网关会按请求模型补入内置 Codex 基础指令；显式提供的非空字符串保持不变，空白或非字符串值仍在本地拒绝。该规则同时适用于 Responses SSE 与旧版 Compact 请求。
 
@@ -346,9 +360,11 @@ OpenAI OAuth 账号的用量单元格提供“次数”“重置”“点数”�
 
 OpenAI 文本 HTTP 转发可以在上游响应 408 后按账号错误策略切换凭据。Grok 等兼容平台、实时通话和图片生成分别使用各自的错误分类。原生透传继续按账号配置处理错误状态。
 
-HTTP Responses（原生与透传）及 WS→HTTP 桥接统一把已观测到的非零 token/图片用量或图片结果视为不可重放边界，即使客户端尚未收到正文。此后上游失败、提前 EOF、读取错误、首输出超时或下游写失败，必须保留部分结果交给现有幂等结算路径；不能返回可换号错误并丢弃已产生的成本。失败请求仍按失败上报调度结果，已由内容策略专门结算的请求不重复记账。没有输出和用量的请求继续按现有故障转移规则恢复。
+HTTP Responses（原生与透传）及 WS→HTTP 桥接统一把已观测到的非零 token/图片用量或图片结果视为不可重放边界，即使客户端尚未收到正文。此后上游失败、提前 EOF、读取错误、首输出超时或下游写失败，必须保留部分结果交给现有幂等结算路径；不能返回可换号错误并丢弃已产生的成本。上游故障仍按失败上报调度结果，确定性请求错误不影响账号健康，已由内容策略专门结算的请求不重复记账。没有输出和用量的请求继续按现有故障转移规则恢复。
 
 客户端请求非流式 JSON 而上游返回 SSE 时，聚合遇到 `response.failed` 或 `error` 也遵守上述边界。检查前导和失败帧中的实际用量及完整图片，终态的全零占位值不能抹去已有计量。一旦确认消耗，保留失败响应，按原账号提交一次用量，停止模型回退和换号。
+
+Chat、Messages 使用 Responses 上游时，流式与聚合响应都遵守相同的消费边界。聚合响应及尚未输出的 Chat、Messages 遇到 HTTP 200 流内的参数错误、上下文超限等明确请求问题时按 400 回写。原生 Responses 流没有命中透传规则或响应已经提交时，在流内保留失败语义。上述错误均按请求归因，不冷却账号。自定义错误透传规则仍可控制对外状态和消息。鉴权、限流、配额、模型不可用和临时故障保留各自策略。流内上游故障触发临时停调规则时优先采用错误字段中的实际状态码，匹配内容不含指令和正常模型输出。
 
 账号状态更新使用凭据快照/CAS，避免较早请求在 token 已刷新后再次封禁账号。401/403、429、endpoint 不支持、内容策略、网络错误和上游 5xx 分别分类；只有可切换且客户端响应未开始的失败才进入下一账号。OpenAI 上游代理或 CDN 返回的 HTML 403 只证明当前链路或端点被阻断：请求仍可按既有规则 failover，但不得递增连续 403 计数、临时停调或永久禁用账号；结构化 JSON 与纯文本 403 继续按账号级策略处理。API Key passthrough 池模式会把 `pool_mode_retry_status_codes` 命中的 HTTP 错误先转换为未提交响应的 failover，在同账号预算耗尽后才换号；未配置时默认覆盖 401、403、429，显式空列表可关闭这类按状态码重试。原生 Responses 上游返回的确定性 `400` 在现有账号策略、池模式重试和错误透传规则均未要求改写或故障转移时，按真实 400 回写，并保留脱敏后的 `message` 与诊断所需 `type`、`code`、`param`；瞬时处理错误和容量类 400 仍保持可重试或通用网关错误语义。图片模型被 Codex 文本端点以 plan-gated `400` 拒绝时属于端点错配：当前尝试仍切号，但不写模型冷却，避免影响同账号后续通过 `/v1/images/*` 正常生图；专用 Images 端点上的同类拒绝仍按真实账号能力缺失冷却，图片模型的 `404 model_not_found` 也不豁免。Responses HTTP 与 WebSocket v2 首次发送时保留加密 reasoning/compaction；若上游明确返回 `invalid_encrypted_content`，或 HTTP 转发中 `thinking_signature_invalid` 且文本明确表示加密内容无法验证/解密解析，同账号恢复最多重试一次，清理账号绑定的加密状态但保留未加密 compaction。
 
@@ -373,6 +389,8 @@ WS HTTP bridge 将纯传输心跳及时发送给客户端，不因此冲出暂�
 ### Chat 兼容桥的流错误
 
 Responses/Messages 转 Chat Completions 共用的扫描器先识别流内 `error`，再解析普通 chunk；HTTP 200 携带 JSON 错误也按错误处理。多行 `data:` 先组成完整事件，`event: error` 携带的扁平错误对象也具有失败语义，不能依靠后续 `[DONE]` 转成成功。多行事件有总字节数和行数上限；完整单行 JSON 继续及时交付，兼容省略事件间空行的历史上游。空流、只有角色前导或 `[DONE]` 的空流，以及没有完成标记的 EOF 不能合成成功终态。上游提供有效 `finish_reason` 时允许省略 `[DONE]`；已有业务数据并以 `[DONE]` 结束的兼容格式继续有效。单个格式不合法的普通 chunk 保持原有跳过策略，但不能靠它把空响应变成成功。
+
+Chat 原生流及协议桥按 `gateway.stream_data_interval_timeout` 限制上游无数据的等待时长，已收到的用量继续结算。Responses 流过滤独立的空 `data:` 心跳，保留正文中的空行、具名失败和非空事件。Messages 已有输出后发生上游断流，连接仍可写时会收到明确的中断错误。
 
 桥接器延迟发送结构前导，直到首次业务输出或确认正常结束。输出前且没有上游用量时，可重试错误携原始语义状态、响应头和 Ops 事件返回 handler，继续原有账号故障转移及智能路由换组。已经输出文本、推理或工具数据，或已经观测用量后不再重放；连接仍可写时 Responses 追加 `response.failed`，Messages 追加原生错误事件，部分用量交给既有结算路径，不再追加成功终态。客户端取消本身不伪造成上游故障或继续重试；取消后排水实际收到的显式上游错误仍保存为 Ops 失败事实，不能依赖下游成功接收错误帧才记录。
 

@@ -93,59 +93,77 @@ func resolveGeminiImageCount(c *gin.Context, originalModel, mappedModel string) 
 	return 0
 }
 
-// countGeminiInlineImageOutputs 统计一段 Gemini 响应 JSON 里的内联图片 part。
-// Gemini REST 回 camelCase 的 inlineData，官方 SDK 与部分中转会回 snake_case
-// 的 inline_data，两种都要认。
+// countGeminiInlineImageOutputs 统计一段 Gemini 响应 JSON 里的可计费图片产出数。
+// 同时识别 inlineData、fileData 及 snake_case 字段，跳过 thought=true 的思考中间帧。
+// 当同一 candidate 同时返回 SVG（image/svg+xml）与压平位图预览时按 max(raster, svg) 计数，
+// 避免 SVG+PNG 预览被双倍计费，同时保证纯 SVG 输出与多层位图输出准确计数。
 func countGeminiInlineImageOutputs(payload []byte) int {
 	if len(payload) == 0 || !gjson.ValidBytes(payload) {
 		return 0
 	}
 	count := 0
 	gjson.GetBytes(payload, "candidates").ForEach(func(_, candidate gjson.Result) bool {
+		rasterCount := 0
+		svgCount := 0
 		candidate.Get("content.parts").ForEach(func(_, part gjson.Result) bool {
-			if geminiPartIsInlineImage(part) || geminiPartIsFileImage(part) {
-				count++
+			if part.Get("thought").Bool() {
+				return true
+			}
+			switch geminiPartImageKind(part) {
+			case geminiImagePartRaster:
+				rasterCount++
+			case geminiImagePartSVG:
+				svgCount++
 			}
 			return true
 		})
+		count += max(rasterCount, svgCount)
 		return true
 	})
 	return count
 }
 
-func geminiPartIsFileImage(part gjson.Result) bool {
-	file := part.Get("fileData")
-	if !file.Exists() {
-		file = part.Get("file_data")
+type geminiImagePartKind uint8
+
+const (
+	geminiImagePartNone geminiImagePartKind = iota
+	geminiImagePartRaster
+	geminiImagePartSVG
+)
+
+func geminiPartImageKind(part gjson.Result) geminiImagePartKind {
+	for _, key := range []string{"inlineData", "inline_data", "fileData", "file_data"} {
+		image := part.Get(key)
+		mimeType := image.Get("mimeType")
+		if !mimeType.Exists() {
+			mimeType = image.Get("mime_type")
+		}
+		normalizedMIME := strings.ToLower(strings.TrimSpace(mimeType.String()))
+		kind := geminiImageKindForMIME(normalizedMIME)
+		if kind == geminiImagePartNone {
+			continue
+		}
+		data := image.Get("data")
+		if key == "fileData" || key == "file_data" {
+			data = image.Get("fileUri")
+			if !data.Exists() {
+				data = image.Get("file_uri")
+			}
+		}
+		// 只认带有实际数据或 URI 的图片 part；同一个 part 最多计费一次。
+		if data.Type == gjson.String && strings.TrimSpace(data.String()) != "" {
+			return kind
+		}
 	}
-	mime := file.Get("mimeType").String()
-	if mime == "" {
-		mime = file.Get("mime_type").String()
-	}
-	uri := file.Get("fileUri").String()
-	if uri == "" {
-		uri = file.Get("file_uri").String()
-	}
-	return isGeminiInlineImageMIMEType(strings.ToLower(strings.TrimSpace(mime))) && strings.TrimSpace(uri) != ""
+	return geminiImagePartNone
 }
 
-func geminiPartIsInlineImage(part gjson.Result) bool {
-	inline := part.Get("inlineData")
-	if !inline.Exists() {
-		inline = part.Get("inline_data")
+func geminiImageKindForMIME(mimeType string) geminiImagePartKind {
+	if isGeminiInlineImageMIMEType(mimeType) {
+		return geminiImagePartRaster
 	}
-	if !inline.Exists() {
-		return false
+	if mimeType == "image/svg+xml" {
+		return geminiImagePartSVG
 	}
-
-	mimeType := inline.Get("mimeType")
-	if !mimeType.Exists() {
-		mimeType = inline.Get("mime_type")
-	}
-	if !isGeminiInlineImageMIMEType(strings.ToLower(strings.TrimSpace(mimeType.String()))) {
-		return false
-	}
-
-	// 只认真的带上了 base64 数据的 part，空壳 part 不计费。
-	return strings.TrimSpace(inline.Get("data").String()) != ""
+	return geminiImagePartNone
 }

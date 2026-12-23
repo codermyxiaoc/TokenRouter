@@ -1020,7 +1020,8 @@ const handleSubmit = async () => {
   try {
     const data = {
       name: form.name.trim(),
-      description: form.description?.trim() || null,
+      // 编辑时空字符串表示清除说明，传空值会保留旧内容。
+      description: form.description?.trim() || (editingProfile.value ? '' : null),
       enable_grease: form.enable_grease,
       cipher_suites: parseNumericArray(fieldInputs.cipher_suites),
       curves: parseNumericArray(fieldInputs.curves),

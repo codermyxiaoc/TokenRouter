@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"regexp"
 	"strings"
 	"sync"
@@ -415,8 +416,89 @@ func createTestPayloadWithPrompt(modelID string, prompt string) (map[string]any,
 	return payload, nil
 }
 
-// TestAccountConnection tests an account's connection by sending a test request
-// All account types use full Claude Code client characteristics, only auth header differs
+// 官方 Anthropic API Key 采用标准轻量探测，其余路径保留 Claude Code 兼容头。
+func isOfficialAnthropicAPIBaseURL(baseURL string) bool {
+	trimmed := strings.TrimSpace(baseURL)
+	if trimmed == "" {
+		return true
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil {
+		return false
+	}
+	host := strings.TrimSuffix(strings.ToLower(parsed.Hostname()), ".")
+	return host == "api.anthropic.com"
+}
+
+func shouldUseStandardAnthropicAPIKeyProbe(account *Account) bool {
+	if account == nil || account.Type != AccountTypeAPIKey {
+		return false
+	}
+	return isOfficialAnthropicAPIBaseURL(account.GetBaseURL())
+}
+
+func createClaudeAccountTestPayload(account *Account, modelID, prompt string) (map[string]any, error) {
+	if shouldUseStandardAnthropicAPIKeyProbe(account) {
+		if prompt = strings.TrimSpace(prompt); prompt == "" {
+			prompt = "hi"
+		}
+		return map[string]any{
+			"model":      modelID,
+			"messages":   []map[string]any{{"role": "user", "content": prompt}},
+			"max_tokens": 128,
+			"stream":     true,
+		}, nil
+	}
+	return createTestPayloadWithPrompt(modelID, prompt)
+}
+
+func (s *AccountTestService) applyClaudeAccountTestHeaders(req *http.Request, account *Account, authToken, requestModel string) error {
+	if req == nil || account == nil {
+		return nil
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("anthropic-version", "2023-06-01")
+
+	if account.IsOAuth() {
+		for key, value := range claude.DefaultHeaders() {
+			req.Header.Set(key, value)
+		}
+		req.Header.Set("anthropic-beta", claude.DefaultBetaHeader)
+		req.Header.Set("Authorization", "Bearer "+authToken)
+	} else {
+		if !shouldUseStandardAnthropicAPIKeyProbe(account) {
+			// 第三方中继仍可要求 Claude Code 客户端特征。
+			for key, value := range claude.DefaultHeaders() {
+				req.Header.Set(key, value)
+			}
+			req.Header.Set("anthropic-beta", claude.APIKeyBetaHeader)
+		}
+		// Ollama Cloud Anthropic 兼容端点按实际 base_url 强制 Bearer，
+		// 其余保持 extra/default 行为。
+		setAnthropicAPIKeyAuthHeader(req.Header, account, authToken)
+	}
+	// 按映射前型号检查探测实际请求的 beta，最后应用管理员头部覆写。
+	header := req.Header.Get("anthropic-beta")
+	if header != "" && account.Platform == PlatformAnthropic && !account.IsAnthropicAPIKeyPassthroughEnabled() {
+		policy := evaluateAnthropicBetaPolicy(req.Context(), s.settingService, header, account, requestModel)
+		if policy.blockErr != nil {
+			return policy.blockErr
+		}
+		if filtered := stripBetaTokensWithSet(header, mergeDropSets(policy.filterSet)); filtered != "" {
+			req.Header.Set("anthropic-beta", filtered)
+		} else {
+			req.Header.Del("anthropic-beta")
+		}
+	}
+
+	// 账号级请求头覆写：测试请求与真实转发保持一致的最终头
+	applyAccountTestUserAgent(req)
+	applyOpenCodeUpstreamUserAgent(account, req.URL.String(), req.Header)
+	account.ApplyHeaderOverrides(withoutHeaderOverrideRequestScope(req.Context()), req.Header)
+	return nil
+}
+
+// TestAccountConnection 通过实际请求验证账号连接。
 // modelID is optional - if empty, defaults to claude.DefaultTestModel
 // mode 是可选的："compact" 探测原生 V2，"legacy_compact" 仅探测旧端点兼容性。
 // testTypes 为可选的显式测试类型；不传时保留旧版按模型名判断的兼容行为。
@@ -754,6 +836,7 @@ func (s *AccountTestService) testClaudeAccountConnection(c *gin.Context, account
 		testModelID = claude.DefaultTestModel
 	}
 
+	requestModel := testModelID
 	// API Key 账号测试连接时也需要应用通配符模型映射。
 	if account.Type == "apikey" {
 		testModelID = account.GetMappedModel(testModelID)
@@ -803,8 +886,8 @@ func (s *AccountTestService) testClaudeAccountConnection(c *gin.Context, account
 	c.Writer.Header().Set("X-Accel-Buffering", "no")
 	c.Writer.Flush()
 
-	// Create Claude Code style payload (same for all account types)
-	payload, err := createTestPayloadWithPrompt(testModelID, prompt)
+	// 联通性探针沿用管理员选择的提示词。
+	payload, err := createClaudeAccountTestPayload(account, testModelID, prompt)
 	if err != nil {
 		return s.sendErrorAndEnd(c, "Failed to create test payload")
 	}
@@ -818,28 +901,9 @@ func (s *AccountTestService) testClaudeAccountConnection(c *gin.Context, account
 		return s.sendErrorAndEnd(c, "Failed to create request")
 	}
 
-	// Set common headers
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("anthropic-version", "2023-06-01")
-
-	// Apply Claude Code client headers
-	for key, value := range claude.DefaultHeaders() {
-		req.Header.Set(key, value)
+	if err := s.applyClaudeAccountTestHeaders(req, account, authToken, requestModel); err != nil {
+		return s.sendErrorAndEnd(c, err.Error())
 	}
-
-	// Set authentication header
-	if account.IsOAuth() {
-		req.Header.Set("anthropic-beta", claude.DefaultBetaHeader)
-		req.Header.Set("Authorization", "Bearer "+authToken)
-	} else {
-		req.Header.Set("anthropic-beta", claude.APIKeyBetaHeader)
-		setAnthropicAPIKeyAuthHeader(req.Header, account, authToken)
-	}
-	applyAccountTestUserAgent(req)
-
-	// 账号级请求头覆写：测试请求与真实转发保持一致的最终头
-	applyOpenCodeUpstreamUserAgent(account, req.URL.String(), req.Header)
-	account.ApplyHeaderOverrides(withoutHeaderOverrideRequestScope(req.Context()), req.Header)
 
 	// Get proxy URL
 	proxyURL := ""
@@ -1149,6 +1213,10 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 		upstreamTestModelID = normalizeOpenAIModelForUpstream(credentialAccount, testModelID)
 	}
 	payload := createOpenAITestPayload(upstreamTestModelID, prompt, isOAuth)
+	// 官方平台的普通 API 探针无需声明 Codex 指令，兼容中转和 OAuth 保持原载荷。
+	if credentialAccount.IsOpenAIApiKey() && isOfficialOpenAIModelsBaseURL(apiURL) {
+		delete(payload, "instructions")
+	}
 	payloadBytes, _ := json.Marshal(payload)
 
 	// task 失效时会注册新 task 并重试探针，因此开始事件只发送一次。
@@ -2505,7 +2573,7 @@ func createOpenAITestPayload(modelID string, prompt string, isOAuth bool) map[st
 		payload["store"] = false
 	}
 
-	// All accounts require instructions for Responses API
+	// 官方 API Key 探测会在确定最终地址后删除默认指令。
 	payload["instructions"] = openai.DefaultInstructions
 
 	return payload
@@ -2623,15 +2691,22 @@ func (s *AccountTestService) processOpenAIChatCompletionsStream(c *gin.Context, 
 	reader := bufio.NewReader(body)
 	seenJSON := false
 	seenFinish := false
+	seenText := false
+	complete := func() error {
+		if !seenText {
+			return s.sendErrorAndEnd(c, "Chat Completions test finished without text output")
+		}
+		s.sendEvent(c, TestEvent{Type: "status", Text: "已通过 /v1/chat/completions 验证"})
+		s.sendEvent(c, TestEvent{Type: "test_complete", Success: true})
+		return nil
+	}
 
 	for {
 		line, err := reader.ReadString('\n')
-		if err != nil {
+		if err != nil && (err != io.EOF || len(line) == 0) {
 			if err == io.EOF {
 				if seenFinish {
-					s.sendEvent(c, TestEvent{Type: "status", Text: "已通过 /v1/chat/completions 验证"})
-					s.sendEvent(c, TestEvent{Type: "test_complete", Success: true})
-					return nil
+					return complete()
 				}
 				if seenJSON {
 					return s.sendErrorAndEnd(c, "Chat Completions stream from /v1/chat/completions ended before [DONE]")
@@ -2648,9 +2723,7 @@ func (s *AccountTestService) processOpenAIChatCompletionsStream(c *gin.Context, 
 
 		jsonStr := sseDataPrefix.ReplaceAllString(line, "")
 		if jsonStr == "[DONE]" {
-			s.sendEvent(c, TestEvent{Type: "status", Text: "已通过 /v1/chat/completions 验证"})
-			s.sendEvent(c, TestEvent{Type: "test_complete", Success: true})
-			return nil
+			return complete()
 		}
 
 		var data map[string]any
@@ -2678,11 +2751,13 @@ func (s *AccountTestService) processOpenAIChatCompletionsStream(c *gin.Context, 
 			}
 			if delta, ok := choice["delta"].(map[string]any); ok {
 				if text, ok := delta["content"].(string); ok && text != "" {
+					seenText = seenText || strings.TrimSpace(text) != ""
 					s.sendEvent(c, TestEvent{Type: "content", Text: text})
 				}
 			}
-			if message, ok := choice["message"].(map[string]any); ok {
+			if message, ok := choice["message"].(map[string]any); ok && !seenText {
 				if text, ok := message["content"].(string); ok && text != "" {
+					seenText = strings.TrimSpace(text) != ""
 					s.sendEvent(c, TestEvent{Type: "content", Text: text})
 				}
 			}
@@ -2692,13 +2767,15 @@ func (s *AccountTestService) processOpenAIChatCompletionsStream(c *gin.Context, 
 		}
 	}
 }
-
-// processOpenAIStream processes the SSE stream from OpenAI Responses API
 func (s *AccountTestService) processOpenAIStream(c *gin.Context, body io.Reader) error {
 	reader := bufio.NewReader(body)
+	seenText := false
+	// 兼容只在末帧提供完整文本的中继，避免重复展示流式内容。
+	var doneText, itemText strings.Builder
+
 	for {
 		line, err := reader.ReadString('\n')
-		if err != nil {
+		if err != nil && (err != io.EOF || len(line) == 0) {
 			if err == io.EOF {
 				return s.sendErrorAndEnd(c, "Stream ended before response.completed")
 			}
@@ -2724,11 +2801,41 @@ func (s *AccountTestService) processOpenAIStream(c *gin.Context, body io.Reader)
 
 		switch eventType {
 		case "response.output_text.delta":
-			// OpenAI Responses API uses "delta" field for text content
 			if delta, ok := data["delta"].(string); ok && delta != "" {
+				seenText = seenText || strings.TrimSpace(delta) != ""
 				s.sendEvent(c, TestEvent{Type: "content", Text: delta})
 			}
+		case "response.output_text.done":
+			if text, ok := data["text"].(string); ok && !seenText {
+				_, _ = doneText.WriteString(text)
+			}
+		case "response.output_item.done":
+			if !seenText && doneText.Len() == 0 {
+				_, _ = itemText.WriteString(extractOpenAIResponsesCompletedText(map[string]any{"output": []any{data["item"]}}))
+			}
 		case "response.completed", "response.done":
+			response, _ := data["response"].(map[string]any)
+			switch response["status"] {
+			case "failed", "canceled", "cancelled", "incomplete":
+				return s.sendErrorAndEnd(c, "Responses test ended without a successful completion")
+			}
+
+			if !seenText {
+				text, _ := response["output_text"].(string)
+				if strings.TrimSpace(text) == "" {
+					text = extractOpenAIResponsesCompletedText(response)
+				}
+				if strings.TrimSpace(text) == "" {
+					text = doneText.String()
+				}
+				if strings.TrimSpace(text) == "" {
+					text = itemText.String()
+				}
+				if strings.TrimSpace(text) == "" {
+					return s.sendErrorAndEnd(c, "Responses test finished without text output")
+				}
+				s.sendEvent(c, TestEvent{Type: "content", Text: text})
+			}
 			s.sendEvent(c, TestEvent{Type: "test_complete", Success: true})
 			return nil
 		case "response.failed":

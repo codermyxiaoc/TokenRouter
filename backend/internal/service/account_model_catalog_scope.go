@@ -22,7 +22,7 @@ func accountDeclaresCatalogModel(account *Account, model string) bool {
 		}
 	}
 	mapping := account.GetModelMapping()
-	whitelist, _ := resolveFinalModelWhitelist(account.Platform, account.Credentials, mapping)
+	whitelist, _ := account.finalModelWhitelist(mapping)
 	if len(whitelist) > 0 || len(mapping) == 0 {
 		// 最终白名单和平台能力仍由后续正式支持校验决定，不能在此重复映射。
 		return true

@@ -703,6 +703,55 @@ func normalizeOpenAICompactRequestBody(body []byte) ([]byte, bool, error) {
 	return normalized, true, nil
 }
 
+func isOpenAIPlaceholderToolType(name string) bool {
+	name = strings.TrimSpace(name)
+	return name == "" || strings.EqualFold(name, "none") || strings.EqualFold(name, "null")
+}
+
+// 仅清理顶层工具声明里的显式空占位，保留 tool_choice 的 none 及省略类型的旧版声明。
+func dropOpenAIPlaceholderTools(body []byte) ([]byte, bool, error) {
+	if !bytes.Contains(body, []byte(`"tools"`)) && !JSONMayEscapePlainASCII(body) {
+		return body, false, nil
+	}
+	tools := parseRawJSONView(body).Get("tools")
+	if !tools.IsArray() {
+		return body, false, nil
+	}
+	isPlaceholder := func(tool gjson.Result) bool {
+		if tool.Type == gjson.Null {
+			return true
+		}
+		kind := tool.Get("type")
+		return (kind.Type == gjson.Null && kind.Exists()) ||
+			(kind.Type == gjson.String && isOpenAIPlaceholderToolType(kind.Str))
+	}
+	// 正常载荷无需分配新数组或再次编码。
+	found := false
+	tools.ForEach(func(_, tool gjson.Result) bool {
+		found = isPlaceholder(tool)
+		return !found
+	})
+	if !found {
+		return body, false, nil
+	}
+	kept := make([]byte, 0, len(tools.Raw))
+	kept = append(kept, '[')
+	tools.ForEach(func(_, tool gjson.Result) bool {
+		if !isPlaceholder(tool) {
+			if len(kept) > 1 {
+				kept = append(kept, ',')
+			}
+			kept = append(kept, tool.Raw...)
+		}
+		return true
+	})
+	out, err := sjson.SetRawBytes(body, "tools", append(kept, ']'))
+	if err != nil {
+		return body, false, fmt.Errorf("remove placeholder Responses tools: %w", err)
+	}
+	return out, true, nil
+}
+
 func normalizeOpenAIParallelToolCallsWithoutTools(body []byte, responsesLite bool) ([]byte, bool, error) {
 	if responsesLite {
 		return body, false, nil
@@ -1479,6 +1528,97 @@ func extractOpenAIRequestMetaFromBody(body []byte) (model string, stream bool, p
 	return view.Model, view.Stream, view.PromptCacheKey
 }
 
+func collectOpenAIContentBreakpointEdits(content gjson.Result, edits *[]jsonSpanEdit) error {
+	if !content.IsArray() {
+		return nil
+	}
+	var editErr error
+	content.ForEach(func(_, part gjson.Result) bool {
+		if !part.IsObject() || !part.Get("prompt_cache_breakpoint").Exists() {
+			return true
+		}
+		cleaned, err := sjson.Delete(part.Raw, "prompt_cache_breakpoint")
+		if err != nil {
+			editErr = err
+			return false
+		}
+		edit, ok := newJSONSpanEdit(part, cleaned)
+		if !ok {
+			editErr = fmt.Errorf("locate prompt_cache_breakpoint content part")
+			return false
+		}
+		*edits = append(*edits, edit)
+		return true
+	})
+	return editErr
+}
+
+func stripOpenAIInputFieldsAndContentBreakpoints(body []byte, itemKeys ...string) ([]byte, bool, error) {
+	input := parseRawJSONView(body).Get("input")
+	if !input.IsArray() {
+		return body, false, nil
+	}
+	var edits []jsonSpanEdit
+	var editErr error
+	input.ForEach(func(_, item gjson.Result) bool {
+		if !item.IsObject() {
+			return true
+		}
+		raw := item.Raw
+		itemChanged := false
+		for _, key := range itemKeys {
+			if !item.Get(key).Exists() {
+				continue
+			}
+			var err error
+			raw, err = sjson.Delete(raw, key)
+			if err != nil {
+				editErr = err
+				return false
+			}
+			itemChanged = true
+		}
+		if itemChanged {
+			var innerEdits []jsonSpanEdit
+			if err := collectOpenAIContentBreakpointEdits(gjson.Parse(raw).Get("content"), &innerEdits); err != nil {
+				editErr = err
+				return false
+			}
+			if len(innerEdits) > 0 {
+				next, ok := applyJSONSpanEdits([]byte(raw), innerEdits)
+				if !ok {
+					editErr = fmt.Errorf("apply prompt_cache_breakpoint edits on content")
+					return false
+				}
+				raw = string(next)
+			}
+			edit, ok := newJSONSpanEdit(item, raw)
+			if !ok {
+				editErr = fmt.Errorf("locate input item edit")
+				return false
+			}
+			edits = append(edits, edit)
+			return true
+		}
+		if err := collectOpenAIContentBreakpointEdits(item.Get("content"), &edits); err != nil {
+			editErr = err
+			return false
+		}
+		return true
+	})
+	if editErr != nil {
+		return nil, false, editErr
+	}
+	if len(edits) == 0 {
+		return body, false, nil
+	}
+	out, ok := applyJSONSpanEdits(body, edits)
+	if !ok {
+		return nil, false, fmt.Errorf("apply input field edits")
+	}
+	return out, true, nil
+}
+
 func normalizeOpenAIOAuthResponsesCompatibilityFields(reqBody map[string]any) bool {
 	if reqBody == nil {
 		return false
@@ -1497,8 +1637,12 @@ func normalizeOpenAIOAuthResponsesCompatibilityFields(reqBody map[string]any) bo
 		delete(reqBody, "commands")
 		changed = true
 	}
-	// Codex 在自定义 provider 命名为 OpenAI 时会给 input 项附带内部消息元数据，
-	// ChatGPT 上游会拒绝该字段；只删除 input 项上的字段，不触碰同名的用户内容。
+	// Codex 拒绝显式的 prompt_cache_breakpoint 提示。
+	if _, exists := reqBody["prompt_cache_breakpoint"]; exists {
+		delete(reqBody, "prompt_cache_breakpoint")
+		changed = true
+	}
+	// 自定义提供商名为 OpenAI 时可能带入 Codex 内部消息元数据，需移除以免上游拒绝。
 	input, _ := reqBody["input"].([]any)
 	for _, value := range input {
 		item, ok := value.(map[string]any)
@@ -1508,6 +1652,21 @@ func normalizeOpenAIOAuthResponsesCompatibilityFields(reqBody map[string]any) bo
 		if _, exists := item[openAIOAuthInputInternalMetadataField]; exists {
 			delete(item, openAIOAuthInputInternalMetadataField)
 			changed = true
+		}
+		if _, exists := item["prompt_cache_breakpoint"]; exists {
+			delete(item, "prompt_cache_breakpoint")
+			changed = true
+		}
+		content, _ := item["content"].([]any)
+		for _, partValue := range content {
+			part, ok := partValue.(map[string]any)
+			if !ok {
+				continue
+			}
+			if _, exists := part["prompt_cache_breakpoint"]; exists {
+				delete(part, "prompt_cache_breakpoint")
+				changed = true
+			}
 		}
 	}
 	return changed
@@ -1547,37 +1706,31 @@ func normalizeOpenAIOAuthResponsesCompatibilityBody(body []byte) ([]byte, bool, 
 		normalized = next
 		changed = true
 	}
-	// 只删除 input 项上的内部元数据字段，不触碰同名的用户内容。
-	input := gjson.GetBytes(normalized, "input")
-	if !input.IsArray() {
-		return normalized, changed, nil
-	}
-	hasMetadata := false
-	input.ForEach(func(_, item gjson.Result) bool {
-		hasMetadata = item.IsObject() && item.Get(openAIOAuthInputInternalMetadataField).Exists()
-		return !hasMetadata
-	})
-	if !hasMetadata {
-		return normalized, changed, nil
-	}
-	// 逐项局部清理后一次性重建 input；按 input.N 在整包上删除会让每条消息都复制整段历史。
-	var items []string
-	var normalizeErr error
-	input.ForEach(func(_, item gjson.Result) bool {
-		raw := item.Raw
-		if item.IsObject() && item.Get(openAIOAuthInputInternalMetadataField).Exists() {
-			raw, normalizeErr = sjson.Delete(raw, openAIOAuthInputInternalMetadataField)
-			if normalizeErr != nil {
-				return false
-			}
+	mayEscape := JSONMayEscapePlainASCII(normalized)
+	hasBreakpoint := mayEscape || bytes.Contains(normalized, []byte("prompt_cache_breakpoint"))
+	if hasBreakpoint && parseRawJSONView(normalized).Get("prompt_cache_breakpoint").Exists() {
+		next, err := sjson.DeleteBytes(normalized, "prompt_cache_breakpoint")
+		if err != nil {
+			return body, false, fmt.Errorf("normalize oauth responses delete prompt_cache_breakpoint: %w", err)
 		}
-		items = append(items, raw)
-		return true
-	})
-	if normalizeErr != nil {
-		return body, false, fmt.Errorf("normalize oauth input metadata: %w", normalizeErr)
+		normalized = next
+		changed = true
 	}
-	return replaceOpenAIRawInput(normalized, input, items), true, nil
+	// 只清理输入项上的兼容字段和内容块的缓存断点，用户正文中同名字段保留。
+	if hasBreakpoint || bytes.Contains(normalized, []byte("internal_chat_message_metadata_passthrough")) {
+		next, inputChanged, err := stripOpenAIInputFieldsAndContentBreakpoints(
+			normalized,
+			"internal_chat_message_metadata_passthrough",
+			"prompt_cache_breakpoint",
+		)
+		if err != nil {
+			return body, false, fmt.Errorf("normalize oauth input compatibility fields: %w", err)
+		}
+		if inputChanged {
+			return next, true, nil
+		}
+	}
+	return normalized, changed, nil
 }
 
 func normalizeOpenAIResponsesReasoningMode(body []byte) ([]byte, bool, error) {
@@ -1635,12 +1788,12 @@ func normalizeOpenAIResponseFormatSchemasBody(body []byte) ([]byte, bool, error)
 }
 
 func normalizeOpenAIResponsesWebSocketCompatibilityBody(body []byte, account *Account, responsesLite bool) ([]byte, bool, error) {
-	return normalizeOpenAIResponsesCompatibilityBodyWithOptions(body, account, openAIResponsesCompatibilityOptions{ResponsesLite: responsesLite})
+	return normalizeOpenAIResponsesCompatibilityBodyWithOptions(body, account, openAIResponsesCompatibilityOptions{ResponsesLite: responsesLite, WebSocket: true})
 }
 
 // 显式传入转换配置，保证 HTTP 与 WS 的输出预算规则一致。
 func normalizeOpenAIResponsesWebSocketCompatibilityBodyWithConfig(cfg *config.Config, body []byte, account *Account, responsesLite bool) ([]byte, bool, error) {
-	return normalizeOpenAIResponsesCompatibilityBodyWithOptions(body, account, openAIResponsesCompatibilityOptions{Config: cfg, ResponsesLite: responsesLite})
+	return normalizeOpenAIResponsesCompatibilityBodyWithOptions(body, account, openAIResponsesCompatibilityOptions{Config: cfg, ResponsesLite: responsesLite, WebSocket: true})
 }
 
 type openAIResponsesCompatibilityOptions struct {
@@ -1648,6 +1801,9 @@ type openAIResponsesCompatibilityOptions struct {
 	ResponsesLite bool
 	// Compact 标记压缩端点，其报文不进行搜索历史等请求形态改写。
 	Compact bool
+	// 原生 WebSocket 需保留 additional_tools 的原始标识，否则预热后的会话可能被关闭。
+	// 切到 HTTP 桥后再按 HTTP 转发要求压缩标识。
+	WebSocket bool
 }
 
 func normalizeOpenAIResponsesCompatibilityBodyWithOptions(body []byte, account *Account, opts openAIResponsesCompatibilityOptions) ([]byte, bool, error) {
@@ -1663,13 +1819,20 @@ func normalizeOpenAIResponsesCompatibilityBodyWithOptions(body []byte, account *
 		if err != nil {
 			return body, false, err
 		}
-		// 透传/WS 路径不经过 filterCodexInput，这里局部压缩 UUID 形态的 additional_tools 声明 ID。
-		if next, idsChanged, err := normalizeCodexAdditionalToolsIDsBody(normalized); err != nil {
-			return body, false, err
-		} else if idsChanged {
-			normalized = next
-			changed = true
+		if !opts.WebSocket {
+			if next, idsChanged, err := normalizeCodexAdditionalToolsIDsBody(normalized); err != nil {
+				return body, false, err
+			} else if idsChanged {
+				normalized = next
+				changed = true
+			}
 		}
+	}
+	if next, dropped, err := dropOpenAIPlaceholderTools(normalized); err != nil {
+		return body, false, err
+	} else if dropped {
+		normalized = next
+		changed = true
 	}
 	if next, normalizedReasoningContent, err := normalizeOpenAIResponsesReasoningContentReplay(normalized); err != nil {
 		return body, false, err
@@ -1722,6 +1885,14 @@ func normalizeOpenAIResponsesCompatibilityBodyWithOptions(body []byte, account *
 			}
 			normalized = next
 			changed = true
+		}
+		// 完整请求保留明确输出上限，旧 Compact 和空值按未指定处理。
+		if output := gjson.GetBytes(normalized, "max_output_tokens"); output.Exists() && (opts.Compact || output.Type == gjson.Null) {
+			next, err := sjson.DeleteBytes(normalized, "max_output_tokens")
+			if err != nil {
+				return body, false, err
+			}
+			normalized, changed = next, true
 		}
 		if !opts.Compact {
 			webSearchBody, webSearchChanged, err := ensureOpenAIOAuthWebSearchToolForHistoryBody(normalized, responsesLite)
@@ -1829,6 +2000,14 @@ func normalizeOpenAIPassthroughOAuthBody(body []byte, compact bool) ([]byte, boo
 		}
 		normalized = next
 		changed = true
+	}
+	// 完整请求保留明确输出上限，旧 Compact 和空值按未指定处理。
+	if output := gjson.GetBytes(normalized, "max_output_tokens"); output.Exists() && (compact || output.Type == gjson.Null) {
+		next, err := sjson.DeleteBytes(normalized, "max_output_tokens")
+		if err != nil {
+			return body, false, err
+		}
+		normalized, changed = next, true
 	}
 	if schemaBody, schemaChanged, schemaErr := normalizeOpenAIResponseFormatSchemasBody(normalized); schemaErr != nil {
 		return body, false, schemaErr

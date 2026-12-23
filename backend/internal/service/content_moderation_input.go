@@ -135,6 +135,8 @@ func ExtractContentModerationInput(protocol string, body []byte) ContentModerati
 		}
 	case ContentModerationProtocolGemini:
 		collectGeminiCurrentTurn(gjson.GetBytes(body, "contents"), builder)
+		collectGeminiInteractionInput(gjson.GetBytes(body, "input"), builder)
+		builder.addText(ContentModerationSourceUser, gjson.GetBytes(body, "prompt").String())
 	case ContentModerationProtocolOpenAIImages:
 		builder.addText(ContentModerationSourceUser, gjson.GetBytes(body, "prompt").String())
 		collectContentValue(gjson.GetBytes(body, "images"), ContentModerationSourceUser, builder, false)
@@ -514,4 +516,32 @@ func normalizeModerationImages(images []string) []string {
 
 func normalizeContentModerationText(text string) string {
 	return strings.TrimSpace(text)
+}
+
+// Interactions 输入可以是字符串、内容块或多轮会话，只审核模型最后一次回复后的新增内容。
+func collectGeminiInteractionInput(input gjson.Result, builder *contentModerationInputBuilder) {
+	if input.IsArray() {
+		items := input.Array()
+		start := max(indexAfterLastRole(items, "model"), indexAfterLastRole(items, "assistant"))
+		for _, item := range items[start:] {
+			collectGeminiInteractionInput(item, builder)
+		}
+		return
+	}
+	if input.IsObject() {
+		if role := strings.ToLower(input.Get("role").String()); role != "" && role != "user" && role != "tool" {
+			return
+		}
+		for _, key := range []string{"parts", "content"} {
+			if child := input.Get(key); child.Exists() {
+				collectGeminiInteractionInput(child, builder)
+				return
+			}
+		}
+		if input.Get("type").String() == "image" {
+			builder.addImage(ContentModerationSourceUser, input.Get("uri").String())
+		}
+		addGeminiModerationImage(builder, ContentModerationSourceUser, input)
+	}
+	collectContentValue(input, ContentModerationSourceUser, builder, false)
 }

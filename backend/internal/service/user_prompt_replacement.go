@@ -470,11 +470,17 @@ func applyUserPromptReplacementOpenAIResponses(body []byte, rules []compiledUser
 }
 
 func applyUserPromptReplacementGemini(body []byte, rules []compiledUserPromptReplacementRule, now time.Time) []byte {
-	contents := gjson.GetBytes(body, "contents")
-	if !contents.IsArray() {
-		return body
-	}
 	updated := body
+	root := "contents"
+	// Interactions 的 input 与 Responses 共用文本和 content 块，同时支持原生 parts。
+	if input := gjson.GetBytes(body, "input"); input.Exists() {
+		root = "input"
+		updated = applyUserPromptReplacementOpenAIResponses(body, rules, now)
+	}
+	contents := gjson.GetBytes(updated, root)
+	if !contents.IsArray() {
+		return updated
+	}
 	contents.ForEach(func(contentKey, content gjson.Result) bool {
 		role := content.Get("role").String()
 		if role != "" && role != "user" {
@@ -485,7 +491,7 @@ func applyUserPromptReplacementGemini(body []byte, rules []compiledUserPromptRep
 			return true
 		}
 		parts.ForEach(func(partKey, part gjson.Result) bool {
-			path := "contents." + contentKey.String() + ".parts." + partKey.String() + ".text"
+			path := root + "." + contentKey.String() + ".parts." + partKey.String() + ".text"
 			updated = replaceTextResultAtPath(updated, path, part.Get("text"), rules, now)
 			return true
 		})

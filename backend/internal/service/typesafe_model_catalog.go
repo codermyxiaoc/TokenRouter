@@ -55,7 +55,7 @@ func (r typeSafeModelDeclaration) accepts(account *Account) bool {
 		return false
 	}
 	mapping := account.GetModelMapping()
-	whitelist, _ := resolveFinalModelWhitelist(account.Platform, account.Credentials, mapping)
+	whitelist, _ := account.finalModelWhitelist(mapping)
 	if _, allowed := whitelist[r.name]; allowed {
 		return true
 	}
@@ -85,7 +85,7 @@ func typeSafePublicModelCandidates(accounts []Account, channel *Channel) []strin
 			continue
 		}
 		mapping := account.GetModelMapping()
-		whitelist, _ := resolveFinalModelWhitelist(account.Platform, account.Credentials, mapping)
+		whitelist, _ := account.finalModelWhitelist(mapping)
 		for model := range whitelist {
 			add(model)
 		}

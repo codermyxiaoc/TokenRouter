@@ -20,6 +20,11 @@ func (s *OpenAIGatewayService) recordOpenAIStreamDrainFailure(c *gin.Context, ac
 	if hit, _, _ := detectOpenAICyberPolicy(payload); hit {
 		return
 	}
+	if isOpenAIStreamDeterministicClientError(payload, message) {
+		message = s.markDeterministicResponseError(c, account, payload, message)
+		MarkOpsStreamErrorValue(c, OpsStreamError{ErrType: openAIUpstreamClientErrorFallbackType, Message: message, IntendedStatus: 400, RequestScoped: true})
+		return
+	}
 	kind := "stream_error"
 	if afterOutput {
 		kind = openAIStreamFailedAfterOutputKind

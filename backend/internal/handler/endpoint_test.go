@@ -43,6 +43,7 @@ func TestNormalizeInboundEndpoint(t *testing.T) {
 		{"/v1/videos/extensions", EndpointVideosExtensions},
 		{"/v1/videos/req_123", EndpointVideos},
 		{"/v1beta/models", EndpointGeminiModels},
+		{"/v1beta/interactions", EndpointGeminiInteractions},
 		{"/v1beta/cachedContents", EndpointGeminiCachedContents},
 		{"/v1beta/cachedContents/abc", EndpointGeminiCachedContents},
 
@@ -104,6 +105,7 @@ func TestDeriveUpstreamEndpoint(t *testing.T) {
 
 		// Gemini.
 		{"gemini models", EndpointGeminiModels, "/v1beta/models/gemini:gen", service.PlatformGemini, EndpointGeminiModels},
+		{"gemini interactions", EndpointGeminiInteractions, "/v1beta/interactions", service.PlatformGemini, EndpointGeminiInteractions},
 		{"gemini cache", EndpointGeminiCachedContents, "/v1beta/cachedContents/abc", service.PlatformGemini, EndpointGeminiCachedContents},
 
 		// OpenAI 根 Responses 端点。

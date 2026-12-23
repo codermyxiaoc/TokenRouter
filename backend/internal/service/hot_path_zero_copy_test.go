@@ -242,7 +242,7 @@ func TestDeleteJSONPathIfPresent(t *testing.T) {
 	require.Zero(t, allocs)
 }
 
-// referenceSanitizeBedrockCacheControl is the copying implementation.
+// 保留逐字段删除的旧实现作为对照。
 func referenceSanitizeBedrockCacheControl(body []byte, modelID string) []byte {
 	isClaude45 := isBedrockClaude45OrNewer(modelID)
 	systemArr := gjson.GetBytes(body, "system")
@@ -255,7 +255,7 @@ func referenceSanitizeBedrockCacheControl(body []byte, modelID string) []byte {
 			if !cc.Exists() || !cc.IsObject() {
 				continue
 			}
-			body = deleteCacheControlUnsupportedFields(body, fmt.Sprintf("system.%d.cache_control", i), cc, isClaude45)
+			body = referenceDeleteCacheControlUnsupportedFields(body, fmt.Sprintf("system.%d.cache_control", i), cc, isClaude45)
 		}
 	}
 	messages := gjson.GetBytes(body, "messages")
@@ -278,7 +278,27 @@ func referenceSanitizeBedrockCacheControl(body []byte, modelID string) []byte {
 			if !cc.Exists() || !cc.IsObject() {
 				continue
 			}
-			body = deleteCacheControlUnsupportedFields(body, fmt.Sprintf("messages.%d.content.%d.cache_control", mi, ci), cc, isClaude45)
+			body = referenceDeleteCacheControlUnsupportedFields(body, fmt.Sprintf("messages.%d.content.%d.cache_control", mi, ci), cc, isClaude45)
+		}
+	}
+	return body
+}
+
+func referenceDeleteCacheControlUnsupportedFields(body []byte, basePath string, cc gjson.Result, isClaude45 bool) []byte {
+	if cc.Get("scope").Exists() {
+		body, _ = sjson.DeleteBytes(body, basePath+".scope")
+	}
+	ttl := cc.Get("ttl")
+	if ttl.Exists() {
+		shouldRemove := true
+		if isClaude45 {
+			v := ttl.String()
+			if v == "5m" || v == "1h" {
+				shouldRemove = false
+			}
+		}
+		if shouldRemove {
+			body, _ = sjson.DeleteBytes(body, basePath+".ttl")
 		}
 	}
 	return body

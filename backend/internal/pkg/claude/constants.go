@@ -200,6 +200,18 @@ var DefaultModels = []Model{
 		CreatedAt:   "2026-07-25T00:00:00Z",
 	},
 	{
+		ID:          "claude-opus-5-6",
+		Type:        "model",
+		DisplayName: "Claude Opus 5.6",
+		CreatedAt:   "2026-12-21T00:00:00Z",
+	},
+	{
+		ID:          "claude-sonnet-5-6",
+		Type:        "model",
+		DisplayName: "Claude Sonnet 5.6",
+		CreatedAt:   "2026-12-21T00:00:00Z",
+	},
+	{
 		// 官方使用不带日期的固定 ID，不能沿用 Opus 5 的型号或快照。
 		ID:          "claude-opus-5-5",
 		Type:        "model",

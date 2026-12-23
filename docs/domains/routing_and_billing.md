@@ -167,6 +167,8 @@ Video 用户价卡可配置 `video_image_input_pricing: {"free_images": 5, "pric
 视频 Token 使用独立用量指针：缺少可信 usage 是未能结算，显式可信零 Token 才能算出零视频费用。秒数必须为有限正数，不截断长视频，不从负数或缺省值推断时长。聊天长上下文、服务层级、推理档位和分时倍率不自动应用于视频 Token。渠道矩阵通过 `289_video_token_pricing.sql` 增加 JSONB 列，图片附加费通过 `292_video_image_input_pricing.sql` 增加可空 JSONB；`293_video_fallback_and_token_prepay.sql` 增加可空兜底价及预扣配置，旧行默认关闭。分组价卡沿用已有 JSON 存储，不批量改写旧定价。
 
 <a id="usage_settlement"></a>
+适用模型可单独配置图片 8K 档位 `image_price_8k`，迁移 335 为已有分组保留空值。Gemini Interactions 的图片预算、输出尺寸和结算使用相同档位。展示价格不会为其他账号增加调用权限。已产出图片或视频的用量记录在队列满时同步执行，方舟按输出 Token 结算的完成任务同样适用，写入失败后以独立的短超时释放认领。低余额通知按事务实际扣除的余额判断是否跨越阈值，套餐承担的部分不计入余额扣款。
+
 ## 用量结算
 
 低余额提醒以 API Key ID 与已提交扣款的请求标识组成去重依据。同一笔扣款重放不重复提醒，充值后即使当天再次跌破阈值也会产生新通知。缺少可用扣款标识时沿用按 UTC 日期去重的兼容路径。

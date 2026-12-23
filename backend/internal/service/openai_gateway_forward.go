@@ -182,6 +182,14 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		}
 	}
 
+	// 只去除显式的空工具占位，保留 tool_choice=none 和历史工具定义。
+	if account.IsOpenAI() {
+		cleaned, _, cleanErr := dropOpenAIPlaceholderTools(body)
+		if cleanErr != nil {
+			return nil, cleanErr
+		}
+		body = cleaned
+	}
 	nativeCNResponses := account.UsesNativeCNResponses()
 	nativeDeepSeekResponses := account.Platform == PlatformDeepseek && nativeCNResponses
 	if nativeDeepSeekResponses && account.Type == AccountTypeAPIKey && !compactPath &&
@@ -431,7 +439,10 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			upstreamModel = compactModel
 		}
 	}
-	if requestView.InstructionsEmpty && account.UsesOpenAICodexProtocol() && !compatMessagesBridge && !nativeCNResponses {
+	// 多次应用补丁和后续 OAuth 转换需沿用同一判断。
+	synthesize := requestView.InstructionsEmpty && account.UsesOpenAICodexProtocol() && !compatMessagesBridge && !nativeCNResponses
+	cacheableDefault := synthesize && account.IsCodexLatestInstructionsEnabled() && !isCompactRequest && usesCacheableCodexDeveloperPrefix(upstreamModel)
+	if synthesize && !cacheableDefault {
 		markPatchSet("instructions", codexSynthInstructions(requestedModel, upstreamModel, account.IsCodexLatestInstructionsEnabled()))
 	}
 	if billingModel != requestedModel {
@@ -446,6 +457,15 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Compact model mapping applied: %s -> %s (account: %s, isCodexCLI: %v)", requestedModel, upstreamModel, account.Name, isCodexCLI)
 		} else {
 			logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Upstream model resolved: %s -> %s (account: %s, type: %s, isCodexCLI: %v)", billingModel, upstreamModel, account.Name, account.Type, isCodexCLI)
+		}
+	}
+	if cacheableDefault {
+		decoded, decodeErr := ensureReqBody()
+		if decodeErr != nil {
+			return nil, decodeErr
+		}
+		if applyCacheableCodexDefault(decoded, upstreamModel) {
+			markDecodedModified()
 		}
 	}
 	if requestView.TextFormatType == "json_schema" || requestView.ResponseFormatType == "json_schema" {
@@ -561,6 +581,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				IsCodexCLI:                          isCodexCLI,
 				IsCompact:                           isCompactRequest,
 				UseLatestInstructions:               account.IsCodexLatestInstructionsEnabled(),
+				SkipDefaultInstructions:             cacheableDefault,
 				OmitPromotedSystemMessagesFromInput: omitPromotedSystemMessages,
 				ResponsesLite:                       responsesLite,
 			})
@@ -577,6 +598,13 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		// 带真实 device_id 时补齐 client_metadata 安装标识，与真实 Codex 对齐（compact 形态不同，跳过）。
 		if !isCompactRequest && applyCodexClientMetadata(decoded, account) {
 			markDecodedModified()
+		}
+		// 先补齐缓存键再按凭据隔离，让请求体和会话头使用与显式缓存键一致的种子。
+		if _, provided := decoded["prompt_cache_key"]; !provided && !compatMessagesBridge && account.IsOpenAIOAuth() {
+			if key := responsesHeaderPromptCacheKey(c, apiKeyID); key != "" {
+				decoded["prompt_cache_key"] = key
+				markDecodedModified()
+			}
 		}
 		if currentClientPromptCacheKey, ok := decoded["prompt_cache_key"].(string); ok {
 			clientPromptCacheKey = currentClientPromptCacheKey
@@ -628,6 +656,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 
 	if !isCodexCLI {
 		maxOutputTokens := requestView.MaxOutputTokens
+		hasEffectiveMaxOutputTokens := maxOutputTokens.Exists() && maxOutputTokens.Type != gjson.Null
 		if maxOutputTokens.Exists() {
 			switch account.Platform {
 			case PlatformOpenAI, PlatformDeepseek, PlatformMiniMax, PlatformOpenCodeGo, PlatformCommandCode:
@@ -638,14 +667,18 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 					return nil, decodeErr
 				}
 				delete(decoded, "max_output_tokens")
-				if _, hasMaxTokens := decoded["max_tokens"]; !hasMaxTokens {
-					decoded["max_tokens"] = maxOutputTokens.Value()
+				if hasEffectiveMaxOutputTokens {
+					if _, hasMaxTokens := decoded["max_tokens"]; !hasMaxTokens {
+						decoded["max_tokens"] = maxOutputTokens.Value()
+					}
 				}
 				markDecodedModified()
 			case PlatformGemini:
 				markPatchDelete("max_output_tokens")
 			default:
-				markPatchDelete("max_output_tokens")
+				if !account.UsesOpenAICodexProtocol() {
+					markPatchDelete("max_output_tokens")
+				}
 			}
 		}
 		// /v1/responses 的规范输出上限字段是 max_output_tokens；部分客户端仍按
@@ -654,7 +687,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		// 反向转换已在上方 switch 中处理。
 		if account.Platform == PlatformOpenAI {
 			if maxTokens := requestView.MaxTokens; maxTokens.Exists() {
-				if !maxOutputTokens.Exists() {
+				if !hasEffectiveMaxOutputTokens && !isCompactRequest && maxTokens.Type != gjson.Null {
 					markPatchSet("max_output_tokens", maxTokens.Value())
 				}
 				markPatchDelete("max_tokens")
@@ -1600,4 +1633,17 @@ func (s *OpenAIGatewayService) overrideBrowserUserAgent(ctx context.Context, acc
 		}
 	}
 	req.Header.Set("user-agent", codexUA)
+}
+
+// 仅从显式会话头读取缓存标识，避免从消息内容或单次请求编号推导。
+func responsesHeaderPromptCacheKey(c *gin.Context, apiKeyID int64) string {
+	if apiKeyID <= 0 || GetOpenAIClientTransport(c) != OpenAIClientTransportHTTP || c.Request == nil || c.Request.URL == nil ||
+		!strings.HasSuffix(strings.TrimRight(c.Request.URL.Path, "/"), "/responses") {
+		return ""
+	}
+	session := sanitizeSessionID(explicitOpenAIHeaderSessionID(c))
+	if session == "" {
+		return ""
+	}
+	return deriveStableUUIDv4(fmt.Sprintf("sub2api:responses-cache:v1:%d:%s", apiKeyID, session))
 }

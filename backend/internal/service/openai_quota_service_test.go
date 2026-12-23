@@ -227,3 +227,46 @@ func TestOpenAIQuotaServiceRejectsUnsupportedAccount(t *testing.T) {
 	require.Equal(t, "OPENAI_QUOTA_UNSUPPORTED_ACCOUNT", infraerrors.Reason(err))
 	require.False(t, strings.Contains(err.Error(), "sk-test"))
 }
+
+// 只在主动刷新且上游明确吊销凭据时尝试更新账号。旧凭据不能覆盖刷新后的状态。
+type quotaRevokedRepo struct {
+	AccountRepository
+	calls   int
+	updated bool
+}
+
+func (r *quotaRevokedRepo) SetOpenAIOAuthErrorIfCredentialsUnchanged(_ context.Context, id int64, creds map[string]any, _ *int64, _ string) (bool, error) {
+	r.calls++
+	return r.updated && id == 42 && creds["access_token"] == "oauth-token", nil
+}
+
+func TestOpenAIQuotaRevokedRefreshOnly(t *testing.T) {
+	for _, tc := range []struct {
+		name, code       string
+		refresh, updated bool
+		calls            int
+		marked           string
+	}{
+		{"query", "token_revoked", false, true, 0, ""},
+		{"generic", "unauthorized", true, true, 0, ""},
+		{"stale", "token_invalidated", true, false, 1, ""},
+		{"revoked", "token_revoked", true, true, 1, "42"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			account := &Account{ID: 42, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Credentials: map[string]any{"access_token": "oauth-token", "chatgpt_account_id": "chatgpt-acc"}}
+			resp := codexInviteResetJSONResponse(`{"error":{"code":"` + tc.code + `","message":"invalid oauth token"}}`)
+			resp.StatusCode = http.StatusUnauthorized
+			svc := NewOpenAIQuotaService(codexInviteResetAdminServiceStub{account: account}, &codexInviteResetHTTPUpstreamStub{responses: []*http.Response{resp}}, nil, nil, nil)
+			repo := &quotaRevokedRepo{updated: tc.updated}
+			svc.accountRepo = repo
+			call := svc.QueryUsage
+			if tc.refresh {
+				call = svc.RefreshUsage
+			}
+			_, err := call(t.Context(), 42)
+			require.Error(t, err)
+			require.Equal(t, tc.calls, repo.calls)
+			require.Equal(t, tc.marked, infraerrors.FromError(err).Metadata["account_error_id"])
+		})
+	}
+}

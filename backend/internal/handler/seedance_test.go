@@ -219,7 +219,7 @@ func TestSeedanceBillingCannotBeDroppedByFullUsageQueue(t *testing.T) {
 	})
 	h.submitMediaUsageRecordTask(nil, &service.OpenAIForwardResult{ResponseID: "grok-task", VideoCount: 1}, func(context.Context) { ordinaryBilled.Store(true) })
 	require.True(t, seedanceBilled.Load(), "方舟任务已领取计费权，队列满时必须同步结算")
-	require.False(t, ordinaryBilled.Load(), "已有 Grok 媒体维持原本队列策略")
+	require.True(t, ordinaryBilled.Load(), "已产生用量的 Grok 视频在队列满时也必须同步结算")
 }
 
 // seedanceCancelWriter 模拟客户端刚读完成功响应就关闭请求连接。

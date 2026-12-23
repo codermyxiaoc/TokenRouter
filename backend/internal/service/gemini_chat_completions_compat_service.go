@@ -794,6 +794,7 @@ func (s *GeminiMessagesCompatService) handleOpenAICompatStreamingResponseFromGem
 	ccState.IncludeUsage = includeUsage
 	clientToolRestorer := apicompat.NewResponsesClientToolStreamRestorer(clientToolMapping)
 
+	var counters geminiUsageCounters
 	var usage ClaudeUsage
 	var firstTokenMs *int
 	firstChunk := true
@@ -943,7 +944,7 @@ func (s *GeminiMessagesCompatService) handleOpenAICompatStreamingResponseFromGem
 						if fr := extractGeminiFinishReason(geminiResp); fr != "" {
 							finishReason = fr
 						}
-						if u := extractGeminiUsage(rawBytes); u != nil {
+						if u := counters.observe(rawBytes); u != nil {
 							usage = *u
 						}
 

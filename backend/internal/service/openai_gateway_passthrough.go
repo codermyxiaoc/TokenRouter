@@ -291,8 +291,11 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 	for {
 		actualModel := strings.TrimSpace(gjson.GetBytes(body, "model").String())
 		if actualModel == "" {
-			actualModel = reqModel
+			actualModel = strings.TrimSpace(reqModel)
 		}
+		// 每次尝试按最终出站报文记录模型并重新观察响应，不能继承上一次失败的声明。
+		upstreamPassthroughModel = actualModel
+		beginUpstreamResponseModelObservation(c)
 		SetOpsUpstreamModel(c, actualModel)
 		upstreamCtx, releaseUpstreamCtx := DetachImageAttemptContext(ctx)
 		if ImageAttemptHasPolicy(ctx) {
@@ -343,7 +346,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 				s.appendOpenAICompactFallbackRetryOps(c, account, resp, probeBody, upstreamMsg, true)
 				fromModel := strings.TrimSpace(gjson.GetBytes(body, "model").String())
 				body = retryBody
-				upstreamPassthroughModel = fallbackModel
+
 				compactModelFallbackRetried = true
 				SetOpsUpstreamModel(c, fallbackModel)
 				logger.LegacyPrintf(
@@ -385,11 +388,11 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 					_ = resp.Body.Close()
 					return nil, handleErr
 				}
-				if retryBody, fallbackModel, retry := s.applyOpenAIPassthroughCompactFallbackFromSignal(
+				if retryBody, _, retry := s.applyOpenAIPassthroughCompactFallbackFromSignal(
 					c, account, requestedModel, body, handleErr, compactModelFallbackRetried, resp,
 				); retry {
 					body = retryBody
-					upstreamPassthroughModel = fallbackModel
+
 					compactModelFallbackRetried = true
 					continue
 				}
@@ -421,11 +424,11 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 					_ = resp.Body.Close()
 					return nil, handleErr
 				}
-				if retryBody, fallbackModel, retry := s.applyOpenAIPassthroughCompactFallbackFromSignal(
+				if retryBody, _, retry := s.applyOpenAIPassthroughCompactFallbackFromSignal(
 					c, account, requestedModel, body, handleErr, compactModelFallbackRetried, resp,
 				); retry {
 					body = retryBody
-					upstreamPassthroughModel = fallbackModel
+
 					compactModelFallbackRetried = true
 					continue
 				}
@@ -1050,6 +1053,7 @@ func (s *OpenAIGatewayService) handleErrorResponsePassthrough(
 	// cyber_policy 仍按原始 body 打内部标记，供 handler 事后写风控/邮件；面向客户端的
 	// 错误体在下方统一重建。cyber 是上游网络安全策略拦截，不冷却账号，
 	// 故下方跳过 handleOpenAIAccountUpstreamError（避免自定义 temp-unschedulable 规则误冷却）。
+	observeOpenAISafety(c, resp.StatusCode, body)
 	cyberHit, cyberCode, cyberMsg := detectOpenAICyberPolicy(body)
 	if cyberHit {
 		MarkOpsCyberPolicy(c, CyberPolicyMark{
@@ -1630,6 +1634,44 @@ func sanitizeOpenAICapacityShedErrorCodeForClient(payload []byte) ([]byte, bool)
 	return updated, changed
 }
 
+// 只从响应的明确错误字段推导状态，不检查正常输出正文。
+var openAIStreamErrorStatusPaths = []string{
+	"response.error.status_code",
+	"response.error.status",
+	"error.status_code",
+	"error.status",
+	"status_code",
+	"status",
+}
+
+func openAICapacityShedRuleBody(payload []byte) []byte {
+	if !gjson.ValidBytes(payload) {
+		return payload
+	}
+	errorFields := gjson.GetBytes(payload, "response.error")
+	if !errorFields.IsObject() {
+		errorFields = gjson.GetBytes(payload, "error")
+	}
+	var errorValue any
+	if errorFields.IsObject() {
+		errorValue = json.RawMessage(errorFields.Raw)
+	} else {
+		// 部分兼容上游将错误字段直接放在顶层。
+		flat := make(map[string]json.RawMessage)
+		for _, key := range []string{"code", "type", "message", "param", "headers"} {
+			if value := gjson.GetBytes(payload, key); value.Exists() {
+				flat[key] = json.RawMessage(value.Raw)
+			}
+		}
+		errorValue = flat
+	}
+	body, err := marshalOpenAIUpstreamJSON(gin.H{"error": errorValue})
+	if err != nil {
+		return nil
+	}
+	return body
+}
+
 func openAIStreamFailedEventSemanticStatus(payload []byte, message string) int {
 	if isOpenAIContextWindowError(message, payload) {
 		return http.StatusBadRequest
@@ -1838,6 +1880,9 @@ func ApplyOpenAIStreamFailedFrameRule(c *gin.Context, failoverErr *UpstreamFailo
 }
 
 func openAIStreamFailedEventShouldFailover(payload []byte, message string) bool {
+	if isOpenAIStreamDeterministicClientError(payload, message) {
+		return false
+	}
 	if hit, _, _ := detectOpenAICyberPolicy(payload); hit {
 		return false
 	}
@@ -1895,6 +1940,9 @@ func openAIStreamFailedEventShouldFailover(payload []byte, message string) bool 
 // openAIStreamErrorEventShouldFailover 只处理尚未写出语义内容的裸 error 事件。
 // response.failed 仍由统一账号策略处理，避免重复记录或重复切号。
 func openAIStreamErrorEventShouldFailover(payload []byte, message string) bool {
+	if isOpenAIStreamDeterministicClientError(payload, message) {
+		return false
+	}
 	if hit, _, _ := detectOpenAICyberPolicy(payload); hit {
 		return false
 	}
@@ -1930,21 +1978,24 @@ func (s *OpenAIGatewayService) handleOpenAIStreamTerminalAccountSideEffects(
 	canonicalModel ...string,
 ) (int, bool) {
 	statusCode := openAIStreamFailureStatus(payload, message)
+	if isOpenAIStreamDeterministicClientError(payload, message) {
+		return http.StatusBadRequest, false
+	}
+	ctx := context.Background()
+	if c != nil && c.Request != nil {
+		ctx = c.Request.Context()
+	}
+	model := firstNonEmpty(canonicalModel...)
+	if model == "" {
+		model = firstNonEmpty(gjson.GetBytes(payload, "model").String(), gjson.GetBytes(payload, "response.model").String())
+	}
 	switch statusCode {
 	case http.StatusForbidden:
 		if !openAIStream403AccountFailure(payload, message) {
-			return statusCode, false
+			return statusCode, s.applyOpenAIStreamFailureTempUnschedRules(ctx, account, statusCode, payload, model)
 		}
 		fallthrough
 	case http.StatusUnauthorized, http.StatusTooManyRequests, 529:
-		ctx := context.Background()
-		if c != nil && c.Request != nil {
-			ctx = c.Request.Context()
-		}
-		model := firstNonEmpty(canonicalModel...)
-		if model == "" {
-			model = firstNonEmpty(gjson.GetBytes(payload, "model").String(), gjson.GetBytes(payload, "response.model").String())
-		}
 		accountHeaders := headers
 		if statusCode == http.StatusTooManyRequests {
 			// 普通模型的流式 429 不能继承外层 HTTP 200 的全局 quota 快照；
@@ -1959,14 +2010,40 @@ func (s *OpenAIGatewayService) handleOpenAIStreamTerminalAccountSideEffects(
 		customMatched := account != nil && account.IsCustomErrorCodesEnabled() && account.ShouldHandleErrorCode(statusCode)
 		poolRetryable := account != nil && account.IsPoolMode() && account.IsPoolModeRetryableStatus(statusCode)
 		if customMatched || poolRetryable {
-			ctx := context.Background()
-			if c != nil && c.Request != nil {
-				ctx = c.Request.Context()
-			}
-			return statusCode, s.handleOpenAIAccountUpstreamError(ctx, account, statusCode, headers, payload, firstNonEmpty(canonicalModel...))
+			return statusCode, s.handleOpenAIAccountUpstreamError(ctx, account, statusCode, headers, openAICapacityShedRuleBody(payload), model)
 		}
-		return statusCode, false
+		return statusCode, s.applyOpenAIStreamFailureTempUnschedRules(ctx, account, statusCode, payload, model)
 	}
+}
+
+// 未命中内置账号策略时，显式临时停调规则只匹配上游错误字段。
+func openAIStreamUpstreamErrorStatus(payload []byte) int {
+	for _, path := range openAIStreamErrorStatusPaths {
+		if status := int(gjson.GetBytes(payload, path).Int()); status >= 400 && status <= 599 {
+			return status
+		}
+	}
+	return 0
+}
+
+// 处理默认策略没有停调的流内失败，尊重显式临时停调规则及自定义错误码。
+// 优先使用事件中的实际状态码，仅匹配错误字段，避免输出或指令误触发规则。
+func (s *OpenAIGatewayService) applyOpenAIStreamFailureTempUnschedRules(ctx context.Context, account *Account, mappedStatus int, payload []byte, model string) bool {
+	if s == nil || s.rateLimitService == nil || account == nil || !account.IsTempUnschedulableEnabled() {
+		return false
+	}
+	statusCode := openAIStreamUpstreamErrorStatus(payload)
+	if statusCode == 0 {
+		statusCode = mappedStatus
+	}
+	ruleBody := openAICapacityShedRuleBody(payload)
+	if !account.ShouldHandleErrorCode(statusCode) || !tempUnschedRulesApply(account, statusCode, ruleBody, model) {
+		return false
+	}
+	stateCtx, cancel := openAIAccountStateContext(ctx)
+	defer cancel()
+	stateCtx = withTempUnschedulableModel(stateCtx, []string{model})
+	return s.rateLimitService.tryTempUnschedulable(stateCtx, account, statusCode, ruleBody, model)
 }
 
 // openAIStreamFailedEventRetryableOnSameAccount 兼容旧调用点和带策略决策的测试入口。
@@ -2016,11 +2093,14 @@ func (s *OpenAIGatewayService) applyOpenAIStreamFailedAccountPolicy(
 	payload []byte,
 	message string,
 ) (int, UpstreamErrorDecision) {
+	if isOpenAIStreamDeterministicClientError(payload, message) {
+		return http.StatusBadRequest, UpstreamErrorDecision{Policy: ErrorPolicyNone}
+	}
 	status := openAIStreamFailedEventSemanticStatus(payload, message)
 	if status < http.StatusBadRequest {
 		status = http.StatusBadGateway
 	}
-	return status, s.applyOpenAIAccountStreamRateLimitError(ctx, account, status, headers, payload, model)
+	return status, s.applyOpenAIAccountStreamRateLimitError(ctx, account, status, headers, openAICapacityShedRuleBody(payload), model)
 }
 
 // 区分已输出后的流失败与仍可重放的上游错误。
@@ -2040,6 +2120,11 @@ func (s *OpenAIGatewayService) recordOpenAIStreamUpstreamError(
 		message = "OpenAI upstream response failed"
 	}
 	statusCode := openAIStreamFailureStatus(payload, message)
+	if kind != "stream_error_recovered" && isOpenAIStreamDeterministicClientError(payload, message) {
+		// 保留透传命中的审计事件，但按请求归因且不附带可能含敏感参数的原始载荷。
+		message = s.markDeterministicResponseError(c, account, payload, message)
+		statusCode, payload = http.StatusBadRequest, nil
+	}
 	detail := ""
 	if len(payload) > 0 && s != nil && s.cfg != nil && s.cfg.Gateway.LogUpstreamErrorBody {
 		maxBytes := s.cfg.Gateway.LogUpstreamErrorBodyMaxBytes

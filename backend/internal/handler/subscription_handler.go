@@ -116,11 +116,7 @@ func (h *SubscriptionHandler) GetProgress(c *gin.Context) {
 	result := make([]SubscriptionProgressInfo, 0, len(subscriptions))
 	for i := range subscriptions {
 		sub := &subscriptions[i]
-		progress, err := h.subscriptionService.GetSubscriptionProgress(c.Request.Context(), sub.ID)
-		if err != nil {
-			// Skip subscriptions with errors
-			continue
-		}
+		progress := h.subscriptionService.ProgressForSubscription(sub)
 		result = append(result, SubscriptionProgressInfo{
 			Subscription: dto.UserSubscriptionFromService(sub).Localized(c.GetHeader("Accept-Language")),
 			Progress:     progress,

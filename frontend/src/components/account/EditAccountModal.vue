@@ -4550,7 +4550,9 @@ const syncFormFromAccount = (newAccount: Account | null) => {
 
     // 统一从 model_mapping 恢复白名单与映射两个视图，避免配置映射后把白名单误判为空。
     const existingMappings = credentials.model_mapping as Record<string, string> | undefined
-    hydrateModelRestrictionFromMapping(existingMappings, credentials.model_whitelist)
+    const legacyModels = newAccount.platform === 'typesafe' && !Object.keys(existingMappings ?? {}).length &&
+      !('model_whitelist' in credentials) ? newAccount.extra?.allowed_models : undefined
+    hydrateModelRestrictionFromMapping(existingMappings, credentials.model_whitelist ?? legacyModels)
 
     // Load pool mode
     poolModeEnabled.value = credentials.pool_mode === true
@@ -6142,6 +6144,12 @@ const handleSubmit = async () => {
       }
     }
 
+    // 保存后统一使用凭据中的模型限制，避免清空后旧清单重新生效。
+    if (props.account.platform === 'typesafe' && props.account.extra?.allowed_models !== undefined && updatePayload.credentials) {
+      const extra: Record<string, unknown> = { ...(updatePayload.extra ?? props.account.extra) }
+      delete extra.allowed_models
+      updatePayload.extra = extra
+    }
     // 倍率开关只通过顶层显式增量提交，不能回传弹窗打开时的旧开关或服务端快照。
     if (updatePayload.extra) {
       const newExtra = { ...(updatePayload.extra as Record<string, unknown>) }

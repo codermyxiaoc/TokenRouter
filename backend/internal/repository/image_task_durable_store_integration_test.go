@@ -373,8 +373,8 @@ func TestDurableImageTaskIntegrationRedisTimeoutDoesNotBlockSavedResult(t *testi
 	s, task, _ := durableImageFixture(t)
 	ctx := context.Background()
 	require.NoError(t, s.Save(ctx, task, 24*time.Hour))
-	// 只暂停此测试容器的 Redis，生产客户端和数据库均不参与。
-	require.NoError(t, integrationRedis.Do(ctx, "CLIENT", "PAUSE", 2500, "ALL").Err())
+	// 只暂停此测试实例的 Redis。省略默认的 ALL 模式，以兼容 Redis 6.0 的双参数命令。
+	require.NoError(t, integrationRedis.Do(ctx, "CLIENT", "PAUSE", 2500).Err())
 	started := time.Now()
 	require.NoError(t, s.Save(ctx, completeDurableImage(task), 24*time.Hour))
 	require.Less(t, time.Since(started), 2*time.Second, "数据库已成功时缓存超时不得阻塞整个完成流程")
@@ -529,6 +529,7 @@ func TestDurableImageTaskIntegrationPendingDeliveryRecoveredByLedger(t *testing.
 			s, task, _ := durableImageFixture(t)
 			ctx := context.Background()
 			task.ID += fmt.Sprintf("_%v", charged)
+			task.ResultTTLSeconds = 7200
 			requestID := "client:pending-" + task.ID
 			task.LeaseExpiresAt = time.Now().Add(-time.Minute).Unix()
 			task.PendingResult = json.RawMessage(`{"data":[{"url":"https://images.example.test/pending.png"}]}`)
@@ -542,6 +543,7 @@ func TestDurableImageTaskIntegrationPendingDeliveryRecoveredByLedger(t *testing.
 			require.NoError(t, recreated.Maintain(ctx, time.Now()))
 			got, err := recreated.Get(ctx, task.ID)
 			require.NoError(t, err)
+			require.Equal(t, int64(7200), got.ExpiresAt-*got.CompletedAt)
 			stored, projected := durableImageStatuses(t, task.ID)
 			if charged {
 				require.Empty(t, got.PendingResult, "已交付后不再保留待交付副本")
@@ -566,6 +568,7 @@ func TestDurableImageTaskIntegrationPendingDeliveryRecoveredByLedger(t *testing.
 func TestDurableImageTaskIntegrationLateCaptureAfterInterruption(t *testing.T) {
 	s, task, rdb := durableImageFixture(t)
 	ctx := context.Background()
+	task.ResultTTLSeconds = 1800
 	requestID := "client:late-" + task.ID
 	task.LeaseExpiresAt = time.Now().Add(-time.Minute).Unix()
 	task.PendingResult = json.RawMessage(`{"data":[{"url":"https://images.example.test/late.png"}]}`)
@@ -596,6 +599,7 @@ func TestDurableImageTaskIntegrationLateCaptureAfterInterruption(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "completed", got.Status)
 	require.Equal(t, 200, got.HTTPStatus)
+	require.Equal(t, int64(1800), got.ExpiresAt-*got.CompletedAt)
 	require.JSONEq(t, `{"data":[{"url":"https://images.example.test/late.png"}]}`, string(got.Result))
 	require.Empty(t, got.PendingResult)
 	stored, projected := durableImageStatuses(t, task.ID)

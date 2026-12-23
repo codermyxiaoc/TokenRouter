@@ -173,7 +173,7 @@
         <div class="text-xs text-gray-400">-</div>
       </div>
       <!-- 保持重置组件挂载，刷新用量时不丢失已消费次数的成功或告警提示。 -->
-      <OpenAIQuotaResetCell :account="account" class="mt-1" @quota-reset="handleOpenAIQuotaReset">
+      <OpenAIQuotaResetCell :account="account" class="mt-1" @quota-reset="handleOpenAIQuotaReset" @account-error="emit('account-error', $event)">
         <template #pre-actions>
           <button
             type="button"
@@ -868,6 +868,7 @@ const props = withDefaults(
 
 const emit = defineEmits<{
   'account-updated': [account: Account]
+  'account-error': [failure: { id: number; message: string }]
 }>()
 
 const { t } = useI18n()

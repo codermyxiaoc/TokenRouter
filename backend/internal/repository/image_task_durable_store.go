@@ -17,7 +17,6 @@ import (
 const (
 	imageTaskDurableBatch       = 100
 	imageTaskLegacyBudget       = 32 * time.Minute
-	imageTaskResultTTL          = 24 * time.Hour
 	imageTaskRecordLimit        = (1 << 20) + (16 << 10)
 	imageTaskPrimaryBudget      = 3 * time.Second
 	imageTaskCacheBudget        = time.Second
@@ -471,7 +470,7 @@ func (s *durableImageTaskStore) savePostgres(ctx context.Context, next *service.
 			// 与晚到补交同一规则，此时出现的扣费按任务 ID 走人工核对。
 			expired := current.ExpiresAt <= now.Unix()
 			if !expired {
-				chosen.ExpiresAt = now.Add(imageTaskResultTTL).Unix()
+				chosen.ExpiresAt = now.Add(chosen.ResultTTL()).Unix()
 			}
 			// 执行者已落库待交付结果：账本确认已扣费就交付该结果，否则说明扣费未发生，按中断处理。
 			charged := false
@@ -564,7 +563,7 @@ func (s *durableImageTaskStore) deliverLateCapturedResult(ctx context.Context, t
 	next.Result, next.Error = task.PendingResult, nil
 	next.PendingResult, next.PendingHTTPStatus = nil, 0
 	next.CompletedAt = &completed
-	next.ExpiresAt = now.Add(imageTaskResultTTL).Unix()
+	next.ExpiresAt = now.Add(next.ResultTTL()).Unix()
 	stored, err := s.savePostgres(ctx, &next, false, now)
 	if err != nil {
 		return false, err

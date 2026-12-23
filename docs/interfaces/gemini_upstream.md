@@ -31,11 +31,17 @@ Code Assist/Google One 需要有效 project；AI Studio 的 project 可选并使
 <a id="gemini_protocol_dispatch"></a>
 ## 协议分派
 
-Claude Messages 转 Gemini 时，按前一轮工具调用 ID 排列能一一匹配的并行结果，`is_error` 结果写入 `functionResponse.response.error`。Gemini 3 及以上型号可在对应的 `functionResponse.parts` 中接收图片。旧型号的图片和所有型号的 base64 PDF 等非图片文档都在函数响应之外作为独立 `inlineData` 发送，文本型文档并入工具结果文字。最后一轮中排在末个工具结果之后的文本和媒体另起一条用户消息，避免上游拒收。
+Claude Messages 转 Gemini 时，先移除系统提示开头符合格式的 Anthropic 计费元数据行，再按前一轮工具调用 ID 排列能一一匹配的并行结果，`is_error` 结果写入 `functionResponse.response.error`。Gemini 3 及以上型号可在对应的 `functionResponse.parts` 中接收图片。旧型号的图片和所有型号的 base64 PDF 等非图片文档都在函数响应之外作为独立 `inlineData` 发送，文本型文档并入工具结果文字。最后一轮中排在末个工具结果之后的文本和媒体另起一条用户消息，避免上游拒收。
 
 Vertex 账号的 Messages 响应复用 Antigravity 渲染器，流式和非流式均保留思考摘要、工具签名和缓存读取用量。思考块签名回给客户端时带 `vertex-thought-v1:` 前缀。Messages 回放只接受带该标记的历史思考签名并去掉前缀，普通文本附带的签名不额外生成思考块，工具调用本身的签名仍优先。安全拦截映射为 `refusal`，无可交付内容的畸形函数调用等异常按错误结束。非 Vertex 账号仍使用 Gemini 自身的 Messages 响应转换。
 
 Gemini、Antigravity 及混合分组的原生与 Messages/Chat/Responses 兼容入口统一执行 `allow_image_generation`，识别请求的图片响应模态及映射后的图片型号，关闭时返回客户端协议形状的 400 并在上游调用前拒绝。已绑定缓存或智能/复合 Key 仍按实际选组检查，不能借模型别名绕过。同步保留 fork 现有分组默认值及管理员已保存值，不采用上游 246 将所有 Gemini/Antigravity 分组重新开启的回填；需要图片能力时由管理员显式开启。
+
+Gemini 分组的 `POST /v1beta/interactions` 复用原生生成协议开关、内容审核、用户与账号并发、图片权限及结算。请求体用 `model` 指定模型，可带 `models/` 前缀，`input` 支持文本、内容块和多轮会话，`stream: true` 返回 SSE。支持 AI Studio API Key、不带项目编号的 OAuth 及 Vertex 账号，排除带项目编号的 Code Assist OAuth 与 Antigravity 账号。此入口仅支持当次请求可结算的模型调用，不接受 `agent`、后台异步任务或显式缓存资源。
+
+成功交互返回的 ID 仅在当前 API Key 和分组内绑定原账号。传入 `previous_interaction_id` 时绑定缺失或过期返回 404，账号不可用时返回 503，不跨账号重放历史。该绑定只记录路由，独立于 Responses 的历史保存机制。
+
+Nano Banana 3 支持 `1K/2K/4K/8K` 图片计价，分组可配置 `image_price_8k`。生成请求通过 `image_config` 或 Interactions 的 `response_format` 指定尺寸。真实图片产出按张计费时排除思考草稿，SVG 和同张预览不重复收费，流式增量与最终快照避免重复统计。失败或仅返回文本时，不因模型名称推断成功生图。
 
 Gemini SDK/CLI 使用 `/v1beta/models`、`/v1beta/models/{model}` 和 `{model}:{action}` 形状，保持 Google 请求、流和错误语义。Anthropic Messages、Count Tokens、OpenAI Responses 与 Chat Completions 入口则先归一化，再由 Gemini 兼容服务转换为上游请求，响应恢复为原客户端协议。
 
@@ -55,7 +61,7 @@ Antigravity 专用 `/antigravity/v1beta/*` 强制选择 Antigravity 账号，其
 
 ## 模型与会话
 
-可请求模型由分组、渠道和账号能力共同解析。客户端模型依次经过 Key 重定向、渠道映射和账号映射；Vertex 或 AI Studio 的最终模型标识与计费模型可以不同。模型列表不能仅回显默认常量，也不能展示没有可调度账号支持的目标。原生 `/v1beta/models` 在分组内每个可调度 Gemini 账号都声明了模型映射时，列表与详情使用与 `/v1/models` 相同的可请求模型解析（渠道映射与限制、账号映射，并追加 Key 精确别名），不透传某个账号的上游列表，未覆盖的模型详情返回 404；有账号未配置映射、解析结果为空或查询失败时保持选号透传。自定义模型列表与独立 Antigravity 分组的处理仍优先。
+用户查询上游目录时只选择当前分组中没有生效模型映射的 Gemini 账号。已配置映射的账号由映射规则提供可用型号，不能取其完整上游列表作为分组能力。可请求模型由分组、渠道和账号能力共同解析。客户端模型依次经过 Key 重定向、渠道映射和账号映射；Vertex 或 AI Studio 的最终模型标识与计费模型可以不同。模型列表不能仅回显默认常量，也不能展示没有可调度账号支持的目标。原生 `/v1beta/models` 在分组内每个可调度 Gemini 账号都声明了模型映射时，列表与详情使用与 `/v1/models` 相同的可请求模型解析（渠道映射与限制、账号映射，并追加 Key 精确别名），不透传某个账号的上游列表，未覆盖的模型详情返回 404；有账号未配置映射、解析结果为空或查询失败时保持选号透传。自定义模型列表与独立 Antigravity 分组的处理仍优先。
 
 原生列表入口先校验分页参数。仅选号透传至 AI Studio 兼容接口时转发 `pageSize` 和 `pageToken`，保留上游 `nextPageToken`，客户端的 `key` 和其它查询参数不随请求发出。`pageSize` 必须是非负整数，零表示使用上游默认值。游标最多 4096 字节，不得包含 ASCII 控制字符。非法值在请求上游前返回 400。自定义或映射目录、复合或智能 Key 汇总目录及 Vertex 列表仍按原逻辑返回完整结果。
 
@@ -110,13 +116,13 @@ Gemini tier、上游配额和按模型 reset 信息作为账号资格与容量�
 
 ## 错误与诊断
 
-流式读取因客户端断开而中止时，原生及兼容入口按已经观测到的累计 token/图片用量结算，不以缺少最终分片抹掉已发生的用量；未观测到用量不虚构消费。后续空 `usageMetadata`、非对象或只有 `totalTokenCount` 的心跳不会覆盖先前已收到的分项累计值；显式零值仍有效，累计快照取最新值而不逐帧叠加。明确取消且没有上游结果的请求静默按 499 收尾，不记为账号失败。流式文本、思考与工具参数的增量去重使用按块的 `strings.Builder` 保存已输出内容，累积、重复/回退与增量三种判定与原实现一致，只是长输出不再每个分片复制整段前缀（原为平方级开销）。缓存命中高于总输入的被拦截响应将非缓存输入限制为零，避免负 token 和负费用；Antigravity 同样保留下限。
+流式读取因客户端断开而中止时，原生及兼容入口按已经观测到的累计 token/图片用量结算，不以缺少最终分片抹掉已发生的用量；未观测到用量不虚构消费。后续空 `usageMetadata`、非对象或只有 `totalTokenCount` 的心跳不会覆盖先前已收到的分项累计值；显式零值仍有效，输入、缓存、输出、思考和图片 token 分别保留最后一次明确上报的值，不逐帧相加。明确取消且没有上游结果的请求静默按 499 收尾，不记为账号失败。流式文本、思考与工具参数的增量去重使用按块的 `strings.Builder` 保存已输出内容，累积、重复/回退与增量三种判定与原实现一致，只是长输出不再每个分片复制整段前缀（原为平方级开销）。缓存命中高于总输入的被拦截响应将非缓存输入限制为零，避免负 token 和负费用；Antigravity 同样保留下限。
 
 原生路径会解析 HTTP 2xx 的错误信封、流内错误和空响应，将真实的 429/5xx 等语义状态登记到运维。模型正常 finishReason 不等同于上游故障；promptFeedback.blockReason 和内容过滤类 finishReason 按请求级 400 分类，不计入账号 SLA，Google error 信封则保留自身上游语义状态。已有失败 attempt 仍单独保留恢复记录，不因最终请求级拒绝覆盖；非流正文/聚合结果使用 NonStream 标记，不能误记为流式。诊断采集不改变原生响应字节、HTTP 状态或用量，也不为已经输出的流新增重放动作。
 
 Gemini 原生、Messages、Chat/Responses 兼容路径的网络传输错误统一记录为 status=0/request_error，并在未写客户端响应时立即交给故障转移。持久的 DNS/代理凭据/连接拒绝问题临时移出账号，瞬时 EOF/断连不停调；客户端取消不换号、不停调，countTokens 的真实上游传输失败继续本地估算。退避等待可由请求取消及时中断。
 
-Vertex 429 支持 `google.rpc.RetryInfo.retryDelay`，小数秒向上取整、最长 15 分钟；没有可解析时间时只冷却 1 分钟。AI Studio 的既有每日兜底、公共池与管理员错误策略保持不变。
+Vertex 429 支持 `google.rpc.RetryInfo.retryDelay`，小数秒向上取整、最长 15 分钟；没有可解析时间时只冷却 1 分钟。AI Studio API Key 还识别 `Please retry in` 的亚秒级重试提示，避免把短暂限流当作日额度耗尽。缺少明确提示时仍遵循已有每日兜底、公共池与管理员错误策略。
 
 OAuth refresh、Service Account token、project/tier 发现和上游请求错误分别记录。401/403 需要区分凭据、project/region、API 未启用或策略拒绝；429 解析 reset 并更新限流；网络/5xx 只在响应未开始时允许换账号。
 

@@ -9,6 +9,7 @@
 - [决策流水线](#决策流水线)：修改预阻断、抽样或外部审核时读取。
 - [规则与缓存](#规则与缓存)：修改关键词、hash、模型或 API Key 池时读取。
 - [风险处置](#风险处置)：修改自动封禁或 cyber warning 时读取。
+- [上游安全拒绝留证](#upstream_safety_audit) 说明 Claude、OpenAI 拒绝的分类与留存边界。
 - [记录与安全边界](#记录与安全边界)：修改日志、媒体或留存时读取。
 - [失败语义](#失败语义)：修改队列、超时或部分失败处理时读取。
 
@@ -82,9 +83,21 @@ WS handler 的 `AfterTurn` 依赖该标记执行现有风控、用量与会话�
 
 会话阻断写入显式会话 key 与 transcript 前缀 key，并按 API Key 在 Redis SET 中记录这些前缀覆盖的历史 item 数（与来源 scope 同 TTL，写完精确 key 后才激活 scope 与长度索引）。查询仅在来源 scope 激活时读取长度索引，并只在这些长度处重算前缀哈希：被屏蔽会话追加任意数量 item 仍能命中，而无关的长历史会话不会因历史长度被兜底拦截。旧缓存兼容接口无法记录长度，不参与 transcript 前缀匹配。共享的长度索引 TTL 只延长不缩短（`EXPIRE NX` + `EXPIRE GT`），较短 TTL 的新屏蔽不会让同 Key 仍有效的旧屏蔽提前失去索引。升级前写入的屏蔽只有 scope 与精确 key、没有长度索引：存储在 scope 激活而索引缺失时报告“旧数据”，服务层回退为按旧规则计算最近 256 个历史前缀 key 查询（哈希算法未变），保证升级前仍有效的屏蔽不被静默放行，直到这些记录自然过期。
 
+<a id="upstream_safety_audit"></a>
+### 上游安全拒绝留证
+
+风控总开关开启时，网关对上游明确返回的安全拒绝单独留证。该流程遵守分组、模型范围及实际选号后的账号豁免，独立于本地内容审核模式与抽样。每个 HTTP 请求或 WebSocket 轮次最多新增一条此类记录。
+
+| 日志动作 | 识别依据 |
+| --- | --- |
+| `claude_safeguard` | Anthropic 协议的明确策略错误、Bedrock 内容过滤错误，以及结构化 `stop_reason=refusal`。账号停用、余额和普通参数校验错误排除。 |
+| `openai_safety` | OpenAI 兼容端点的明确内容过滤或安全错误、因 `content_filter` 或 `moderation` 未完成的 Responses、Chat 的 `finish_reason=content_filter`。`cyber_policy` 沿用独立的 Cyber 流程。 |
+
+两类记录均使用 `risk_control_log_only` 模式，区分团队实际行为用户与付款人，记录请求、Key、分组、模型、上游状态码和预定义类别。用户原文、模型正文、上游原始错误和 `stop_details` 中的令牌不写入这两类记录。留证通过现有有界队列异步处理，不触发封禁计数、邮件、会话阻断或哈希黑名单，不改变客户端响应、故障转移和用量结算。图像安全拒绝继续沿用 `image_safety` 逻辑。
+
 ## 记录与安全边界
 
-审核记录可能包含命中文本或媒体引用，留存策略区分命中与未命中。普通 Ops/system log 只记录必要元数据、摘要和错误，不写完整 prompt、图片、审核密钥或上游原始响应。管理端展示和删除 hash/媒体时必须保持授权范围。
+审核记录可能包含命中文本或媒体引用，留存策略区分命中与未命中。需脱敏的摘要继续隐藏完整 URL，并识别 JSON 凭据字段、Bearer、第三方访问令牌和备用额度令牌。普通 Ops/system log 只记录必要元数据、摘要和错误，不写完整 prompt、图片、审核密钥或上游原始响应。管理端展示和删除 hash/媒体时必须保持授权范围。
 
 `ContentModerationCheckInput.NoMediaRetention` 为 true 时进入“无媒体留存”模式（创作台等敏感场景强制开启）：不做命中媒体快照，不落 `input_excerpt` 与正文输入项，审核日志只保留输入 hash、分类、分数和决策等元数据；请求报文中的 base64 媒体与 prompt 明文不会因此落库。创作台（Creative Studio）送审必须开启该字段，通用约定见[创作台](creative_studio.md)。
 

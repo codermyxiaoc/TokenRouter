@@ -609,6 +609,8 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		// 首轮请求固定作为稳定会话种子；后续每轮会重新解析映射模型，避免连接内切换模型时
 		// 复用其它模型的上游缓存身份。
 		grokCacheSeedPayload := firstPayload.payloadRaw
+		// 种子仅在当前连接固定，只复用最近一个模型的摘要，避免长期保存首帧副本。
+		var cachedSeedModel, cachedSeedIdentity string
 		history := openAIWSLegacyBridgeHistory{budget: &ResponsesWSBridgeHistory{}}
 		if hooks != nil && hooks.BridgeHistory != nil {
 			history.budget = hooks.BridgeHistory
@@ -789,10 +791,15 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			}
 			grokCacheIdentity := ""
 			if account.Platform == PlatformGrok {
-				grokCacheIdentity, err = resolveGrokWSCacheIdentity(c, account, grokCacheSeedPayload, currentBridgePayload.routingModel)
-				if err != nil {
-					return fmt.Errorf("resolve Grok websocket cache identity: %w", err)
+				model := resolveGrokWSUpstreamModel(account, currentBridgePayload.payloadRaw, currentBridgePayload.routingModel)
+				if model != cachedSeedModel {
+					cachedSeedIdentity, err = resolveGrokWSCacheIdentity(c, account, grokCacheSeedPayload, currentBridgePayload.routingModel)
+					if err != nil {
+						return fmt.Errorf("resolve Grok websocket cache identity: %w", err)
+					}
+					cachedSeedModel = model
 				}
+				grokCacheIdentity = cachedSeedIdentity
 			}
 			collector := &openAIWSToolCallReplayCollector{
 				all:      openAIWSReplayOutput{reserve: history.reserve},

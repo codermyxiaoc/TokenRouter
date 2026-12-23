@@ -20,7 +20,7 @@ Antigravity 账号的 `platform` 为 `antigravity`。管理端通过 `/api/v1/ad
 
 原生兼容转发要求 `type=oauth` 的 Antigravity 账号。setup token、upstream 或 API-key 类型不能被当成原生 OAuth 兼容账号；服务应返回可操作错误而不是把不匹配凭据发送给上游。standard-tier 账号缺少必要 project ID 时也要显式拒绝。完整平台/账号分类和已知冲突见[上游账号能力矩阵](upstream_account_matrix.md)。
 
-默认上游 User-Agent 使用 `antigravity-hub/2.23.0` 形状，已有环境变量/系统配置覆盖仍生效。Google AI 付费 tier 同时识别既有计划和 `g1-ultra-*-tier`、`g1-pro-*-tier`；模型同步选择与生成相同的有效端点，不在目录失败时切换另一个端点伪造该账号能力。
+默认上游 User-Agent 使用 `antigravity-hub/2.23.0` 形状，已有环境变量/系统配置覆盖仍生效。Google AI 付费 tier 同时识别既有计划和 `g1-ultra-*-tier`、`g1-pro-*-tier`、`g1-plus-tier` 及 `g1-plus-*-tier`；模型同步选择与生成相同的有效端点，不在目录失败时切换另一个端点伪造该账号能力。
 
 账号导入、凭据刷新和批量导入后会检查/设置适用的隐私状态。凭据、refresh token、project ID 和上游响应中的内部标识不得出现在客户端错误或模型列表中。
 
@@ -99,7 +99,7 @@ Gemini 混合分组的账号目录纳入开启混合调度的 Antigravity 账号
 
 ## 模型与额度
 
-账号配额读取与实际转发使用相同的生产或 daily 端点，并遵循同一环境变量覆盖。一次请求连续从多个账号收到缺少原因和重置时间的 429 时，仅第一个账号进入冷却。含明确限流详情的响应仍按账号处理。
+账号配额读取、模型同步与实际转发使用相同端点。环境变量覆盖优先，未配置时 Free、Plus、Pro、Ultra 走 daily 端点，套餐信息未知或缺失的旧账号保留生产端点。一次请求连续从多个账号收到缺少原因和重置时间的 429 时，仅第一个账号进入冷却。含明确限流详情的响应仍按账号处理。
 
 Compose 的默认、local、standalone 和 dev 变体都透传 `GATEWAY_ANTIGRAVITY_FORWARD_BASE_URL` 与 `GATEWAY_ANTIGRAVITY_FALLBACK_COOLDOWN_SECONDS`。前者覆盖上游地址，后者为正数时按秒覆盖无重置时间的 429 兜底冷却。
 

@@ -710,6 +710,9 @@ func isGrokImageGenerationModel(model string) bool {
 // isGeminiCompatibleImageModel 仅开放第三方 Images 兼容模型，不改变原生 OAuth 能力。
 func isGeminiCompatibleImageModel(model string) bool {
 	model = strings.ToLower(strings.TrimSpace(model))
+	if model == "gemini-nano-banana-3" || strings.HasPrefix(model, "gemini-nano-banana-3-") {
+		return true
+	}
 	return strings.HasPrefix(model, "gemini-") && (strings.HasSuffix(model, "-image") || strings.Contains(model, "-image-"))
 }
 

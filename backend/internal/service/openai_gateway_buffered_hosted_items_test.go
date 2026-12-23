@@ -5,6 +5,7 @@ package service
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -307,7 +308,8 @@ func TestBufferedCompat_FailedTerminalKeepsErrorPayload(t *testing.T) {
 	recordedPayload := func(t *testing.T, path, requestBody, sse string) string {
 		t.Helper()
 		gin.SetMode(gin.TestMode)
-		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
 		body := []byte(requestBody)
 		c.Request = httptest.NewRequest(http.MethodPost, path, bytes.NewReader(body))
 		c.Request.Header.Set("Content-Type", "application/json")
@@ -319,14 +321,32 @@ func TestBufferedCompat_FailedTerminalKeepsErrorPayload(t *testing.T) {
 			cfg:          cfg,
 		}
 		account := bufferedHostedItemsOAuthAccount()
+		var result *OpenAIForwardResult
 		var err error
 		if path == "/v1/chat/completions" {
-			_, err = svc.ForwardAsChatCompletions(context.Background(), c, account, body, "", "")
+			result, err = svc.ForwardAsChatCompletions(context.Background(), c, account, body, "", "")
 		} else {
-			_, err = svc.ForwardAsAnthropic(context.Background(), c, account, body, "", "")
+			result, err = svc.ForwardAsAnthropic(context.Background(), c, account, body, "", "")
 		}
 		var failoverErr *UpstreamFailoverError
-		require.ErrorAs(t, err, &failoverErr)
+		// 两个失败帧都明确报告了输入用量，不能因为尚未写出正文而换号。
+		require.Error(t, err)
+		require.False(t, errors.As(err, &failoverErr))
+		require.NotNil(t, result)
+		require.Equal(t, 10, result.Usage.InputTokens)
+		if sse == withHosted {
+			require.Equal(t, 1, result.ImageCount)
+		} else {
+			require.Zero(t, result.ImageCount)
+		}
+		require.Equal(t, http.StatusBadGateway, rec.Code)
+		require.Equal(t, "Rate limit reached", gjson.Get(rec.Body.String(), "error.message").Str)
+		if path == "/v1/messages" {
+			require.Equal(t, "error", gjson.Get(rec.Body.String(), "type").Str)
+			require.Equal(t, "api_error", gjson.Get(rec.Body.String(), "error.type").Str)
+		} else {
+			require.Equal(t, "upstream_error", gjson.Get(rec.Body.String(), "error.type").Str)
+		}
 		events, _ := c.Get(OpsUpstreamErrorsKey)
 		recorded, _ := events.([]*OpsUpstreamErrorEvent)
 		require.NotEmpty(t, recorded)

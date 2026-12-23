@@ -505,6 +505,8 @@ gateway:
   # Stream data interval timeout (seconds), 0=disable
   # 流数据间隔超时（秒），0=禁用
   stream_data_interval_timeout: 180
+  # Anthropic 非流式客户端断连后等待上游完成并结算的时间，0 表示立即取消。
+  non_stream_client_disconnect_timeout: 1800
   # Stream keepalive interval (seconds), 0=disable
   # 流式 keepalive 间隔（秒），0=禁用
   stream_keepalive_interval: 10
@@ -845,8 +847,9 @@ concurrency:
 # =============================================================================
 # 异步图片对象存储（OpenAI/Grok Images API；默认关闭）
 # 后台备份页保存的设置优先于此配置；S3 凭据和开关完整后才接受异步任务。
-# 任务结果在 Redis 保留 24 小时，图片对象的自动删除须在存储桶设置生命周期。
 # =============================================================================
+# 完成或失败后的结果保留秒数，默认 24 小时。与处理期限、图片对象保存时间相互独立。
+image_task_result_ttl_seconds: 86400
 image_storage:
   enabled: false
   endpoint: "" # S3 兼容服务地址；AWS 官方可留空

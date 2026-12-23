@@ -1164,20 +1164,21 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 	}
 
 	return &ForwardResult{
-		RequestID:             requestID,
-		UpstreamHeaders:       resp.Header,
-		Usage:                 *usage,
-		Model:                 originalModel,
-		UpstreamModel:         mappedModel,
-		UpstreamResponseModel: observedUpstreamResponseModel(c),
-		Stream:                req.Stream,
-		Duration:              time.Since(startTime),
-		FirstTokenMs:          firstTokenMs,
-		ReasoningEffort:       extractGeminiReasoningEffortFromBody(geminiReq), // 按最终发送的思考档位结算，签名降级重试同样适用。
-		ClientDisconnect:      clientDisconnect,
-		ImageCount:            imageCount,
-		ImageSize:             imageSize,
-		ImageInputSize:        imageInputSize,
+		RequestID:                 requestID,
+		UpstreamHeaders:           resp.Header,
+		Usage:                     *usage,
+		Model:                     originalModel,
+		UpstreamModel:             mappedModel,
+		UpstreamResponseModel:     observedUpstreamResponseModel(c),
+		Stream:                    req.Stream,
+		Duration:                  time.Since(startTime),
+		FirstTokenMs:              firstTokenMs,
+		ReasoningEffort:           extractGeminiReasoningEffortFromBody(geminiReq), // 按最终发送的思考档位结算，签名降级重试同样适用。
+		ClientDisconnect:          clientDisconnect,
+		ImageCount:                imageCount,
+		geminiImageOutputObserved: observedGeminiImageOutputs(c) > 0,
+		ImageSize:                 imageSize,
+		ImageInputSize:            imageInputSize,
 		// Vertex 多区域端点按 1.1 倍计价，只作用于默认模型价。
 		UpstreamPriceMultiplier: VertexUpstreamPriceMultiplier(account, mappedModel, ""),
 	}, nil
@@ -1547,66 +1548,7 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 			}, nil
 		}
 
-		decision := s.applyGeminiUpstreamErrorPolicy(ctx, account, resp.StatusCode, resp.Header, respBody, mappedModel, checkedPolicy)
-		if decision.Policy == ErrorPolicyCustomSkipped || decision.Policy == ErrorPolicyPoolBypassed {
-			if failoverErr := s.skippedErrorPolicyFailoverError(c, account, resp.StatusCode, respBody, requestID); failoverErr != nil {
-				return nil, failoverErr
-			}
-			if decision.Policy == ErrorPolicyCustomSkipped {
-				return nil, s.writeGeminiCustomCodeSkippedError(c, account, resp.StatusCode, requestID, respBody, func() {
-					_ = s.writeGoogleError(c, http.StatusInternalServerError, geminiCustomCodeSkippedClientMessage)
-				})
-			}
-			return nil, s.writeGeminiNativeUpstreamError(c, account, resp, respBody, requestID, isOAuth)
-		}
-		if decision.ShouldReturnGenericError() {
-			MarkResponseCommitted(c)
-			c.JSON(http.StatusInternalServerError, gin.H{
-				"error": gin.H{
-					"code":    http.StatusInternalServerError,
-					"message": "Upstream gateway error",
-					"status":  "INTERNAL",
-				},
-			})
-			return nil, fmt.Errorf("gemini upstream error: %d (not in custom error codes)", resp.StatusCode)
-		}
-		msg400 := strings.ToLower(strings.TrimSpace(extractUpstreamErrorMessage(respBody)))
-		googleConfigError := resp.StatusCode == http.StatusBadRequest && isGoogleProjectConfigError(msg400)
-		defaultFailover := googleConfigError || isUpstreamModelNotFoundError(resp.StatusCode, respBody) || s.shouldFailoverGeminiUpstreamError(resp.StatusCode)
-		if decision.ShouldFailover(account, resp.StatusCode, defaultFailover) {
-			evBody := unwrapIfNeeded(isOAuth, respBody)
-			upstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(evBody))
-			upstreamMsg = sanitizeUpstreamErrorMessage(upstreamMsg)
-			upstreamDetail := ""
-			if s.cfg != nil && s.cfg.Gateway.LogUpstreamErrorBody {
-				maxBytes := s.cfg.Gateway.LogUpstreamErrorBodyMaxBytes
-				if maxBytes <= 0 {
-					maxBytes = 2048
-				}
-				upstreamDetail = truncateString(string(evBody), maxBytes)
-			}
-			appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
-				Platform:           account.Platform,
-				AccountID:          account.ID,
-				AccountName:        account.Name,
-				UpstreamStatusCode: resp.StatusCode,
-				UpstreamRequestID:  requestID,
-				Kind:               "failover",
-				Message:            upstreamMsg,
-				Detail:             upstreamDetail,
-				Reason:             upstreamModelNotFoundEventReason(resp.StatusCode, respBody),
-			})
-			if googleConfigError {
-				log.Printf("[Gemini] status=400 google_config_error failover=true upstream_message=%q account=%d", upstreamMsg, account.ID)
-			}
-			return nil, &UpstreamFailoverError{
-				StatusCode:             resp.StatusCode,
-				ResponseBody:           evBody,
-				RetryableOnSameAccount: decision.RetryableOnSameAccount(account, resp.StatusCode),
-			}
-		}
-
-		return nil, s.writeGeminiNativeUpstreamError(c, account, resp, respBody, requestID, isOAuth)
+		return nil, s.nativeUpstreamError(ctx, c, account, resp, respBody, mappedModel, requestID, checkedPolicy, isOAuth)
 	}
 
 	if action != "countTokens" {
@@ -1672,20 +1614,21 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 	}
 
 	return &ForwardResult{
-		RequestID:             requestID,
-		UpstreamHeaders:       resp.Header,
-		Usage:                 *usage,
-		Model:                 originalModel,
-		UpstreamModel:         mappedModel,
-		UpstreamResponseModel: observedUpstreamResponseModel(c),
-		Stream:                stream,
-		ReasoningEffort:       extractGeminiReasoningEffortFromBody(body),
-		Duration:              time.Since(startTime),
-		FirstTokenMs:          firstTokenMs,
-		ClientDisconnect:      clientDisconnect,
-		ImageCount:            imageCount,
-		ImageSize:             imageSize,
-		ImageInputSize:        imageInputSize,
+		RequestID:                 requestID,
+		UpstreamHeaders:           resp.Header,
+		Usage:                     *usage,
+		Model:                     originalModel,
+		UpstreamModel:             mappedModel,
+		UpstreamResponseModel:     observedUpstreamResponseModel(c),
+		Stream:                    stream,
+		ReasoningEffort:           extractGeminiReasoningEffortFromBody(body),
+		Duration:                  time.Since(startTime),
+		FirstTokenMs:              firstTokenMs,
+		ClientDisconnect:          clientDisconnect,
+		ImageCount:                imageCount,
+		geminiImageOutputObserved: observedGeminiImageOutputs(c) > 0,
+		ImageSize:                 imageSize,
+		ImageInputSize:            imageInputSize,
 		// 引用显式缓存时按缓存所在区域判断是否走多区域端点。
 		UpstreamPriceMultiplier: VertexUpstreamPriceMultiplier(account, mappedModel, cachedContentLocation),
 	}, nil
@@ -1948,6 +1891,7 @@ var (
 	// 供应商可能在诊断消息中回显临时参考图地址；路径中的票据与查询凭据一样必须遮罩。
 	videoReferenceTicketRegex = regexp.MustCompile(`(/api/v1/video-references/)[a-fA-F0-9]{64}([^a-fA-F0-9]|$)`)
 	retryInRegex              = regexp.MustCompile(`Please retry in ([0-9.]+)s`)
+	geminiSubsecondRetryRE    = regexp.MustCompile(`Please retry in ([0-9.]+(?:ms|us|µs|μs|ns))[.,]?(?:\s|$)`)
 )
 
 func sanitizeUpstreamErrorMessage(msg string) string {
@@ -2252,6 +2196,7 @@ func (s *GeminiMessagesCompatService) handleNonStreamingResponse(c *gin.Context,
 // handleStreamingResponseWithAntigravity 用 antigravity 的流式处理器把上游 SSE 渲染为 Claude SSE。
 // 计费所需的用量（含图片输出 token）、图片张数与结束标记，按 handleStreamingResponse 的口径逐行取自上游。
 func (s *GeminiMessagesCompatService) handleStreamingResponseWithAntigravity(c *gin.Context, resp *http.Response, startTime time.Time, originalModel string) (*geminiStreamResult, error) {
+	var counters geminiUsageCounters
 	var usage *ClaudeUsage
 	finished := false
 	observeLine := func(line string) {
@@ -2269,7 +2214,7 @@ func (s *GeminiMessagesCompatService) handleStreamingResponseWithAntigravity(c *
 		}
 		observeGeminiResponseModel(c, unwrappedBytes)
 		observeGeminiImageOutputs(c, unwrappedBytes)
-		if u := extractGeminiUsage(unwrappedBytes); u != nil {
+		if u := counters.observe(unwrappedBytes); u != nil {
 			usage = u
 		}
 		if gjson.GetBytes(unwrappedBytes, "candidates.0.finishReason").String() != "" {
@@ -2332,6 +2277,7 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 	flusher.Flush()
 
 	var firstTokenMs *int
+	var counters geminiUsageCounters
 	var usage ClaudeUsage
 	finishReason := ""
 	sawToolUse := false
@@ -2567,7 +2513,7 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 			}
 		}
 
-		if u := extractGeminiUsage(unwrappedBytes); u != nil {
+		if u := counters.observe(unwrappedBytes); u != nil {
 			usage = *u
 		}
 
@@ -2730,6 +2676,7 @@ func collectGeminiSSEObserved(body io.Reader, isOAuth bool, observe func([]byte)
 	var lastWithParts map[string]any
 	var collectedParts []any
 	var grounding geminiGroundingAccumulator
+	var counters geminiUsageCounters
 	usage := &ClaudeUsage{}
 	stats := geminiSSECollectStats{fallback: &geminiSSEFallbackBody{}}
 
@@ -2770,7 +2717,7 @@ func collectGeminiSSEObserved(body io.Reader, isOAuth bool, observe func([]byte)
 					if parsed != nil {
 						last = parsed
 						grounding.Observe(parsed)
-						if u := extractGeminiUsage(rawBytes); u != nil {
+						if u := counters.observe(rawBytes); u != nil {
 							usage = u
 						}
 						if parts := extractGeminiParts(parsed); len(parts) > 0 {
@@ -3056,6 +3003,7 @@ func (s *GeminiMessagesCompatService) handleNativeStreamingResponse(c *gin.Conte
 	}
 
 	reader := bufio.NewReader(resp.Body)
+	var counters geminiUsageCounters
 	usage := &ClaudeUsage{}
 	var firstTokenMs *int
 	var best geminiResponseSignal
@@ -3101,7 +3049,7 @@ func (s *GeminiMessagesCompatService) handleNativeStreamingResponse(c *gin.Conte
 					if sig, ok := detectGeminiResponseSignal(rawBytes); ok && sig.Kind > best.Kind {
 						best = sig
 					}
-					if u := extractGeminiUsage(rawBytes); u != nil {
+					if u := counters.observe(rawBytes); u != nil {
 						usage = u
 					}
 					observeGeminiResponseModel(c, rawBytes)
@@ -3288,48 +3236,86 @@ func isValidBase64(data string) bool {
 	return err == nil
 }
 
+// 同时支持 REST 和 protobuf 字段，标准字段的显式零值优先。
+func geminiUsageField(obj gjson.Result, fields ...string) gjson.Result {
+	for _, name := range fields {
+		if value := obj.Get(name); value.Type != gjson.Null {
+			return value
+		}
+	}
+	return gjson.Result{}
+}
+
 func extractGeminiUsage(data []byte) *ClaudeUsage {
+	var counters geminiUsageCounters
+	return counters.observe(data)
+}
+
+// 流中可能分多次报告累计计量，分别保存各项原值，避免重复累加或缺项归零。
+type geminiUsageCounters struct {
+	prompt, candidates, cached, thoughts, images int
+}
+
+func (c *geminiUsageCounters) observe(data []byte) *ClaudeUsage {
 	usage := gjson.GetBytes(data, "usageMetadata")
+	if usage.Type == gjson.Null {
+		usage = gjson.GetBytes(data, "usage_metadata")
+	}
 	if !usage.IsObject() {
 		return nil
 	}
-	// 心跳中的空对象或仅 totalTokenCount 不能覆盖已经观测到的可分项计量；显式零值仍有效。
-	hasCounters := false
-	for _, field := range []string{"promptTokenCount", "candidatesTokenCount", "cachedContentTokenCount", "thoughtsTokenCount"} {
-		value := usage.Get(field)
-		hasCounters = hasCounters || (value.Exists() && value.Type != gjson.Null)
-	}
-	prompt := int(usage.Get("promptTokenCount").Int())
-	cand := int(usage.Get("candidatesTokenCount").Int())
-	cached := int(usage.Get("cachedContentTokenCount").Int())
-	thoughts := int(usage.Get("thoughtsTokenCount").Int())
+	prompt := geminiUsageField(usage, "promptTokenCount", "prompt_token_count")
+	cand := geminiUsageField(usage, "candidatesTokenCount", "candidates_token_count")
+	cached := geminiUsageField(usage, "cachedContentTokenCount", "cached_content_token_count")
+	thoughts := geminiUsageField(usage, "thoughtsTokenCount", "thoughts_token_count")
 
 	// 从 candidatesTokensDetails 提取 IMAGE 模态 token 数
-	imageTokens := 0
-	candidateDetails := usage.Get("candidatesTokensDetails")
-	if candidateDetails.Exists() {
+	var imageTokens gjson.Result
+	candidateDetails := geminiUsageField(usage, "candidatesTokensDetails", "candidates_tokens_details")
+	if candidateDetails.IsArray() {
 		candidateDetails.ForEach(func(_, detail gjson.Result) bool {
-			if detail.Get("modality").String() == "IMAGE" {
-				hasCounters = hasCounters || (detail.Get("tokenCount").Exists() && detail.Get("tokenCount").Type != gjson.Null)
-				imageTokens = int(detail.Get("tokenCount").Int())
-				return false
+			if strings.EqualFold(strings.TrimSpace(detail.Get("modality").String()), "IMAGE") {
+				imageTokens = geminiUsageField(detail, "tokenCount", "token_count")
+				return imageTokens.Type == gjson.Null
 			}
 			return true
 		})
 	}
 
-	if !hasCounters {
+	return c.merge(prompt, cand, cached, thoughts, imageTokens)
+}
+
+func (c *geminiUsageCounters) merge(prompt, cand, cached, thoughts, imageTokens gjson.Result) *ClaudeUsage {
+	// 空帧不应清空已经取得的使用量。
+	if prompt.Type == gjson.Null && cand.Type == gjson.Null && cached.Type == gjson.Null &&
+		thoughts.Type == gjson.Null && imageTokens.Type == gjson.Null {
 		return nil
+	}
+
+	if prompt.Type != gjson.Null {
+		c.prompt = int(prompt.Int())
+	}
+	if cand.Type != gjson.Null {
+		c.candidates = int(cand.Int())
+	}
+	if cached.Type != gjson.Null {
+		c.cached = int(cached.Int())
+	}
+	if thoughts.Type != gjson.Null {
+		c.thoughts = int(thoughts.Int())
+	}
+	if imageTokens.Type != gjson.Null {
+		c.images = int(imageTokens.Int())
 	}
 
 	// 注意：Gemini 的 promptTokenCount 包含 cachedContentTokenCount，
 	// 但 Claude 的 input_tokens 不包含 cache_read_input_tokens，需要减去。
 	// prompt 被拦截时上游可能只报 cachedContentTokenCount，差值下限为 0。
 	return &ClaudeUsage{
-		InputTokens:          max(prompt-cached, 0),
-		OutputTokens:         cand + thoughts,
-		CacheReadInputTokens: cached,
-		ImageOutputTokens:    imageTokens,
+		InputTokens:          max(c.prompt-c.cached, 0),
+		OutputTokens:         c.candidates + c.thoughts,
+		CacheReadInputTokens: c.cached,
+		ImageOutputTokens:    c.images,
 	}
 }
 
@@ -3393,6 +3379,9 @@ func (s *GeminiMessagesCompatService) handleGeminiUpstreamError(ctx context.Cont
 	}
 
 	resetAt := ParseGeminiRateLimitResetTime(body)
+	if resetAt == nil && account.IsGemini() && account.Type == AccountTypeAPIKey {
+		resetAt = parseGeminiSubsecondRetryResetTime(body)
+	}
 	if resetAt == nil {
 		// 根据账号类型使用不同的默认重置时间
 		var ra time.Time
@@ -3541,6 +3530,24 @@ func ParseGeminiRateLimitResetTime(body []byte) *int64 {
 		}
 	}
 	return parseGeminiRetryDelayResetTime(body)
+}
+
+func parseGeminiSubsecondRetryResetTime(body []byte) *int64 {
+	msg := gjson.GetBytes(body, "error.message")
+	match := geminiSubsecondRetryRE.FindStringSubmatch(msg.Str)
+	if match == nil {
+		return nil
+	}
+	dur, err := time.ParseDuration(match[1])
+	if err != nil || dur <= 0 {
+		return nil
+	}
+	deadline := time.Now().Add(min(dur, geminiRetryInfoMaxDelay))
+	ts := deadline.Unix()
+	if deadline.Nanosecond() != 0 {
+		ts++
+	}
+	return &ts
 }
 
 // parseGeminiRetryDelayResetTime 仅解析上游明确重试时长，不从每日配额文案推断重置时间。
@@ -3749,6 +3756,10 @@ func convertClaudeMessagesToGeminiGenerateContent(body []byte, models ...string)
 // convertClaudeMessagesToGeminiRequest 同 convertClaudeMessagesToGeminiGenerateContent；
 // markedThinkingSignatures 见 convertClaudeMessagesToGeminiContents。
 func convertClaudeMessagesToGeminiRequest(body []byte, model string, markedThinkingSignatures bool) ([]byte, error) {
+	return buildGeminiGenerateContent(body, model, markedThinkingSignatures, stripClaudeBillingHeaderLine)
+}
+
+func buildGeminiGenerateContent(body []byte, model string, markedThinkingSignatures bool, filterSystemText func(string) string) ([]byte, error) {
 	var req map[string]any
 	if err := json.Unmarshal(body, &req); err != nil {
 		return nil, err
@@ -3756,7 +3767,7 @@ func convertClaudeMessagesToGeminiRequest(body []byte, model string, markedThink
 
 	toolUseIDToName := make(map[string]string)
 
-	systemText := extractClaudeSystemText(req["system"])
+	systemText := extractClaudeSystemText(req["system"], filterSystemText)
 	contents, err := convertClaudeMessagesToGeminiContents(req["messages"], toolUseIDToName, gemini.SupportsMultimodalFunctionResponses(model), markedThinkingSignatures)
 	if err != nil {
 		return nil, err
@@ -3813,28 +3824,56 @@ func stripGeminiFunctionIDs(req map[string]any) {
 	}
 }
 
-func extractClaudeSystemText(system any) string {
-	switch v := system.(type) {
-	case string:
-		return strings.TrimSpace(v)
-	case []any:
-		var parts []string
-		for _, p := range v {
-			pm, ok := p.(map[string]any)
-			if !ok {
-				continue
-			}
-			if t, _ := pm["type"].(string); t != "text" {
-				continue
-			}
-			if text, ok := pm["text"].(string); ok && strings.TrimSpace(text) != "" {
-				parts = append(parts, text)
-			}
-		}
-		return strings.TrimSpace(strings.Join(parts, "\n"))
-	default:
+func stripClaudeBillingHeaderLine(text string) string {
+	if !strings.HasPrefix(text, claudeCodeBillingHeaderPrefix+": ") {
+		return text
+	}
+	end := strings.IndexAny(text, "\r\n")
+	if end < 0 {
 		return ""
 	}
+	if strings.HasPrefix(text[end:], "\r\n") {
+		end++
+	}
+	// Responses 合并相邻系统消息使用双换行。跳过元数据后的分隔空行，保留正文的空格和制表符。
+	return strings.TrimLeft(text[end+1:], "\r\n")
+}
+
+func extractClaudeSystemText(system any, filter func(string) string) string {
+	// 计费元数据后首行可能是缩进代码，移除元数据时不能顺带删除正文缩进。
+	var parts []string
+	keepFirstIndent := false
+	appendPart := func(text string) {
+		filtered := text
+		if filter != nil {
+			filtered = filter(text)
+		}
+		if strings.TrimSpace(filtered) == "" {
+			return
+		}
+		if len(parts) == 0 {
+			keepFirstIndent = filtered != text
+		}
+		parts = append(parts, filtered)
+	}
+	switch v := system.(type) {
+	case string:
+		appendPart(v)
+	case []any:
+		for _, p := range v {
+			pm, ok := p.(map[string]any)
+			if !ok || pm["type"] != "text" {
+				continue
+			}
+			text, _ := pm["text"].(string)
+			appendPart(text)
+		}
+	}
+	joined := strings.Join(parts, "\n")
+	if keepFirstIndent {
+		return strings.TrimRight(joined, " \t\r\n")
+	}
+	return strings.TrimSpace(joined)
 }
 
 func convertClaudeMessagesToGeminiContents(messages any, toolUseIDToName map[string]string, multimodalToolResults, markedThinkingSignatures bool) ([]any, error) {
@@ -4660,21 +4699,80 @@ func convertClaudeGenerationConfig(req map[string]any) map[string]any {
 }
 
 func (s *GeminiMessagesCompatService) extractImageInputSize(body []byte) string {
-	var req struct {
-		GenerationConfig *struct {
-			ImageConfig *struct {
-				ImageSize string `json:"imageSize"`
-			} `json:"imageConfig"`
-		} `json:"generationConfig"`
-	}
-	if err := json.Unmarshal(body, &req); err != nil {
+	return extractGeminiImageInputSize(body)
+}
+
+// 提取原生生成与 Interactions 的图片尺寸，兼容两种命名方式和对象、数组格式。
+func extractGeminiImageInputSize(body []byte) string {
+	if len(body) == 0 || !gjson.ValidBytes(body) {
 		return ""
 	}
-
-	if req.GenerationConfig != nil && req.GenerationConfig.ImageConfig != nil {
-		return strings.TrimSpace(req.GenerationConfig.ImageConfig.ImageSize)
+	root := gjson.ParseBytes(body)
+	extractFromImageConfig := func(img gjson.Result) string {
+		if !img.IsObject() {
+			return ""
+		}
+		for _, sizeKey := range []string{"imageSize", "image_size", "resolution"} {
+			if val := strings.TrimSpace(img.Get(sizeKey).String()); val != "" {
+				return val
+			}
+		}
+		return ""
 	}
-
+	extractFromResponseFormat := func(rf gjson.Result) string {
+		if rf.IsObject() {
+			return extractFromImageConfig(rf)
+		}
+		if rf.IsArray() {
+			fallback := ""
+			found := ""
+			rf.ForEach(func(_, item gjson.Result) bool {
+				val := extractFromImageConfig(item)
+				if val == "" {
+					return true
+				}
+				if strings.EqualFold(strings.TrimSpace(item.Get("type").String()), "image") {
+					found = val
+					return false
+				}
+				if fallback == "" {
+					fallback = val
+				}
+				return true
+			})
+			if found != "" {
+				return found
+			}
+			return fallback
+		}
+		return ""
+	}
+	for _, genKey := range []string{"generationConfig", "generation_config"} {
+		gen := root.Get(genKey)
+		if !gen.IsObject() {
+			continue
+		}
+		for _, imgKey := range []string{"imageConfig", "image_config"} {
+			if val := extractFromImageConfig(gen.Get(imgKey)); val != "" {
+				return val
+			}
+		}
+		for _, rfKey := range []string{"responseFormat", "response_format"} {
+			if val := extractFromResponseFormat(gen.Get(rfKey)); val != "" {
+				return val
+			}
+		}
+	}
+	for _, imgKey := range []string{"imageConfig", "image_config"} {
+		if val := extractFromImageConfig(root.Get(imgKey)); val != "" {
+			return val
+		}
+	}
+	for _, rfKey := range []string{"responseFormat", "response_format"} {
+		if val := extractFromResponseFormat(root.Get(rfKey)); val != "" {
+			return val
+		}
+	}
 	return ""
 }
 
@@ -4698,4 +4796,68 @@ func isVertexSharedCapacity429(body []byte) bool {
 		return false
 	}
 	return !strings.Contains(msg, "quota") && !strings.Contains(msg, "provisioned throughput")
+}
+
+// 两种 Gemini 原生入口共用自定义错误码、故障转移和日志策略。
+func (s *GeminiMessagesCompatService) nativeUpstreamError(ctx context.Context, c *gin.Context, account *Account, resp *http.Response, respBody []byte, mappedModel, requestID string, checkedPolicy *ErrorPolicyResult, isOAuth bool) error {
+	decision := s.applyGeminiUpstreamErrorPolicy(ctx, account, resp.StatusCode, resp.Header, respBody, mappedModel, checkedPolicy)
+	if decision.Policy == ErrorPolicyCustomSkipped || decision.Policy == ErrorPolicyPoolBypassed {
+		if failoverErr := s.skippedErrorPolicyFailoverError(c, account, resp.StatusCode, respBody, requestID); failoverErr != nil {
+			return failoverErr
+		}
+		if decision.Policy == ErrorPolicyCustomSkipped {
+			return s.writeGeminiCustomCodeSkippedError(c, account, resp.StatusCode, requestID, respBody, func() {
+				_ = s.writeGoogleError(c, http.StatusInternalServerError, geminiCustomCodeSkippedClientMessage)
+			})
+		}
+		return s.writeGeminiNativeUpstreamError(c, account, resp, respBody, requestID, isOAuth)
+	}
+	if decision.ShouldReturnGenericError() {
+		MarkResponseCommitted(c)
+		c.JSON(http.StatusInternalServerError, gin.H{
+			"error": gin.H{
+				"code":    http.StatusInternalServerError,
+				"message": "Upstream gateway error",
+				"status":  "INTERNAL",
+			},
+		})
+		return fmt.Errorf("gemini upstream error: %d (not in custom error codes)", resp.StatusCode)
+	}
+	msg400 := strings.ToLower(strings.TrimSpace(extractUpstreamErrorMessage(respBody)))
+	googleConfigError := resp.StatusCode == http.StatusBadRequest && isGoogleProjectConfigError(msg400)
+	defaultFailover := googleConfigError || isUpstreamModelNotFoundError(resp.StatusCode, respBody) || s.shouldFailoverGeminiUpstreamError(resp.StatusCode)
+	if decision.ShouldFailover(account, resp.StatusCode, defaultFailover) {
+		evBody := unwrapIfNeeded(isOAuth, respBody)
+		upstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(evBody))
+		upstreamMsg = sanitizeUpstreamErrorMessage(upstreamMsg)
+		upstreamDetail := ""
+		if s.cfg != nil && s.cfg.Gateway.LogUpstreamErrorBody {
+			maxBytes := s.cfg.Gateway.LogUpstreamErrorBodyMaxBytes
+			if maxBytes <= 0 {
+				maxBytes = 2048
+			}
+			upstreamDetail = truncateString(string(evBody), maxBytes)
+		}
+		appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
+			Platform:           account.Platform,
+			AccountID:          account.ID,
+			AccountName:        account.Name,
+			UpstreamStatusCode: resp.StatusCode,
+			UpstreamRequestID:  requestID,
+			Kind:               "failover",
+			Message:            upstreamMsg,
+			Detail:             upstreamDetail,
+			Reason:             upstreamModelNotFoundEventReason(resp.StatusCode, respBody),
+		})
+		if googleConfigError {
+			log.Printf("[Gemini] status=400 google_config_error failover=true upstream_message=%q account=%d", upstreamMsg, account.ID)
+		}
+		return &UpstreamFailoverError{
+			StatusCode:             resp.StatusCode,
+			ResponseBody:           evBody,
+			RetryableOnSameAccount: decision.RetryableOnSameAccount(account, resp.StatusCode),
+		}
+	}
+
+	return s.writeGeminiNativeUpstreamError(c, account, resp, respBody, requestID, isOAuth)
 }

@@ -1881,7 +1881,7 @@
                   </p>
                 </div>
                 <Toggle
-                  v-model="form.totp_enabled"
+                  v-model="form.totp_enabled" data-testid="totp-toggle"
                   :disabled="
                     !form.totp_encryption_key_configured && !form.totp_enabled
                   "
@@ -1900,7 +1900,7 @@
                     {{ t("admin.settings.security.stepUpHint") }}
                   </p>
                 </div>
-                <Toggle v-model="form.step_up_enabled" />
+                <Toggle v-model="form.step_up_enabled" data-testid="step-up-toggle" />
               </div>
 
               <!-- 会话 IP/UA 绑定 -->
@@ -5747,6 +5747,7 @@
                           { value: 'brave', label: 'Brave Search' },
                           { value: 'tavily', label: 'Tavily' },
                           { value: 'exa', label: 'Exa' },
+                          { value: 'searchapi', label: 'SearchApi' },
                         ]"
                         class="w-36"
                         @click.stop
@@ -11862,6 +11863,14 @@ function parseTablePageSizeOptionsInput(raw: string): number[] | null {
   return deduped;
 }
 
+// 仅提交本页明确修改的安全开关，防止旧页面覆盖管理员在另一会话保存的新值。
+const savedSecuritySwitches = new Map<"totp_enabled" | "session_binding_enabled" | "step_up_enabled", boolean>()
+function rememberSecuritySwitches() {
+  for (const key of ["totp_enabled", "session_binding_enabled", "step_up_enabled"] as const) {
+    savedSecuritySwitches.set(key, form[key])
+  }
+}
+
 async function loadSettings() {
   loading.value = true;
   loadFailed.value = false;
@@ -12015,6 +12024,7 @@ async function loadSettings() {
     }
 
     // Load web search emulation config separately
+    rememberSecuritySwitches();
     await loadWebSearchConfig();
     await loadCreativeModelCandidates();
   } catch (error: unknown) {
@@ -12368,9 +12378,6 @@ async function saveSettings() {
       promo_code_enabled: form.promo_code_enabled,
       invitation_code_enabled: form.invitation_code_enabled,
       password_reset_enabled: form.password_reset_enabled,
-      totp_enabled: form.totp_enabled,
-      session_binding_enabled: form.session_binding_enabled,
-      step_up_enabled: form.step_up_enabled,
       // 清空数字框时 v-model.number 会得到空串，后端 int 字段解析空串会 400 拒绝整次保存；
       // 空/非法值回退默认 180（与后端 parseAuditLogRetentionDays("") 语义一致，0 仍表示永久保留）。
       audit_log_retention_days: Number.isFinite(form.audit_log_retention_days)
@@ -12745,6 +12752,12 @@ async function saveSettings() {
     );
     appendAuthSourceDefaultsToUpdateRequest(payload, authSourceDefaults);
 
+    for (const [key, saved] of savedSecuritySwitches) {
+      if (form[key] !== saved) {
+        payload[key] = form[key];
+      }
+    }
+
     const updated = await settingsStepUp.run(() =>
       adminAPI.settings.updateSettings(payload),
     );
@@ -12756,6 +12769,7 @@ async function saveSettings() {
         (form as Record<string, unknown>)[key] = value;
       }
     }
+    rememberSecuritySwitches();
     Object.assign(authSourceDefaults, buildAuthSourceDefaultsState(updated));
     form.payment_recharge_bonus_tiers = normalizeRechargeBonusTiers(updated.payment_recharge_bonus_tiers);
     form.payment_recharge_bonus_mode = normalizeRechargeBonusMode(updated.payment_recharge_bonus_mode);

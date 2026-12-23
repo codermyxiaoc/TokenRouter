@@ -803,6 +803,15 @@ func (s *BillingService) initFallbackPricing() {
 	// ---- 智谱 GLM（Z.AI）----
 	// 资料来源：https://docs.z.ai/guides/overview/pricing（美元/百万 token）
 	// CacheReadPricePerToken 对应缓存命中价；未公开缓存写入价时按 0 处理。
+	// 智谱新版与视觉型号独立计价，防止系列匹配覆盖免费和低价型号。
+	s.fallbackPrices["glm-5.4"] = &ModelPricing{InputPricePerToken: 1.4e-6, OutputPricePerToken: 4.4e-6, CacheReadPricePerToken: 0.26e-6}
+	s.fallbackPrices["glm-5.3"] = s.fallbackPrices["glm-5.4"]
+	s.fallbackPrices["glm-5.3-flashx"] = &ModelPricing{InputPricePerToken: 0.37e-6, OutputPricePerToken: 1.25e-6, CacheReadPricePerToken: 0.075e-6}
+	s.fallbackPrices["glm-5.3-flash"] = &ModelPricing{InputPricePerToken: 0.15e-6, OutputPricePerToken: 0.5e-6, CacheReadPricePerToken: 0.03e-6}
+	s.fallbackPrices["glm-4.6v"] = &ModelPricing{InputPricePerToken: 0.30e-6, OutputPricePerToken: 0.90e-6, CacheReadPricePerToken: 0.05e-6}
+	s.fallbackPrices["glm-4.6v-flashx"] = &ModelPricing{InputPricePerToken: 0.04e-6, OutputPricePerToken: 0.40e-6, CacheReadPricePerToken: 0.004e-6}
+	s.fallbackPrices["glm-4.6v-flash"] = &ModelPricing{}
+	s.fallbackPrices["glm-4.5v"] = &ModelPricing{InputPricePerToken: 0.60e-6, OutputPricePerToken: 1.8e-6, CacheReadPricePerToken: 0.11e-6}
 	// GLM-5.2 与 GLM-5.1 的公开价格一致。
 	s.fallbackPrices["glm-5.2"] = &ModelPricing{
 		InputPricePerToken:     1.4e-6,
@@ -894,16 +903,19 @@ func (s *BillingService) initFallbackPricing() {
 	s.fallbackPrices["k3.1-pro"] = &ModelPricing{InputPricePerToken: 2e-6, OutputPricePerToken: 10e-6, CacheReadPricePerToken: 0.2e-6, CacheCreationPricePerToken: 2e-6, CacheCreation5mPrice: 2e-6, CacheCreation1hPrice: 4e-6, SupportsCacheBreakdown: true}
 	s.fallbackPrices["k3.1-pro-highspeed"] = &ModelPricing{InputPricePerToken: 4e-6, OutputPricePerToken: 20e-6, CacheReadPricePerToken: 0.2e-6, CacheCreationPricePerToken: 4e-6, CacheCreation5mPrice: 4e-6, CacheCreation1hPrice: 8e-6, SupportsCacheBreakdown: true}
 	s.fallbackPrices["minimax-m4"] = &ModelPricing{InputPricePerToken: 0.80e-6, OutputPricePerToken: 3.10e-6, CacheReadPricePerToken: 0.05e-6}
+	s.fallbackPrices["minimax-m4-highspeed"] = &ModelPricing{InputPricePerToken: 1.60e-6, OutputPricePerToken: 6.20e-6, CacheReadPricePerToken: 0.10e-6}
+	s.fallbackPrices["kimi-k2.7-code"] = &ModelPricing{InputPricePerToken: 0.95e-6, OutputPricePerToken: 4e-6, CacheReadPricePerToken: 0.19e-6}
+	s.fallbackPrices["kimi-k2.7-code-highspeed"] = &ModelPricing{InputPricePerToken: 1.9e-6, OutputPricePerToken: 8e-6, CacheReadPricePerToken: 0.38e-6}
 	s.fallbackPrices["kimi-k3"] = &ModelPricing{
-		InputPricePerToken:     3e-6,
-		OutputPricePerToken:    15e-6,
-		CacheReadPricePerToken: 0.30e-6,
-		SupportsCacheBreakdown: false,
+		InputPricePerToken:         3e-6,
+		OutputPricePerToken:        15e-6,
+		CacheReadPricePerToken:     0.30e-6,
+		CacheCreationPricePerToken: 3e-6, CacheCreation5mPrice: 3e-6, CacheCreation1hPrice: 6e-6, SupportsCacheBreakdown: true,
 	}
 	s.fallbackPrices["kimi-k2.6"] = &ModelPricing{
 		InputPricePerToken:     0.95e-6,
 		OutputPricePerToken:    4e-6,
-		CacheReadPricePerToken: 0.15e-6,
+		CacheReadPricePerToken: 0.16e-6,
 		SupportsCacheBreakdown: false,
 	}
 	// kimi-for-coding 走 Kimi Coding 接口，按当前 K2.6 coding 档位兜底计费。
@@ -1093,7 +1105,9 @@ func (s *BillingService) initFallbackPricing() {
 
 // getFallbackPricing 根据模型系列获取回退价格
 func (s *BillingService) getFallbackPricing(model string) *ModelPricing {
-	if strings.EqualFold(strings.TrimSpace(model), "jev-latest") {
+	// 只给上游列明的具体版本应用 Jev 标准价；保留公开自定义模型的缺价告警。
+	switch strings.ToLower(strings.TrimSpace(model)) {
+	case "jev-latest", "jev-1.16.0", "jev-1.14.0", "jev-1.13.0", "jev-preview":
 		return s.fallbackPrices["jev-latest"]
 	}
 	modelLower := normalizeAntigravityClaudeTierAlias(strings.ToLower(model))
@@ -1107,10 +1121,10 @@ func (s *BillingService) getFallbackPricing(model string) *ModelPricing {
 		}
 	}
 	// Sonnet 5.5 缓存读取为输入价 $2/MTok 的 5%（同步上游 v0.2.22）。
-	if claude.IsSonnet55Model(modelLower) {
+	if claude.IsSonnet55Model(modelLower) || claude.Claude56ModelID(modelLower) == "claude-sonnet-5-6" {
 		return &ModelPricing{InputPricePerToken: 2e-6, OutputPricePerToken: 10e-6, CacheCreationPricePerToken: 2.5e-6, CacheReadPricePerToken: 0.1e-6, CacheCreation5mPrice: 2.5e-6, CacheCreation1hPrice: 4e-6, SupportsCacheBreakdown: true}
 	}
-	if claude.IsOpus55Model(modelLower) {
+	if claude.IsOpus55Model(modelLower) || claude.Claude56ModelID(modelLower) == "claude-opus-5-6" {
 		return s.fallbackPrices["claude-opus-5-5"]
 	}
 
@@ -1218,6 +1232,21 @@ func (s *BillingService) getFallbackPricing(model string) *ModelPricing {
 	if strings.HasPrefix(modelLower, "deepseek-") {
 		return s.fallbackPrices["deepseek-v4-flash"]
 	}
+	id := lastOpenAIModelSegment(modelLower)
+	switch id {
+	case "glm-4.6v", "glm-4.6v-flash", "glm-4.6v-flashx", "glm-4.5v", "kimi-k2.7-code", "kimi-k2.7-code-highspeed", "minimax-m4-highspeed":
+		return s.fallbackPrices[id]
+	case "kimi-for-coding-highspeed":
+		return s.fallbackPrices["kimi-k2.7-code-highspeed"]
+	}
+	for _, version := range []string{"glm-5.4", "glm-5.3-flashx", "glm-5.3-flash", "glm-5.3"} {
+		if id == version || strings.HasPrefix(id, version+"-") {
+			return s.fallbackPrices[version]
+		}
+	}
+	if id == "glm-5.3flashx" {
+		return s.fallbackPrices["glm-5.3-flashx"]
+	}
 	// 带小数点的具体型号必须先于裸 glm-5 匹配，避免被子串规则抢走。
 	if strings.Contains(modelLower, "glm-5.2") {
 		return s.fallbackPrices["glm-5.2"]
@@ -1267,7 +1296,7 @@ func (s *BillingService) getFallbackPricing(model string) *ModelPricing {
 	// Kimi Code 使用无厂商前缀的 bare ID；这里只做完整 ID 或路径尾段匹配，
 	// 避免把客户端上下文语法 kimi-k3[1m] 和其他近似名称误计为 K3。
 	if isKimiK31Model(modelLower) || lastOpenAIModelSegment(modelLower) == "minimax-m4" {
-		return s.fallbackPrices[lastOpenAIModelSegment(modelLower)]
+		return s.fallbackPrices[strings.TrimPrefix(lastOpenAIModelSegment(modelLower), "kimi-")]
 	}
 	if modelLower == "kimi-k3" || strings.HasSuffix(modelLower, "/kimi-k3") ||
 		modelLower == "k3" || modelLower == "k3-256k" ||
@@ -2308,6 +2337,7 @@ type ImagePriceConfig struct {
 	Price1K *float64 // 1K 尺寸价格（nil 表示使用默认值）
 	Price2K *float64 // 2K 尺寸价格（nil 表示使用默认值）
 	Price4K *float64 // 4K 尺寸价格（nil 表示使用默认值）
+	Price8K *float64 // 8K 尺寸价格（nil 表示使用默认值）
 }
 
 // ModelDisplayPricing 是面向前端展示的模型价格快照。
@@ -2340,6 +2370,7 @@ type ModelDisplayPricing struct {
 	ImagePrice1K                   float64
 	ImagePrice2K                   float64
 	ImagePrice4K                   float64
+	ImagePrice8K                   float64
 	VideoPrices                    []ModelDisplayVideoPrice
 	VideoImageInputPricing         *VideoImageInputPricing
 	VideoFallbackPrice             *float64
@@ -2407,10 +2438,16 @@ func (s *BillingService) getDisplayPricing(model string, rateMultiplier float64,
 
 	rawPricing := s.getRawModelPricing(model)
 	if hasExplicitImageGenerationPricing(rawPricing) || looksLikeImageModel(model) {
+		// 只对支持 8K 的模型和显式配置的价格展示该档，不扩大其他模型能力。
+		var price8K float64
+		if isGeminiNanoBanana3Model(model) || groupConfig != nil && groupConfig.Price8K != nil {
+			price8K = s.getImageUnitPrice(model, "8K", groupConfig) * imageRateMultiplier
+		}
 		return buildImageDisplayPricing(
 			s.getImageUnitPrice(model, "1K", groupConfig)*imageRateMultiplier,
 			s.getImageUnitPrice(model, "2K", groupConfig)*imageRateMultiplier,
 			s.getImageUnitPrice(model, "4K", groupConfig)*imageRateMultiplier,
+			price8K,
 		)
 	}
 
@@ -2470,13 +2507,18 @@ func displayPricingFromResolved(model string, rateMultiplier float64, imageRateM
 			return ModelDisplayPricing{}, false
 		}
 		price1K, price2K, price4K := resolvedImageTierPrices(resolved)
-		if price1K <= 0 && price2K <= 0 && price4K <= 0 && !resolved.HasEffectiveOverridePricing() {
+		price8K := resolvedRequestTierPrice(resolved.RequestTiers, "8K", 0)
+		if isGeminiNanoBanana3Model(model) {
+			price8K = resolvedRequestTierPrice(resolved.RequestTiers, "8K", resolved.DefaultPerRequestPrice)
+		}
+		if price1K <= 0 && price2K <= 0 && price4K <= 0 && price8K <= 0 && !resolved.HasEffectiveOverridePricing() {
 			return ModelDisplayPricing{}, false
 		}
 		return buildImageDisplayPricing(
 			price1K*imageRateMultiplier,
 			price2K*imageRateMultiplier,
 			price4K*imageRateMultiplier,
+			price8K*imageRateMultiplier,
 		), true
 	default:
 		return ModelDisplayPricing{}, false
@@ -2799,13 +2841,14 @@ func buildTokenIntervalDisplayPricing(intervals []ModelDisplayPricingInterval) M
 	}
 }
 
-func buildImageDisplayPricing(price1K, price2K, price4K float64) ModelDisplayPricing {
+func buildImageDisplayPricing(price1K, price2K, price4K, price8K float64) ModelDisplayPricing {
 	return ModelDisplayPricing{
 		PricingMode:  "image",
 		PriceStatus:  "priced",
 		ImagePrice1K: price1K,
 		ImagePrice2K: price2K,
 		ImagePrice4K: price4K,
+		ImagePrice8K: price8K,
 	}
 }
 
@@ -2955,7 +2998,7 @@ func (s *BillingService) CalculateAudioCost(mode string, durationOrUnits float64
 
 // CalculateImageCost 计算图片生成费用
 // model: 请求的模型名称（用于获取 LiteLLM 默认价格）
-// imageSize: 图片尺寸 "1K", "2K", "4K"
+// imageSize: 图片尺寸 "1K", "2K", "4K", "8K"
 // imageCount: 生成的图片数量
 // groupConfig: 分组配置的价格（可能为 nil，表示使用默认值）
 // rateMultiplier: 费率倍数
@@ -3030,6 +3073,10 @@ func (s *BillingService) getImageUnitPrice(model string, imageSize string, group
 			if groupConfig.Price4K != nil {
 				return *groupConfig.Price4K
 			}
+		case "8K":
+			if groupConfig.Price8K != nil {
+				return *groupConfig.Price8K
+			}
 		}
 	}
 
@@ -3067,6 +3114,9 @@ func (s *BillingService) getDefaultImagePrice(model string, imageSize string) fl
 	if price, ok := getDefaultGrokImagineImagePrice(model, imageSize); ok {
 		return price
 	}
+	if price, ok := getDefaultGeminiNanoBanana3ImagePrice(model, imageSize); ok {
+		return price
+	}
 
 	basePrice := 0.0
 
@@ -3083,15 +3133,41 @@ func (s *BillingService) getDefaultImagePrice(model string, imageSize string) fl
 		basePrice = defaultImageGenerationPrice
 	}
 
-	// 2K 尺寸 1.5 倍，4K 尺寸翻倍
+	// 2K 尺寸 1.5 倍，4K 尺寸翻倍，8K 尺寸 4 倍
 	if imageSize == "2K" {
 		return basePrice * 1.5
 	}
 	if imageSize == "4K" {
 		return basePrice * 2
 	}
+	if imageSize == "8K" {
+		return basePrice * 4
+	}
 
 	return basePrice
+}
+
+func isGeminiNanoBanana3Model(model string) bool {
+	normalized := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(model)), "models/")
+	return normalized == "gemini-nano-banana-3" || strings.HasPrefix(normalized, "gemini-nano-banana-3-")
+}
+
+func getDefaultGeminiNanoBanana3ImagePrice(model string, imageSize string) (float64, bool) {
+	if !isGeminiNanoBanana3Model(model) {
+		return 0, false
+	}
+	switch NormalizeImageBillingTierOrDefault(imageSize) {
+	case ImageBillingSize1K:
+		return 0.0336, true
+	case ImageBillingSize2K:
+		return 0.0504, true
+	case ImageBillingSize4K:
+		return 0.1130, true
+	case ImageBillingSize8K:
+		return 0.3402, true
+	default:
+		return 0.0504, true
+	}
 }
 
 func (s *BillingService) getRawModelPricing(model string) *LiteLLMModelPricing {
@@ -3128,7 +3204,7 @@ func looksLikeImageModel(model string) bool {
 		return false
 	}
 
-	return strings.Contains(model, "-image") ||
+	return isGeminiNanoBanana3Model(model) || strings.Contains(model, "-image") ||
 		strings.Contains(model, "image-") ||
 		strings.Contains(model, "/image") ||
 		strings.HasPrefix(model, "imagen-") ||
@@ -3176,7 +3252,7 @@ func getGrokImagineImageTierPrice(imageSize string, price1K float64, price2K flo
 	switch NormalizeImageBillingTierOrDefault(imageSize) {
 	case ImageBillingSize1K:
 		return price1K
-	case ImageBillingSize2K, ImageBillingSize4K:
+	case ImageBillingSize2K, ImageBillingSize4K, ImageBillingSize8K:
 		return price2K
 	default:
 		return price2K

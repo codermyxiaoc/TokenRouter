@@ -162,8 +162,8 @@ func kimiUsedRatioTier(body []byte, key, window string) (CNQuotaTier, bool) {
 	}, true
 }
 
-// parseMiniMaxUsageTiers 只读取 general 编程套餐，把剩余百分比转为已用百分比。
-// 周窗口仅在 current_weekly_status=1 时存在；异常数值使整份响应失效，不能伪装成额度恢复。
+// parseMiniMaxUsageTiers 只读取 general 编程套餐，兼容 M Plan 已用百分比和旧剩余百分比。
+// 周窗口在启用或耗尽时存在；异常数值使整份响应失效，不能伪装成额度恢复。
 func parseMiniMaxUsageTiers(body []byte) []CNQuotaTier {
 	remains := gjson.GetBytes(body, "model_remains")
 	if !remains.IsArray() {
@@ -180,28 +180,26 @@ func parseMiniMaxUsageTiers(body []byte) []CNQuotaTier {
 	if !general.Exists() {
 		return nil
 	}
-	parseTier := func(window, remainingField, resetField string) (CNQuotaTier, bool) {
-		remaining, ok := cnParseF64(general.Get(remainingField).Value())
-		if !ok || !validFiniteNumber(remaining) || remaining < 0 || remaining > 100 {
-			return CNQuotaTier{}, false
+	var tiers []CNQuotaTier
+	for _, w := range []struct{ name, prefix, reset string }{{"5h", "current_interval", "end_time"}, {"weekly", "current_weekly", "weekly_end_time"}} {
+		status := general.Get(w.prefix + "_status").Int()
+		if status == 3 || w.name == "weekly" && status != 1 && status != 2 {
+			continue
 		}
-		return CNQuotaTier{
-			Window:      window,
-			UsedPercent: 100 - remaining,
-			ResetAt:     cnNormalizeResetTime(general.Get(resetField).Value()),
-		}, true
-	}
-	fiveHour, ok := parseTier("5h", "current_interval_remaining_percent", "end_time")
-	if !ok {
-		return nil
-	}
-	tiers := []CNQuotaTier{fiveHour}
-	if general.Get("current_weekly_status").Int() == 1 {
-		weekly, ok := parseTier("weekly", "current_weekly_remaining_percent", "weekly_end_time")
-		if !ok {
-			return nil
+		used := 100.0
+		if status != 2 {
+			var ok bool
+			if raw := general.Get(w.prefix + "_used_percent"); raw.Exists() {
+				used, ok = cnParseF64(strings.TrimSuffix(strings.TrimSpace(raw.String()), "%"))
+			} else {
+				used, ok = cnParseF64(general.Get(w.prefix + "_remaining_percent").Value())
+				used = 100 - used
+			}
+			if !ok || !validFiniteNumber(used) || used < 0 || used > 100 {
+				return nil
+			}
 		}
-		tiers = append(tiers, weekly)
+		tiers = append(tiers, CNQuotaTier{Window: w.name, UsedPercent: used, ResetAt: cnNormalizeResetTime(general.Get(w.reset).Value())})
 	}
 	return tiers
 }

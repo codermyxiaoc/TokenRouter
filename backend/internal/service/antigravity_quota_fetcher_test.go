@@ -28,9 +28,12 @@ func TestNormalizeTier(t *testing.T) {
 	}{
 		{name: "empty string", raw: "", expected: ""},
 		{name: "free-tier", raw: "free-tier", expected: "FREE"},
+		{name: "g1-plus-tier", raw: "g1-plus-tier", expected: "PLUS"},
 		{name: "g1-pro-tier", raw: "g1-pro-tier", expected: "PRO"},
+		{name: "g1-pro-plus-tier stays PRO", raw: "g1-pro-plus-tier", expected: "PRO"},
 		{name: "g1-ultra-tier", raw: "g1-ultra-tier", expected: "ULTRA"},
 		{name: "unknown-something", raw: "unknown-something", expected: "UNKNOWN"},
+		{name: "Google AI Plus contains plus keyword", raw: "Google AI Plus", expected: "PLUS"},
 		{name: "Google AI Pro contains pro keyword", raw: "Google AI Pro", expected: "PRO"},
 		{name: "case insensitive FREE", raw: "FREE-TIER", expected: "FREE"},
 		{name: "case insensitive Ultra", raw: "Ultra Plan", expected: "ULTRA"},
@@ -598,7 +601,7 @@ func TestFetchQuotaFollowsForwardEndpoint(t *testing.T) {
 	oldURLs := antigravity.BaseURLs
 	t.Cleanup(func() { antigravity.BaseURLs = oldURLs })
 	antigravity.BaseURLs = []string{prod.URL, daily.URL}
-	for _, tc := range []struct{ plan, override, model string }{{"Ultra", "", "daily-model"}, {"Free", "", "prod-model"}, {"Ultra", "prod", "prod-model"}, {"Free", "daily", "daily-model"}} {
+	for _, tc := range []struct{ plan, override, model string }{{"Ultra", "", "daily-model"}, {"Free", "", "daily-model"}, {"", "", "prod-model"}, {"Ultra", "prod", "prod-model"}, {"Free", "daily", "daily-model"}} {
 		t.Run(tc.plan+tc.override, func(t *testing.T) {
 			t.Setenv(antigravityForwardBaseURLEnv, tc.override)
 			acct := &Account{Platform: PlatformAntigravity, Type: AccountTypeOAuth, Credentials: map[string]any{"access_token": "token", "project_id": "project", "plan_type": tc.plan}}

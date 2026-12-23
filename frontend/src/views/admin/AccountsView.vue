@@ -359,6 +359,7 @@
               :upstream-usage-loading="upstreamUsageLoadingByAccountId[String(row.id)] === true"
               :request-upstream-usage="requestUpstreamUsage"
               @account-updated="handleAccountUpdated"
+              @account-error="applyQuotaAccountError"
               @usage-loaded="handleAccountUsageLoaded(row.id, $event)"
             />
           </template>
@@ -2861,6 +2862,11 @@ const patchAccountInList = (updatedAccount: Account) => {
   nextAccounts[index] = mergedAccount
   accounts.value = nextAccounts
   syncAccountRefs(mergedAccount)
+}
+// 只更新服务端确认已停调的凭据所属账号，影子账号不代替母账号。
+const applyQuotaAccountError = ({ id, message }: {id: number; message: string}) => {
+  const target = accounts.value.find(a => a.id === id)
+  if (target) handleAccountUpdated({ ...target, status: 'error', schedulable: false, error_message: message })
 }
 const handleAccountUpdated = (updatedAccount: Account) => {
   invalidateUpstreamUsageCache(updatedAccount.id)

@@ -111,17 +111,28 @@ func prepareGPT63Body(ctx context.Context, body []byte, model string) ([]byte, e
 			}
 		}
 	}
-	items := gjson.GetBytes(body, "include")
-	if items.IsArray() {
-		values := items.Array()
-		for i := len(values) - 1; i >= 0; i-- {
-			if values[i].String() == "message.output_text.logprobs" {
-				var err error
-				body, err = sjson.DeleteBytes(body, fmt.Sprintf("include.%d", i))
-				if err != nil {
-					return nil, err
-				}
+	// 删除多个不支持的声明时只拼接一次，保留未修改标记的原始数值与编码。
+	if items := parseRawJSONView(body).Get("include"); items.IsArray() {
+		var kept []string
+		removed := false
+		items.ForEach(func(_, item gjson.Result) bool {
+			if item.String() == "message.output_text.logprobs" {
+				removed = true
+			} else {
+				kept = append(kept, item.Raw)
 			}
+			return true
+		})
+		if removed {
+			edit, ok := newJSONSpanEdit(items, "["+strings.Join(kept, ",")+"]")
+			if !ok {
+				return nil, fmt.Errorf("invalid GPT-6.3 include span")
+			}
+			next, ok := applyJSONSpanEdits(body, []jsonSpanEdit{edit})
+			if !ok {
+				return nil, fmt.Errorf("invalid GPT-6.3 include edit")
+			}
+			body = next
 		}
 	}
 	return body, nil

@@ -37,14 +37,14 @@ func ApplyNativeToolSearch(req *AnthropicRequest, out *ResponsesRequest) error {
 		kept = append(kept, t)
 	}
 	tools := convertAnthropicToolsToResponses(kept)
-	for i, t := range kept {
+	for i, t := range tools {
 		if t.Name == ToolSearchToolName {
 			// Codex 的搜索声明省略名称和 strict。
 			tools[i] = ResponsesTool{
 				Type:        "tool_search",
 				Execution:   "client",
 				Description: t.Description,
-				Parameters:  normalizeToolParameters(t.InputSchema),
+				Parameters:  t.Parameters,
 			}
 		}
 	}
@@ -101,7 +101,7 @@ func ApplyNativeToolSearch(req *AnthropicRequest, out *ResponsesRequest) error {
 			loaded := make([]any, 0, len(names))
 			for _, name := range names {
 				t, ok := schemas[name]
-				if !ok {
+				if !ok || unsupportedAnthropicServerTool(t.Type) {
 					continue
 				}
 				loaded = append(loaded, map[string]any{

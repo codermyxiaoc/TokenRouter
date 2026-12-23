@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/TokenFlux/TokenRouter/internal/pkg/antigravity"
 	"github.com/TokenFlux/TokenRouter/internal/pkg/gemini"
@@ -292,6 +293,15 @@ func (h *GatewayHandler) GeminiV1BetaGetModel(c *gin.Context) {
 // POST /v1beta/models/{model}:streamGenerateContent?alt=sse
 // @project-doc docs/interfaces/gemini_upstream.md#gemini_protocol_dispatch
 func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
+	h.forwardGeminiNative(c, false)
+}
+
+// GeminiV1BetaInteractions 复用原生分组权限、内容审查、账号调度、故障转移与计费。
+func (h *GatewayHandler) GeminiV1BetaInteractions(c *gin.Context) {
+	h.forwardGeminiNative(c, true)
+}
+
+func (h *GatewayHandler) forwardGeminiNative(c *gin.Context, interactions bool) {
 	defer finishImageAttemptRequest(c, func() { googleError(c, http.StatusGatewayTimeout, "Image generation timed out") })
 	apiKey, ok := middleware.GetAPIKeyFromContext(c)
 	if !ok || apiKey == nil {
@@ -319,20 +329,30 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 		}
 	}
 
-	modelName, action, err := parseGeminiModelAction(strings.TrimPrefix(c.Param("modelAction"), "/"))
-	if err != nil {
-		googleError(c, http.StatusNotFound, err.Error())
-		return
-	}
-	// URL 里的模型名最终会被拼进上游 /v1beta/models/{model}:{action}，
-	// 先在入口校验片段合规性，见 service/upstream_path_guard.go。
-	if !service.IsSafeGeminiModelPathSegment(modelName) {
-		googleError(c, http.StatusBadRequest, "Invalid model in URL")
+	if interactions && (middleware.HasForcePlatform(c) || apiKey.Group == nil || apiKey.Group.Platform != service.PlatformGemini) {
+		googleError(c, http.StatusBadRequest, "Interactions requires a Gemini group")
 		return
 	}
 
-	stream := action == "streamGenerateContent"
-	reqLog = reqLog.With(zap.String("model", modelName), zap.String("action", action), zap.Bool("stream", stream))
+	var modelName, action, previousInteractionID string
+	var stream bool
+	var err error
+	if !interactions {
+		modelName, action, err = parseGeminiModelAction(strings.TrimPrefix(c.Param("modelAction"), "/"))
+		if err != nil {
+			googleError(c, http.StatusNotFound, err.Error())
+			return
+		}
+		// URL 里的模型名最终会被拼进上游 /v1beta/models/{model}:{action}，
+		// 先在入口校验片段合规性，见 service/upstream_path_guard.go。
+		if !service.IsSafeGeminiModelPathSegment(modelName) {
+			googleError(c, http.StatusBadRequest, "Invalid model in URL")
+			return
+		}
+
+		stream = action == "streamGenerateContent"
+
+	}
 
 	body, err := pkghttputil.ReadRequestBodyWithPrealloc(c.Request)
 	if err != nil {
@@ -348,6 +368,15 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 		return
 	}
 
+	if interactions {
+		action = "interactions"
+		modelName, previousInteractionID, stream, err = service.ParseGeminiInteractionRequest(body)
+		if err != nil {
+			googleError(c, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	reqLog = reqLog.With(zap.String("model", modelName), zap.String("action", action), zap.Bool("stream", stream))
 	setOpsRequestContext(c, modelName, stream)
 	setOpsEndpointContext(c, "", int16(service.RequestTypeFromLegacy(stream, false)))
 	// 用户提示词替换必须早于内容审计、会话 hash 和转发，避免审计与上游请求不一致。
@@ -416,11 +445,11 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 	// 3) select account (sticky session based on request body)
 	// 优先使用 Gemini CLI 的会话标识（privileged-user-id + tmp 目录哈希）
 	sessionHash := ""
-	if cachedContentBinding == nil {
+	if !interactions && cachedContentBinding == nil {
 		sessionHash = extractGeminiCLISessionHash(c, body)
 	}
 	explicitGeminiCLISession := sessionHash != ""
-	if sessionHash == "" && cachedContentBinding == nil {
+	if !interactions && sessionHash == "" && cachedContentBinding == nil {
 		// 其他客户端：按 API Key + 模型 + tools + systemInstruction + 第一条 user contents 的 parts 生成内容哈希，
 		// 对话追加轮次时哈希保持不变，避免每轮换号丢失上游缓存（仅同步上游的哈希部分，保留 ForceCacheBilling）。
 		sessionHash = service.GenerateGeminiContentSessionHash(apiKey.ID, reqModel, body)
@@ -428,6 +457,9 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 	sessionKey := sessionHash
 	if sessionHash != "" {
 		sessionKey = "gemini:" + sessionHash
+	}
+	if previousInteractionID != "" {
+		sessionKey = geminiInteractionStickyKey(apiKey.ID, previousInteractionID)
 	}
 	if explicitGeminiCLISession {
 		if err := h.ensureGatewaySessionIsolation(c.Request.Context(), apiKey, authSubject.UserID, service.SessionIsolationSourceGemini, sessionKey); handleGeminiSessionIsolationError(c, err) {
@@ -455,7 +487,7 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 	var geminiPrefixHash string
 	var geminiSessionUUID string
 	var matchedDigestChain string
-	useDigestFallback := sessionBoundAccountID == 0 && cachedContentBinding == nil
+	useDigestFallback := !interactions && sessionBoundAccountID == 0 && cachedContentBinding == nil
 
 	if useDigestFallback {
 		// 解析 Gemini 请求体
@@ -502,7 +534,8 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 					if sessionKey == "" {
 						sessionKey = service.GenerateGeminiDigestSessionKey(geminiPrefixHash, foundUUID)
 					}
-					_ = h.gatewayService.BindStickySession(c.Request.Context(), apiKey.GroupID, sessionKey, foundAccountID)
+					// 摘要匹配只是当前请求的候选，成功转发后才写入持久绑定。
+					c.Request = c.Request.WithContext(service.WithPrefetchedStickySession(c.Request.Context(), foundAccountID, derefGroupID(apiKey.GroupID), h.metadataBridgeEnabled()))
 				} else {
 					// 生成新的会话 UUID
 					geminiSessionUUID = uuid.New().String()
@@ -519,14 +552,23 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 	hasBoundSession := sessionKey != "" && sessionBoundAccountID > 0
 	cleanedForUnknownBinding := false
 
+	// 会话只允许原 Key 在原分组续接，禁止缓存未命中时换账号重放上游状态。
+	if previousInteractionID != "" && !hasBoundSession {
+		googleError(c, http.StatusNotFound, "Previous interaction not found or expired")
+		return
+	}
 	maxAccountSwitches := h.maxAccountSwitchesGemini
+	requireOriginalAccount := cachedContentBinding != nil || previousInteractionID != ""
+	var skippedIncompatible bool
 	var cachedContentExclusions map[int64]struct{}
 	if cachedContentBinding != nil {
 		// 缓存只存在于绑定账号：排除分组内其余账号，失败不换号。
-		maxAccountSwitches = 0
 		sessionBoundAccountID = cachedContentBinding.AccountID
 		c.Request = c.Request.WithContext(service.WithGeminiCachedContentBound(c.Request.Context()))
-		cachedContentExclusions, err = h.gatewayService.GeminiExplicitCacheExclusions(c.Request.Context(), apiKey.GroupID, cachedContentBinding.AccountID)
+	}
+	if requireOriginalAccount {
+		maxAccountSwitches = 0
+		cachedContentExclusions, err = h.gatewayService.GeminiExplicitCacheExclusions(c.Request.Context(), apiKey.GroupID, sessionBoundAccountID)
 		if err != nil {
 			reqLog.Warn("gemini.cached_content.list_accounts_failed", zap.Error(err))
 			googleError(c, http.StatusServiceUnavailable, geminiCachedContentUnavailableMessage)
@@ -534,7 +576,8 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 		}
 	}
 	fs := NewFailoverState(maxAccountSwitches, hasBoundSession)
-	slotRetry := &accountSlotReschedule{excluded: fs.FailedAccountIDs, switches: &fs.SwitchCount, maximum: fs.MaxSwitches, requiredAccount: cachedContentBinding != nil}
+	fs.SetBoundAccountID(sessionBoundAccountID)
+	slotRetry := &accountSlotReschedule{excluded: fs.FailedAccountIDs, switches: &fs.SwitchCount, maximum: fs.MaxSwitches, requiredAccount: requireOriginalAccount}
 
 	// 只有 Antigravity 账号实际需要同号重试或限流预检查时才读取快照。
 	c.Request = c.Request.WithContext(h.gatewayService.WithSingleAntigravityAccountGroupProbe(c.Request.Context(), apiKey.GroupID))
@@ -545,8 +588,8 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 		if cachedContentExclusions != nil {
 			excludedAccountIDs = mergeAccountIDSets(cachedContentExclusions, fs.FailedAccountIDs)
 		}
-		selection, err := h.gatewayService.SelectAccountWithLoadAwareness(c.Request.Context(), apiKey.GroupID, sessionKey, reqModel, excludedAccountIDs, "", int64(0)) // Gemini 不使用会话限制
-		if err == nil && cachedContentBinding != nil && selection.Account.ID != cachedContentBinding.AccountID {
+		selection, err := h.gatewayService.SelectAccountWithLoadAwareness(service.WithGatewayStickyOnSuccess(c.Request.Context()), apiKey.GroupID, sessionKey, reqModel, excludedAccountIDs, "", int64(0)) // Gemini 不使用会话限制
+		if err == nil && requireOriginalAccount && selection.Account.ID != sessionBoundAccountID {
 			if selection.Acquired && selection.ReleaseFunc != nil {
 				selection.ReleaseFunc()
 			}
@@ -555,6 +598,14 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 		if err != nil {
 			// 选号期间取消不能改写成容量不足，也不能开始下一次上游请求。
 			if failoverClientGone(c) {
+				return
+			}
+			if previousInteractionID != "" {
+				googleError(c, http.StatusServiceUnavailable, "Previous interaction account is unavailable")
+				return
+			}
+			if skippedIncompatible && fs.LastFailoverErr == nil && fs.SwitchCount == 0 {
+				googleError(c, http.StatusBadRequest, "No compatible Gemini accounts available for Interactions API")
 				return
 			}
 			if cachedContentBinding != nil {
@@ -602,6 +653,14 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 			}
 		}
 		account := selection.Account
+		if interactions && !service.IsGeminiInteractionsSupportedAccount(account) {
+			if selection.Acquired && selection.ReleaseFunc != nil {
+				selection.ReleaseFunc()
+			}
+			skippedIncompatible = true
+			fs.FailedAccountIDs[account.ID] = struct{}{}
+			continue
+		}
 		if account.Platform == service.PlatformAntigravity && !service.IsAntigravityGeminiAccountModel(c.Request.Context(), account, modelName) {
 			if selection.Acquired && selection.ReleaseFunc != nil {
 				selection.ReleaseFunc()
@@ -613,7 +672,7 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 
 		// 检测账号切换：如果粘性会话绑定的账号与当前选择的账号不同，清除 thoughtSignature
 		// 注意：Gemini 原生 API 的 thoughtSignature 与具体上游账号强相关；跨账号透传会导致 400。
-		if sessionBoundAccountID > 0 && sessionBoundAccountID != account.ID {
+		if !interactions && sessionBoundAccountID > 0 && sessionBoundAccountID != account.ID {
 			reqLog.Info("gemini.sticky_session_account_switched",
 				zap.Int64("from_account_id", sessionBoundAccountID),
 				zap.Int64("to_account_id", account.ID),
@@ -699,9 +758,7 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 				geminiConcurrency.DecrementAccountWaitCount(c.Request.Context(), account.ID)
 				accountWaitCounted = false
 			}
-			if err := h.gatewayService.BindStickySession(c.Request.Context(), apiKey.GroupID, sessionKey, account.ID); err != nil {
-				reqLog.Warn("gemini.bind_sticky_session_failed", zap.Int64("account_id", account.ID), zap.Error(err))
-			}
+
 		}
 		// 账号槽位/等待计数需要在超时或断开时安全回收
 		accountReleaseFunc = wrapReleaseOnDone(c.Request.Context(), accountReleaseFunc)
@@ -724,7 +781,10 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 			requestCtx = service.WithAccountSwitchCount(requestCtx, fs.SwitchCount, h.metadataBridgeEnabled())
 		}
 		sessionGroupID := derefGroupID(apiKey.GroupID)
-		if account.Platform == service.PlatformAntigravity && account.Type != service.AccountTypeAPIKey {
+		var interactionID string
+		if interactions {
+			result, interactionID, err = h.geminiCompatService.ForwardInteractions(requestCtx, c, account, modelName, stream, body)
+		} else if account.Platform == service.PlatformAntigravity && account.Type != service.AccountTypeAPIKey {
 			result, err = h.antigravityGatewayService.ForwardGemini(
 				requestCtx,
 				c,
@@ -787,8 +847,23 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 		userAgent := c.GetHeader("User-Agent")
 		clientIP := ip.GetClientIP(c)
 
+		if !upstreamFailed {
+			if bindErr := h.gatewayService.CommitSuccessfulSticky(c.Request.Context(), selection, sessionKey); bindErr != nil {
+				reqLog.Warn("gateway.bind_sticky_session_failed", zap.Int64("account_id", account.ID), zap.Error(bindErr))
+			}
+		}
+
+		if !upstreamFailed && interactionID != "" {
+			bindCtx, cancel := context.WithTimeout(context.WithoutCancel(c.Request.Context()), 5*time.Second)
+			bindErr := h.gatewayService.BindStickySession(bindCtx, apiKey.GroupID, geminiInteractionStickyKey(apiKey.ID, interactionID), account.ID)
+			cancel()
+			if bindErr != nil {
+				reqLog.Warn("gemini.interaction_binding_failed", zap.Int64("account_id", account.ID), zap.Error(bindErr))
+			}
+		}
+
 		// 保存 Gemini 内容摘要会话（用于 Fallback 匹配）
-		if useDigestFallback && geminiDigestChain != "" && geminiPrefixHash != "" {
+		if !upstreamFailed && useDigestFallback && geminiDigestChain != "" && geminiPrefixHash != "" {
 			if err := h.gatewayService.SaveGeminiSession(
 				c.Request.Context(),
 				derefGroupID(apiKey.GroupID),
@@ -807,7 +882,7 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 		inboundEndpoint := GetInboundEndpoint(c)
 		upstreamEndpoint := GetUpstreamEndpoint(c, account.Platform)
 		// ForceCacheBilling 提前拍成标量，避免 worker 闭包保活 failover 状态里的响应体。
-		forceCacheBilling := fs.ForceCacheBilling
+		forceCacheBilling := fs.ForceCacheBillingFor(account.ID)
 		quotaPlatform := service.QuotaPlatform(c.Request.Context(), apiKey)
 		clientSessionID := service.ExtractClientSessionID(c)
 		h.submitUsageRecordTask(c, func(ctx context.Context) {
@@ -1146,4 +1221,10 @@ func (h *GatewayHandler) antigravityGeminiModels(c *gin.Context, apiKey *service
 		models = filterModelsByCustomList(models, nil, apiKey.Group.ModelsListConfig.Models)
 	}
 	return h.gatewayService.FilterAntigravityGeminiModels(c.Request.Context(), apiKey.GroupID, models)
+}
+
+// 不在缓存键中暴露交互标识，按 API Key 隔离同组用户。
+func geminiInteractionStickyKey(apiKeyID int64, interactionID string) string {
+	sum := sha256.Sum256([]byte(strconv.FormatInt(apiKeyID, 10) + ":" + strings.TrimSpace(interactionID)))
+	return "gemini:interaction:" + hex.EncodeToString(sum[:16])
 }

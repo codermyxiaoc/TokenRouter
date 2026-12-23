@@ -322,3 +322,8 @@ func TestNewOpenAIOAuthHandlerKeepsNilQuotaCapabilitiesGuarded(t *testing.T) {
 	require.Nil(t, handler.quotaService)
 	require.Nil(t, handler.rateLimitService)
 }
+
+// 显式刷新与只读查询在测试中返回相同快照。
+func (s *openAIQuotaWorkflowStub) RefreshUsage(ctx context.Context, id int64) (*service.OpenAIQuotaUsage, error) {
+	return s.QueryUsage(ctx, id)
+}

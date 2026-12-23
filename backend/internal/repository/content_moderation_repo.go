@@ -959,8 +959,8 @@ func buildContentModerationLogWhere(filter service.ContentModerationLogFilter) (
 	case "pass", "allow":
 		where = append(where, "l.flagged = FALSE AND l.error = ''")
 	case "error":
-		// 上游图片安全拒绝的原因保存在错误字段中。
-		where = append(where, "l.error <> '' AND l.action <> 'image_safety'")
+		// 上游安全拒绝在错误字段中保留来源，只归入风控留证。
+		where = append(where, "l.error <> '' AND l.action <> 'image_safety' AND l.action NOT IN ('openai_safety', 'claude_safeguard')")
 	}
 	if filter.GroupID != nil {
 		add("l.group_id = $%d", *filter.GroupID)

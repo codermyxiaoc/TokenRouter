@@ -2114,3 +2114,16 @@ func TestGetOpsAPIKeyPrefersPrimaryContextKey(t *testing.T) {
 	require.NotNil(t, got)
 	require.Equal(t, int64(1), got.ID, "已鉴权请求应优先使用正式 api key")
 }
+
+// 新一次账号选择清除旧的请求错误分类，防止后续真正的上游故障误归为客户端 400。
+func TestSetOpsSelectedAccount_ClearsRequestScopedErrorMark(t *testing.T) {
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	service.MarkOpsRequestScopedError(c, "invalid_request_error")
+	require.True(t, service.IsOpsRequestScopedError(c))
+	setOpsSelectedAccount(c, 19, service.PlatformOpenAI)
+	require.False(t, service.IsOpsRequestScopedError(c))
+	errType, code := service.OpsLocalErrorType(c)
+	require.Empty(t, errType)
+	require.Empty(t, code)
+}

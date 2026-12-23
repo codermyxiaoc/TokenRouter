@@ -212,3 +212,72 @@ func TestGetOrCreateFingerprintMissingUserAgentKeepsDefault(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, defaultFingerprint().UserAgent, fingerprint.UserAgent)
 }
+
+func TestGetOrCreateFingerprintRejectsAndHealsThirdPartyUserAgent(t *testing.T) {
+	// 版本取 2.9.0（高于 CLICurrentVersion），保证升级用例长期有效、不会随内置版本递增失效。
+	const desktop3pUA = "claude-cli/2.9.0 (external, claude-desktop-3p, agent-sdk/0.3.330)"
+
+	t.Run("create_falls_back_to_default", func(t *testing.T) {
+		cache := &stubIdentityCache{}
+		svc := NewIdentityService(cache)
+
+		fp, err := svc.GetOrCreateFingerprint(context.Background(), 1, fingerprintHeadersWithUA(desktop3pUA))
+		require.NoError(t, err)
+		require.Equal(t, defaultFingerprint().UserAgent, fp.UserAgent)
+		require.NotContains(t, cache.lastSet.UserAgent, "claude-desktop-3p")
+	})
+
+	t.Run("upgrade_does_not_overwrite_healthy_cache", func(t *testing.T) {
+		healthyUA := "claude-cli/" + claude.CLICurrentVersion + " (external, cli)"
+		cache := &stubIdentityCache{fingerprint: &Fingerprint{
+			UserAgent: healthyUA,
+			ClientID:  "cid-1",
+			UpdatedAt: time.Now().Unix(),
+		}}
+		svc := NewIdentityService(cache)
+
+		fp, err := svc.GetOrCreateFingerprint(context.Background(), 1, fingerprintHeadersWithUA(desktop3pUA))
+		require.NoError(t, err)
+		require.Equal(t, healthyUA, fp.UserAgent)
+		require.Zero(t, cache.setCalls)
+	})
+
+	t.Run("heals_previously_poisoned_cache", func(t *testing.T) {
+		cache := &stubIdentityCache{fingerprint: &Fingerprint{
+			UserAgent: desktop3pUA,
+			ClientID:  "cid-1",
+			UpdatedAt: time.Now().Unix(),
+		}}
+		svc := NewIdentityService(cache)
+
+		fp, err := svc.GetOrCreateFingerprint(context.Background(), 1, fingerprintHeadersWithUA(desktop3pUA))
+		require.NoError(t, err)
+		require.Equal(t, defaultFingerprint().UserAgent, fp.UserAgent)
+		require.Equal(t, 1, cache.setCalls)
+		require.Equal(t, "cid-1", fp.ClientID)
+	})
+}
+
+// sanitizeClaudeOAuthUserAgent 保留合法版本号、去除 -3p 标记；遇到本地构建后缀或哨兵版本时回退默认 UA。
+func TestSanitizeClaudeOAuthUserAgent(t *testing.T) {
+	require.Equal(t,
+		"claude-cli/2.1.330 (external, cli)",
+		sanitizeClaudeOAuthUserAgent("claude-cli/2.1.330 (external, claude-desktop-3p, agent-sdk/0.3.330)"),
+	)
+	require.Equal(t,
+		claude.DefaultUserAgent(),
+		sanitizeClaudeOAuthUserAgent("claude-cli/2.1.330-local (external, claude-desktop-3p)"),
+	)
+	require.Equal(t,
+		claude.DefaultUserAgent(),
+		sanitizeClaudeOAuthUserAgent("claude-cli/999.0.0 (external, claude-desktop-3p)"),
+	)
+	require.Equal(t,
+		claude.DefaultUserAgent(),
+		sanitizeClaudeOAuthUserAgent("claude-desktop-3p/2.1.330 (external, cli)"),
+	)
+	require.Equal(t,
+		"claude-cli/2.1.330 (external, claude-vscode)",
+		sanitizeClaudeOAuthUserAgent("claude-cli/2.1.330 (external, claude-vscode)"),
+	)
+}

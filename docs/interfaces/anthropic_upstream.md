@@ -63,7 +63,9 @@ Responses 工具参数转换为 Anthropic `input_schema` 时，会把根节点�
 <a id="anthropic_model_policy"></a>
 ## 模型与请求策略
 
-原生 Messages 和 count_tokens 在选出账号后比较客户端选择的模型与最终目标。Key、渠道或账号映射将模型切换到 Claude Opus、Sonnet 或 Haiku 5.5 时，旧式 `thinking.type=enabled` 转为 `adaptive` 并移除 `budget_tokens`，Sonnet 5.5 还将 `disabled` 转为 `between_tools`。多协议账号实际将 Messages 转发至原生 Anthropic 端点时，同样检查最终型号。其余字段继续执行目标模型校验。仅剥离复合 Key 分组前缀、选择智能路由分组或规范化同一模型名时，沿用客户端原参数。Bedrock 继续由其 CC 兼容开关控制转换。每次换账号均按本次目标重新判断。
+Claude Opus 和 Sonnet 5.6 支持 `low/medium/high/xhigh/max` 五档推理，沿用各自 5.5 的基础价和缓存价。原生请求可省略思考模式或使用 `adaptive`，不能携带 `budget_tokens`、`temperature`、`top_p`、`top_k` 或强制工具选择。Responses 协议桥默认使用 `adaptive/medium`，保留合法历史思考签名。稳定版 computer/browser 工具集移除旧的流式 beta。Bedrock 支持显式供应商模型 ID，不因目录新增型号自动扩大跨区可用范围。
+
+原生 Messages 和 count_tokens 在选出账号后比较客户端选择的模型与最终目标。Key、渠道或账号映射将模型切换到 Claude Opus、Sonnet 5.6 或 Opus、Sonnet、Haiku 5.5 时，旧式 `thinking.type=enabled` 转为 `adaptive` 并移除 `budget_tokens`，Sonnet 5.5 还将 `disabled` 转为 `between_tools`。多协议账号实际将 Messages 转发至原生 Anthropic 端点时，同样检查最终型号。其余字段继续执行目标模型校验。仅剥离复合 Key 分组前缀、选择智能路由分组或规范化同一模型名时，沿用客户端原参数。Bedrock 继续由其 CC 兼容开关控制转换。每次换账号均按本次目标重新判断。
 
 强制 1 小时的 OAuth 缓存策略遇到 Claude Code 摘要压缩请求时，将已有临时缓存块设为 5 分钟。管理员连接测试向 Opus 4.7、4.8、5.5、Fable 5.2 和 Mythos 5.2 发送的请求省略 `temperature`，Bedrock 探测同样处理。
 

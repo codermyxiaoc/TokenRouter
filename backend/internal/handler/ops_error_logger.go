@@ -482,6 +482,8 @@ func setOpsSelectedAccount(c *gin.Context, accountID int64, platform ...string) 
 		return
 	}
 	service.ClearOpsUpstreamModel(c)
+	// 新尝试不继承上一账号的请求级归属，原有上游事件仍保留。
+	service.SetOpsLocalErrorType(c, "", "")
 	c.Set(opsAccountIDKey, accountID)
 	if c.Request != nil {
 		ctx := context.WithValue(c.Request.Context(), ctxkey.AccountID, accountID)
@@ -861,6 +863,17 @@ func (w *opsCaptureWriter) WriteString(s string) (int, error) {
 	return rw.WriteString(s)
 }
 
+// SetReadDeadline 通过当前租约设置读取截止时间，避免访问已释放的响应写入器。
+func (w *opsCaptureWriter) SetReadDeadline(deadline time.Time) error {
+	state, rw := w.beginDelegatedCall()
+	if state == nil {
+		return errors.New("response writer released")
+	}
+	state.mu.Unlock()
+	defer finishDelegatedCall(state)
+	return http.NewResponseController(rw).SetReadDeadline(deadline)
+}
+
 var _ gin.ResponseWriter = (*opsCaptureWriter)(nil)
 
 func isOpsTerminalSSEFrame(frame []byte) bool {
@@ -1180,6 +1193,9 @@ func OpsErrorLoggerMiddleware(ops *service.OpsService) gin.HandlerFunc {
 					return
 				}
 				status = inferStreamFailureStatus(c, parsed)
+				if service.IsOpsRequestScopedError(c) && status >= http.StatusInternalServerError {
+					status = http.StatusBadRequest
+				}
 			} else {
 				// 已固化为 200 的流内错误按请求失败记录；其余重试或切号事件保留
 				// 2xx 状态，只用于展示被恢复的上游健康异常。
@@ -1240,11 +1256,17 @@ func OpsErrorLoggerMiddleware(ops *service.OpsService) gin.HandlerFunc {
 		}
 
 		// Google 错误体缺少 type，使用本地回写登记的信息补齐分类。
-		if errType, code := service.OpsLocalErrorType(c); errType != "" && !parsed.StreamFailure &&
-			(parsed.ErrorType == "" || parsed.ErrorType == "api_error") {
-			parsed.ErrorType = errType
-			if code != "" {
-				parsed.Code = code
+		if errType, code := service.OpsLocalErrorType(c); errType != "" {
+			if service.IsOpsRequestScopedError(c) && (parsed.StreamFailure || !isKnownOpsErrorType(parsed.ErrorType) || parsed.ErrorType == "api_error") {
+				parsed.ErrorType = errType
+				if code != "" && parsed.Code == "" {
+					parsed.Code = code
+				}
+			} else if !parsed.StreamFailure && (parsed.ErrorType == "" || parsed.ErrorType == "api_error") {
+				parsed.ErrorType = errType
+				if code != "" {
+					parsed.Code = code
+				}
 			}
 		}
 		normalizedType := normalizeOpsErrorType(parsed.ErrorType, parsed.Code, parsed.Message)

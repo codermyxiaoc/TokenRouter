@@ -373,3 +373,50 @@ func TestForwardResponsesChatFallbackRestoresEncryptedReasoningFromCache(t *test
 	require.Equal(t, "cached thinking", gjson.GetBytes(upstream.lastBody, "messages.2.reasoning_content").String())
 	require.Equal(t, "plain thinking", cache.sets["item_plain"])
 }
+
+// 兼容请求里存在 priority 不代表实际发给 Chat 的请求也启用了加速。
+func TestChatFallbackBillsFinalOutboundServiceTier(t *testing.T) {
+	for _, tc := range []struct {
+		name, path, body string
+		filtered         bool
+		want             string
+	}{
+		{"messages", "/v1/messages", `{"model":"gpt-5.4","service_tier":"priority","max_tokens":32,"messages":[{"role":"user","content":"hello"}]}`, false, ""},
+		{"responses filtered", "/v1/responses", `{"model":"gpt-5.4","service_tier":"priority","input":"hello"}`, true, ""},
+		{"responses priority", "/v1/responses", `{"model":"gpt-5.4","service_tier":"priority","input":"hello"}`, false, "priority"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
+			c.Request.Header.Set("Content-Type", "application/json")
+			upstream := &httpUpstreamRecorder{resp: &http.Response{
+				StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}},
+				Body: io.NopCloser(strings.NewReader(`{"id":"chatcmpl_1","object":"chat.completion","model":"gpt-5.4","service_tier":"default","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}`)),
+			}}
+			svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: upstream}
+			ctx := context.Background()
+			if tc.filtered {
+				svc.settingService = &SettingService{}
+				ctx = withOpenAIFastPolicyContext(ctx, &OpenAIFastPolicySettings{Rules: []OpenAIFastPolicyRule{{ServiceTier: OpenAIFastTierPriority, Action: BetaPolicyActionFilter, Scope: BetaPolicyScopeAPIKey}}})
+			}
+			var result *OpenAIForwardResult
+			var err error
+			if tc.path == "/v1/messages" {
+				result, err = svc.ForwardAsAnthropic(ctx, c, forceChatMessagesFallbackAccount(), []byte(tc.body), "", "")
+			} else {
+				result, err = svc.Forward(ctx, c, forceChatResponsesFallbackAccount(), []byte(tc.body))
+			}
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			require.Equal(t, tc.want, gjson.GetBytes(upstream.lastBody, "service_tier").String())
+			if tc.want == "" {
+				require.Nil(t, result.ServiceTier)
+			} else {
+				require.NotNil(t, result.ServiceTier)
+				require.Equal(t, tc.want, *result.ServiceTier)
+			}
+			require.Equal(t, "default", result.UpstreamResponseServiceTier)
+		})
+	}
+}

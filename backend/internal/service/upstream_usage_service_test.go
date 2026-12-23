@@ -222,14 +222,14 @@ func TestCNUpstreamUsageAdaptersPreserveConfiguredHostAndNormalizeResults(t *tes
 		{
 			name: "智谱团队 Coding 组织项目",
 			account: &Account{ID: 121, Platform: PlatformZhipu, Type: AccountTypeAPIKey, Status: StatusActive, Concurrency: 1,
-				Credentials: map[string]any{"api_key": "zhipu-team-key", "account_mode": AccountModeCoding, "base_url": "https://relay.example/api/coding/paas/v4", "zhipu_organization": "org-demo", "zhipu_project": "proj-demo"}},
+				Credentials: map[string]any{"api_key": "zhipu-team-key", "account_mode": AccountModeCoding, "base_url": "https://relay.example/api/coding/paas/v4", "zhipu_organization": "demo", "zhipu_project": "proj_demo"}},
 			response:    `{"success":true,"data":{"limits":[{"type":"TOKENS_LIMIT","unit":3,"percentage":12,"nextResetTime":1787529600000}]}}`,
 			wantAdapter: UpstreamUsageAdapterZhipuCoding,
 			wantPath:    "/api/monitor/usage/quota/limit",
 			wantQuery:   "2",
 			wantAuth:    "zhipu-team-key",
 			wantOrg:     "org-demo",
-			wantProject: "proj-demo",
+			wantProject: "proj_demo",
 			assert: func(t *testing.T, result *UpstreamUsageQueryResult) {
 				require.Len(t, result.Limits, 1)
 				require.InDelta(t, 12, *result.Limits[0].Used, 1e-9)

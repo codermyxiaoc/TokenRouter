@@ -321,7 +321,7 @@ func accountHasUnrestrictedModelScope(account *Account) bool {
 		return false
 	}
 	mapping := account.GetModelMapping()
-	whitelist, _ := resolveFinalModelWhitelist(account.Platform, account.Credentials, mapping)
+	whitelist, _ := account.finalModelWhitelist(mapping)
 	if len(whitelist) > 0 {
 		return false
 	}

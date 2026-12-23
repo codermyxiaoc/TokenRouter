@@ -14,7 +14,7 @@ import (
 	"github.com/dgraph-io/ristretto"
 )
 
-const apiKeyAuthSnapshotVersion = 41 // v41：组级强制 OpenAI Ultra Fast 开关加入快照，强制重建旧缓存。
+const apiKeyAuthSnapshotVersion = 42 // 分组新增可空的 8K 单价，旧认证快照需重建。
 
 type apiKeyAuthCacheConfig struct {
 	l1Size        int
@@ -462,6 +462,7 @@ func (s *APIKeyService) snapshotFromAPIKey(ctx context.Context, apiKey *APIKey) 
 			ImagePrice1K:                    apiKey.Group.ImagePrice1K,
 			ImagePrice2K:                    apiKey.Group.ImagePrice2K,
 			ImagePrice4K:                    apiKey.Group.ImagePrice4K,
+			ImagePrice8K:                    apiKey.Group.ImagePrice8K,
 			VideoRateIndependent:            apiKey.Group.VideoRateIndependent,
 			VideoSubscriptionRatePriority:   apiKey.Group.VideoSubscriptionRatePriority,
 			VideoRateMultiplier:             apiKey.Group.VideoRateMultiplier,
@@ -605,6 +606,7 @@ func (s *APIKeyService) snapshotToAPIKey(key string, snapshot *APIKeyAuthSnapsho
 			ImagePrice1K:                    snapshot.Group.ImagePrice1K,
 			ImagePrice2K:                    snapshot.Group.ImagePrice2K,
 			ImagePrice4K:                    snapshot.Group.ImagePrice4K,
+			ImagePrice8K:                    snapshot.Group.ImagePrice8K,
 			VideoRateIndependent:            snapshot.Group.VideoRateIndependent,
 			VideoSubscriptionRatePriority:   snapshot.Group.VideoSubscriptionRatePriority,
 			VideoRateMultiplier:             snapshot.Group.VideoRateMultiplier,
@@ -677,7 +679,7 @@ func authGroupSnapshotFromGroup(group *Group) *APIKeyAuthGroupSnapshot {
 		AllowBatchImageGeneration: group.AllowBatchImageGeneration, ImageRateIndependent: group.ImageRateIndependent,
 		ImageSubscriptionRatePriority: group.ImageSubscriptionRatePriority,
 		ImageRateMultiplier:           group.ImageRateMultiplier, ImagePrice1K: group.ImagePrice1K, ImagePrice2K: group.ImagePrice2K,
-		ImagePrice4K: group.ImagePrice4K, VideoRateIndependent: group.VideoRateIndependent,
+		ImagePrice4K: group.ImagePrice4K, ImagePrice8K: group.ImagePrice8K, VideoRateIndependent: group.VideoRateIndependent,
 		VideoSubscriptionRatePriority: group.VideoSubscriptionRatePriority,
 		VideoRateMultiplier:           group.VideoRateMultiplier, VideoPrice480P: group.VideoPrice480P,
 		VideoPrice720P: group.VideoPrice720P, VideoPrice1080P: group.VideoPrice1080P,
@@ -712,7 +714,7 @@ func groupFromAuthSnapshot(snapshot *APIKeyAuthGroupSnapshot) *Group {
 		AllowImageGeneration:    snapshot.AllowImageGeneration, AllowBatchImageGeneration: snapshot.AllowBatchImageGeneration,
 		ImageRateIndependent: snapshot.ImageRateIndependent, ImageRateMultiplier: snapshot.ImageRateMultiplier,
 		ImageSubscriptionRatePriority: snapshot.ImageSubscriptionRatePriority,
-		ImagePrice1K:                  snapshot.ImagePrice1K, ImagePrice2K: snapshot.ImagePrice2K, ImagePrice4K: snapshot.ImagePrice4K,
+		ImagePrice1K:                  snapshot.ImagePrice1K, ImagePrice2K: snapshot.ImagePrice2K, ImagePrice4K: snapshot.ImagePrice4K, ImagePrice8K: snapshot.ImagePrice8K,
 		VideoRateIndependent: snapshot.VideoRateIndependent, VideoRateMultiplier: snapshot.VideoRateMultiplier,
 		VideoSubscriptionRatePriority: snapshot.VideoSubscriptionRatePriority,
 		VideoPrice480P:                snapshot.VideoPrice480P, VideoPrice720P: snapshot.VideoPrice720P,

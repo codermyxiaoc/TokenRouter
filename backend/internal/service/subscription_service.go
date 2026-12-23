@@ -1195,10 +1195,18 @@ type UsageWindowProgress struct {
 
 func (s *SubscriptionService) GetSubscriptionProgress(ctx context.Context, subscriptionID int64) (*SubscriptionProgress, error) {
 	sub, err := s.userSubRepo.GetByID(ctx, subscriptionID)
-	if err != nil {
+	if err != nil || sub == nil {
 		return nil, ErrSubscriptionNotFound
 	}
-	return s.calculateProgress(sub), nil
+	// 只对副本归一过期窗口，保留本地套餐重置次数和窗口规则。
+	snapshot := []UserSubscription{*sub}
+	normalizeExpiredWindows(snapshot)
+	return s.ProgressForSubscription(&snapshot[0]), nil
+}
+
+// ProgressForSubscription 从列表已归一的套餐快照直接生成展示进度。
+func (s *SubscriptionService) ProgressForSubscription(sub *UserSubscription) *SubscriptionProgress {
+	return s.calculateProgress(sub)
 }
 
 func (s *SubscriptionService) calculateProgress(sub *UserSubscription) *SubscriptionProgress {
@@ -1265,9 +1273,10 @@ func (s *SubscriptionService) GetUserSubscriptionsWithProgress(ctx context.Conte
 	if err != nil {
 		return nil, err
 	}
+	normalizeExpiredWindows(subs)
 	progresses := make([]SubscriptionProgress, 0, len(subs))
 	for i := range subs {
-		progresses = append(progresses, *s.calculateProgress(&subs[i]))
+		progresses = append(progresses, *s.ProgressForSubscription(&subs[i]))
 	}
 	return progresses, nil
 }

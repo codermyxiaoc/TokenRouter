@@ -411,7 +411,7 @@ func parsePositiveMarketplaceSettingFloat(raw string) (float64, bool) {
 }
 
 func (s *ModelMarketplaceService) listPublicModelsForGroup(ctx context.Context, group *Group) []ModelMarketplaceModel {
-	if s.gatewayService != nil && group != nil && (marketplaceSupportsVideoEndpoints(group.Platform) || supportsInputCatalog(group.Platform)) {
+	if s.gatewayService != nil && group != nil && (marketplaceSupportsVideoEndpoints(group.Platform) || supportsMarketplaceInputCatalog(group.Platform)) {
 		// 预取失败时按分组取得同一份账号快照，同时生成目录和能力，避免两次读取产生混合结果。
 		if accounts, err := s.gatewayService.listRequestableModelAccounts(ctx, &group.ID); err == nil {
 			return s.listPublicModelsForGroupWithAccounts(ctx, group, accounts)
@@ -437,6 +437,7 @@ func (s *ModelMarketplaceService) buildPublicModelsForGroup(ctx context.Context,
 		Price1K: group.ImagePrice1K,
 		Price2K: group.ImagePrice2K,
 		Price4K: group.ImagePrice4K,
+		Price8K: group.ImagePrice8K,
 	}
 
 	models := make([]ModelMarketplaceModel, 0, len(modelDefs))
@@ -707,7 +708,7 @@ func (s *ModelMarketplaceService) resolveGroupModelsWithAccounts(ctx context.Con
 	baseModels := configuredRequestModelsFromAccounts(accounts, group.Platform)
 	var inputs marketplaceInputCatalog
 	var observe func(string, *Account, string)
-	if supportsInputCatalog(group.Platform) {
+	if supportsMarketplaceInputCatalog(group.Platform) {
 		inputs = newMarketplaceInputCatalog()
 		observe = inputs.observe
 	}

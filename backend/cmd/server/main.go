@@ -7,6 +7,7 @@ import (
 	_ "embed"
 	"errors"
 	"flag"
+	"github.com/TokenFlux/TokenRouter/internal/server/drain"
 	"log"
 	"net/http"
 	"os"
@@ -176,6 +177,8 @@ func runMainServer() {
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
 	<-quit
 
+	// 停止接收新连接并把已有的升级连接纳入正常退出预算。
+	drain.Begin()
 	log.Println("Shutting down server...")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -185,5 +188,8 @@ func runMainServer() {
 		log.Printf("Server forced to shutdown: %v", err)
 	}
 
+	if remaining := drain.WaitWebSocketSessions(ctx); remaining > 0 {
+		log.Printf("WebSocket drain deadline reached, sessions=%d", remaining)
+	}
 	log.Println("Server exited")
 }

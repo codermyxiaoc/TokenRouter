@@ -140,6 +140,7 @@ func (s *GatewayService) handleBedrockStreamingResponse(
 
 			// 解析 SSE 事件数据提取 usage
 			parseSSEUsagePassthrough(string(sseData), usage)
+			observeAnthropicSafety(c, http.StatusOK, sseData)
 
 			// 确定 SSE event type
 			eventType := gjson.GetBytes(sseData, "type").String()

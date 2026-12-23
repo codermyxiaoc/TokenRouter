@@ -224,6 +224,7 @@ func prepareContentModeration(c *gin.Context, reqLog *zap.Logger, svc *service.C
 		)
 	}
 	pending, decision, err := svc.PrepareAccountModeration(c.Request.Context(), input)
+	svc.PrepareUpstreamSafetyAudit(c, input)
 	if err != nil {
 		if reqLog != nil {
 			reqLog.Warn("content_moderation.check_failed", zap.Error(err))
@@ -248,6 +249,7 @@ func prepareContentModeration(c *gin.Context, reqLog *zap.Logger, svc *service.C
 // selectedAccountBlock 在确认取得账号槽位后、发送请求或预占资金前调用。
 // 本地拒绝不能触发智能路由再次换组，且须释放本次持有的账号槽位。
 func selectedAccountBlock(c *gin.Context, pending *service.ContentModerationAccountCheck, accountID int64, release func()) *service.ContentModerationDecision {
+	service.SetUpstreamSafetyAccount(c, accountID)
 	if pending == nil {
 		return nil
 	}

@@ -27,10 +27,27 @@ function initIOSViewportZoomFix() {
   viewport.setAttribute('content', [content.trim(), 'maximum-scale=1.0'].filter(Boolean).join(', '))
 }
 
+function initVitePreloadErrorRecovery() {
+  // 热升级/滚动发版后，已打开的旧标签页按需加载已被新版本替换的静态资源时，
+  // 后端对缺失的 /assets/* 返回 404 + no-store，此处与 router.onError 共享
+  // 10 秒防死循环保护，自动刷新一次拉取最新 index.html。
+  window.addEventListener('vite:preloadError', (event) => {
+    const reloadKey = 'chunk_reload_attempted'
+    const lastReload = sessionStorage.getItem(reloadKey)
+    const now = Date.now()
+    if (!lastReload || now - parseInt(lastReload, 10) > 10000) {
+      event.preventDefault()
+      sessionStorage.setItem(reloadKey, now.toString())
+      window.location.reload()
+    }
+  })
+}
+
 async function bootstrap() {
   // 挂载前先应用主题，避免首屏出现明暗模式闪烁。
   initTheme()
   initIOSViewportZoomFix()
+  initVitePreloadErrorRecovery()
 
   const app = createApp(App)
   const pinia = createPinia()

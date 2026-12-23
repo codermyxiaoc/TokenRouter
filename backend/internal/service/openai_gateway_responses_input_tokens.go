@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -76,8 +77,15 @@ func (s *OpenAIGatewayService) ForwardResponsesInputTokens(
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	respBody, err := s.readResponsesInputTokensBody(resp)
+	// 统一执行可配置的响应上限，不能把被截断的成功报文当作有效预检。
+	respBody, err := ReadUpstreamResponseBody(resp.Body, s.cfg, c, openAITooLargeError)
+	if err == nil && len(respBody) == 0 {
+		err = fmt.Errorf("responses input_tokens: empty upstream response")
+	}
 	if err != nil {
+		if errors.Is(err, ErrUpstreamResponseBodyTooLarge) {
+			return err
+		}
 		// 空体或读体失败只影响错误详情；已收到的 HTTP 错误仍是确定的上游失败。
 		if resp.StatusCode >= http.StatusBadRequest {
 			recordResponsesInputTokensHTTPError(c, account, resp, "Failed to read upstream error response")
@@ -176,14 +184,6 @@ func writeOpenAIResponsesInputTokensFallback(c *gin.Context, account *Account, p
 
 func writeOpenAIResponsesInputTokensError(c *gin.Context, status int, errType, message string) {
 	c.JSON(status, gin.H{"error": gin.H{"type": errType, "message": message}})
-}
-
-func (s *OpenAIGatewayService) readResponsesInputTokensBody(resp *http.Response) ([]byte, error) {
-	body := s.readUpstreamErrorBody(resp)
-	if len(body) == 0 {
-		return nil, fmt.Errorf("responses input_tokens: empty upstream response")
-	}
-	return body, nil
 }
 
 func (s *OpenAIGatewayService) handleResponsesInputTokensUpstreamError(

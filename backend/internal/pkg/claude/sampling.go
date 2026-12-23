@@ -4,7 +4,7 @@ import "strings"
 
 // RejectsTemperature 同时识别直接型号与 Bedrock、Vertex 的供应商前后缀。
 func RejectsTemperature(model string) bool {
-	if IsOpus55Model(model) || IsClaude52Model(model) {
+	if Claude56ModelID(model) != "" || IsOpus55Model(model) || IsClaude52Model(model) {
 		return true
 	}
 	id := strings.ToLower(strings.TrimSpace(model))

@@ -1,6 +1,10 @@
 package service
 
 import (
+	"crypto/sha256"
+	"fmt"
+
+	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
@@ -27,6 +31,29 @@ func withChatCompletionsMetadataUserID(chatBody, anthropicBody []byte) []byte {
 	out, err := sjson.SetRawBytes(anthropicBody, "metadata", []byte(`{"user_id":`+userID.Raw+`}`))
 	if err != nil {
 		return anthropicBody
+	}
+	return out
+}
+
+// 保留用户明确提供的 Anthropic 会话身份，仅在缺失时由 Chat 会话头生成。
+func withClaudeChatSessionFallback(c *gin.Context, body []byte) []byte {
+	session := explicitOpenAIHeaderSessionID(c)
+	if session == "" || c.GetHeader("X-Claude-Code-Session-Id") != "" {
+		return body
+	}
+	keyID := getAPIKeyIDFromContext(c)
+	if keyID <= 0 || gjson.GetBytes(body, "metadata.user_id").Exists() {
+		return body
+	}
+
+	// 按密钥隔离设备和会话标识。
+	scope := fmt.Sprintf("claude-chat:%d", keyID)
+	deviceID := fmt.Sprintf("%x", sha256.Sum256([]byte(scope)))
+	sessionID := generateSessionUUID(scope + ":" + session)
+	userID := FormatMetadataUserID(deviceID, "", sessionID, NewMetadataFormatMinVersion)
+	out, err := sjson.SetBytes(body, "metadata.user_id", userID)
+	if err != nil {
+		return body
 	}
 	return out
 }

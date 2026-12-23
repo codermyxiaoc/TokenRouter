@@ -218,6 +218,7 @@ func (h *SystemHandler) RestartService(c *gin.Context) {
 		succeeded = true
 		return gin.H{
 			"message":      "Service restart initiated",
+			"boot_id":      sysutil.BootID(),
 			"operation_id": lock.OperationID(),
 		}, nil
 	})

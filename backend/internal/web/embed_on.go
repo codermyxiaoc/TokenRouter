@@ -126,6 +126,10 @@ func (s *FrontendServer) Middleware() gin.HandlerFunc {
 		}
 
 		// For index.html or SPA routes, serve with injected settings
+		if strings.HasPrefix(cleanPath, "assets/") && !s.fileExists(cleanPath) {
+			serveMissingEmbeddedAsset(c)
+			return
+		}
 		if cleanPath == "index.html" || !s.fileExists(cleanPath) {
 			s.serveIndexHTML(c)
 			return
@@ -358,6 +362,10 @@ func ServeEmbeddedFrontend() gin.HandlerFunc {
 			return
 		}
 
+		if strings.HasPrefix(cleanPath, "assets/") {
+			serveMissingEmbeddedAsset(c)
+			return
+		}
 		serveIndexHTML(c, distFS)
 	}
 }
@@ -516,4 +524,10 @@ func serveIndexHTML(c *gin.Context, fsys fs.FS) {
 func HasEmbeddedFrontend() bool {
 	_, err := frontendFS.ReadFile("dist/index.html")
 	return err == nil
+}
+
+// 发布切换期间缺失的静态资源不能返回可缓存的入口 HTML。
+func serveMissingEmbeddedAsset(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	c.AbortWithStatus(http.StatusNotFound)
 }

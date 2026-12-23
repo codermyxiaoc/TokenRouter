@@ -8,6 +8,7 @@ import (
 	"log"
 	"strings"
 	"time"
+	_ "time/tzdata" // 精简容器缺少系统时区库时仍可解析配置时区。
 )
 
 var (

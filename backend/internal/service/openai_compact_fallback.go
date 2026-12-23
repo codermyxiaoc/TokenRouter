@@ -71,11 +71,29 @@ func (s *OpenAIGatewayService) resolveOpenAICompactFallbackModel(account *Accoun
 	if fallback == "" {
 		return ""
 	}
+	if !accountServesGlobalOpenAICompactModel(account, fallback) {
+		return ""
+	}
 	resolved := strings.TrimSpace(resolveOpenAIAccountUpstreamModelForRequest(account, fallback, false, false))
 	if isUnavailableOpenAISubscriptionTarget(account, resolved) {
 		return ""
 	}
 	return resolved
+}
+
+// 非 OpenAI 平台只允许全局压缩型号明确命中映射或最终白名单。
+// 本站模型映射允许未命中的型号隐式透传，单凭有映射无法证明该账号能处理全局型号。
+func accountServesGlobalOpenAICompactModel(account *Account, model string) bool {
+	if account == nil || account.IsOpenAI() {
+		return true
+	}
+	mapping := account.GetModelMapping()
+	_, matched := account.ResolveMappedModel(model)
+	whitelist, _ := resolveFinalModelWhitelist(account.Platform, account.Credentials, mapping)
+	if !matched && (len(whitelist) == 0 || !isModelInFinalWhitelist(account.Platform, model, whitelist)) {
+		return false
+	}
+	return account.IsModelSupported(model)
 }
 
 func isOpenAICompactModelFailure(statusCode int, upstreamMsg string, upstreamBody []byte) bool {

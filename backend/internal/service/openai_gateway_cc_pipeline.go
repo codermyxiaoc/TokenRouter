@@ -119,6 +119,7 @@ func (s *OpenAIGatewayService) failoverOpenAIUpstreamHTTPError(
 	upstreamMsg string,
 	upstreamModel string,
 ) *UpstreamFailoverError {
+	observeOpenAISafety(c, resp.StatusCode, respBody)
 	shouldFailover := s.shouldFailoverTextHTTPResponse(ctx, account, resp.StatusCode, upstreamMsg, respBody)
 	if account != nil && account.Platform == PlatformGrok {
 		shouldFailover = s.shouldFailoverGrokUpstreamError(resp.StatusCode, respBody)
@@ -223,6 +224,9 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 	// DeepSeek thinking mode 要求历史 assistant 回传 reasoning_content。
 	// Responses→Chat 回退在缓存未命中时补单个空格，真实内容不会被覆盖。
 	body = ensureDeepSeekChatReasoningPlaceholders(account, body)
+	// 百炼对 temperature ≥ 2 回 400 "'temperature' must be Float"（越界，文案
+	// 误导）；DeepSeek 系上游出站前钳进 [0, 1.99]。
+	body = clampDeepSeekChatTemperature(account, body)
 	// AI Studio 回放时需要提供兼容的工具签名。
 	body = ensureGeminiChatThoughtSignatures(account, body)
 	upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
@@ -432,8 +436,32 @@ func (s *OpenAIGatewayService) scanCCStream(
 	}
 	scanner := s.newUpstreamSSEScanner(resp.Body)
 	keepReading := true
-	for keepReading && scanner.Scan() {
-		line := scanner.Text()
+	// 行泵只负责读取，组帧和输出仍在当前协程，保留多行事件、错误及已计量用量。
+	var pump *anthropicNativeLinePump
+	if timeout := s.anthropicNativeStreamInterval(); timeout > 0 {
+		pump = newAnthropicNativeLinePump(scanner, timeout)
+		defer pump.stop()
+	}
+	for keepReading {
+		var line string
+		if pump != nil {
+			var readErr error
+			line, readErr = pump.next()
+			if readErr != nil {
+				if !errors.Is(readErr, io.EOF) {
+					st.Err = readErr
+					if errors.Is(readErr, errAnthropicNativeStreamIdle) {
+						_ = resp.Body.Close()
+					}
+				}
+				break
+			}
+		} else if scanner.Scan() {
+			line = scanner.Text()
+		} else {
+			st.Err = scanner.Err()
+			break
+		}
 		if line == "" {
 			keepReading = flushFrame()
 			continue
@@ -472,14 +500,13 @@ func (s *OpenAIGatewayService) scanCCStream(
 	st.ServiceTier = tierObserver.ServiceTier()
 	st.ResponseModel = tierObserver.displayModel()
 
-	if err := scanner.Err(); err != nil && st.Err == nil {
+	if err := st.Err; err != nil && len(st.FailurePayload) == 0 {
 		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 			logger.L().Warn(logPrefix+": stream read error",
 				zap.Error(err),
 				zap.String("request_id", requestID),
 			)
 		}
-		st.Err = err
 	}
 	if st.Err == nil && (!st.SawDone && !st.SawFinish || !st.SawOutput && !st.SawUsage && !st.SawFinish) {
 		st.Err = errors.New("upstream chat stream ended before a completion terminal")
@@ -535,6 +562,9 @@ func (s *OpenAIGatewayService) resolveCCStreamFailure(c *gin.Context, resp *http
 	// 纯客户端取消不是上游故障；排水已收到的显式上游错误仍须进入 Ops 和分组冷却。
 	if clientErr := c.Request.Context().Err(); clientErr != nil && len(scan.FailurePayload) == 0 {
 		return 0, "", "", clientErr
+	}
+	if errors.Is(scan.Err, errAnthropicNativeStreamIdle) && s.rateLimitService != nil && account != nil {
+		s.rateLimitService.HandleStreamTimeout(c.Request.Context(), account, model)
 	}
 	payload := scan.FailurePayload
 	message := sanitizeUpstreamErrorMessage(strings.TrimSpace(extractUpstreamErrorMessage(payload)))

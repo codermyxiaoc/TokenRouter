@@ -1,3 +1,4 @@
+import { getStoredUserID } from '@/api/tokenRefresh'
 /**
  * Authentication Store
  * Manages user authentication state, login/logout, token refresh, and token persistence
@@ -22,6 +23,16 @@ const TOKEN_EXPIRES_AT_KEY = 'token_expires_at' // 存储过期时间戳而非�
 const PENDING_AUTH_SESSION_KEY = 'pending_auth_session'
 const AUTO_REFRESH_INTERVAL = 60 * 1000 // 60 seconds for user data refresh
 const TOKEN_REFRESH_BUFFER = 120 * 1000 // 120 seconds before expiry to refresh token
+
+function sessionChangedError() {
+  return Object.assign(new Error('Authentication session changed while refreshing.'), {
+    code: 'AUTH_SESSION_CHANGED'
+  })
+}
+
+function sessionChanged(error: unknown) {
+  return (error as { code?: string } | null)?.code === 'AUTH_SESSION_CHANGED'
+}
 
 type PendingAuthTokenField = 'pending_auth_token' | 'pending_oauth_token'
 
@@ -86,6 +97,11 @@ export const useAuthStore = defineStore('auth', () => {
   const pendingAuthSession = ref<PendingAuthSessionSummary | null>(null)
   let refreshIntervalId: ReturnType<typeof setInterval> | null = null
   let tokenRefreshTimeoutId: ReturnType<typeof setTimeout> | null = null
+  // 定时器、仪表盘和支付回调发起的资料读取可能乱序完成。
+  // 轮换令牌保留会话，登录、恢复或退出则替换会话。
+  let sessionVersion = 0
+  let profileRequest = 0
+  let appliedProfileRequest = 0
 
   // ==================== Computed ====================
 
@@ -116,6 +132,7 @@ export const useAuthStore = defineStore('auth', () => {
 
     if (savedToken && savedUser) {
       try {
+        sessionVersion++
         token.value = savedToken
         user.value = JSON.parse(savedUser)
         refreshTokenValue.value = savedRefreshToken
@@ -299,6 +316,7 @@ export const useAuthStore = defineStore('auth', () => {
    * Internal helper function
    */
   function setAuthFromResponse(response: AuthResponse): void {
+    sessionVersion++
     // Store token and user
     token.value = response.access_token
 
@@ -357,6 +375,7 @@ export const useAuthStore = defineStore('auth', () => {
    * @param newToken - 后端签发的 JWT access token
    */
   async function setToken(newToken: string): Promise<User> {
+    const session = ++sessionVersion
     // Clear any previous state first (avoid mixing sessions)
     // Note: Don't clear localStorage here as OAuth callback may have set refresh_token
     stopAutoRefresh()
@@ -380,6 +399,7 @@ export const useAuthStore = defineStore('auth', () => {
 
     try {
       const userData = await refreshUser()
+      if (session !== sessionVersion) throw sessionChangedError()
       startAutoRefresh()
 
       // Start proactive token refresh if we have refresh token and expiry info
@@ -393,7 +413,7 @@ export const useAuthStore = defineStore('auth', () => {
     } catch (error) {
       // 新签发的凭据不能因首次资料读取的临时故障被删除。
       if (
-        !isTemporaryAuthFailure(error) &&
+        session === sessionVersion && !isTemporaryAuthFailure(error) &&
         (error as { code?: string }).code !== 'AUTH_SESSION_CHANGED' &&
         token.value === newToken &&
         (localStorage.getItem(AUTH_TOKEN_KEY) === newToken || localStorage.getItem(AUTH_TOKEN_KEY) === null)
@@ -448,18 +468,25 @@ export const useAuthStore = defineStore('auth', () => {
     }
 
     // 资料请求跨越换号或登出时，旧结果不能覆盖或清理新会话。
+    const session = sessionVersion
+    const request = ++profileRequest
+    const savedToken = localStorage.getItem(AUTH_TOKEN_KEY)
     const requestToken = token.value
     const requestUser = localStorage.getItem(AUTH_USER_KEY)
     const requestUserState = user.value
     try {
       const response = await authAPI.getCurrentUser()
-      // 同一用户正常轮换 access token 不改变用户状态，不应误判为换号。
-      const userStateChanged = requestUserState
-        ? user.value !== requestUserState
-        : token.value !== requestToken
-      if (userStateChanged || localStorage.getItem(AUTH_USER_KEY) !== requestUser) {
-        throw { status: 409, code: 'AUTH_SESSION_CHANGED', message: 'Authentication session changed.' }
+      const currentToken = localStorage.getItem(AUTH_TOKEN_KEY)
+      const storedUserChanged = localStorage.getItem(AUTH_USER_KEY) !== requestUser
+      if (session !== sessionVersion ||
+          (savedToken !== currentToken && !currentToken) ||
+          ((savedToken !== currentToken || storedUserChanged) && getStoredUserID() !== response.data.id)) {
+        throw sessionChangedError()
       }
+      // 同一会话的后发读取已成功时，忽略之前仍在途的旧结果。
+      if (request < appliedProfileRequest && user.value) return user.value
+      if (user.value !== requestUserState && user.value?.id !== response.data.id) throw sessionChangedError()
+      appliedProfileRequest = request
       if (response.data.run_mode) {
         runMode.value = response.data.run_mode
       }
@@ -473,7 +500,8 @@ export const useAuthStore = defineStore('auth', () => {
     } catch (error) {
       // 仅同一会话的明确认证失败清理；跨标签页刷新或换号不清理新状态。
       if (
-        (error as { status?: number; code?: string }).status === 401 &&
+        (error as { status?: number; code?: string } | null)?.status === 401 &&
+        session === sessionVersion && request === profileRequest && !sessionChanged(error) &&
         (error as { code?: string }).code !== 'AUTH_SESSION_CHANGED' &&
         token.value === requestToken &&
         (localStorage.getItem(AUTH_TOKEN_KEY) === requestToken || localStorage.getItem(AUTH_TOKEN_KEY) === null) &&
@@ -490,6 +518,7 @@ export const useAuthStore = defineStore('auth', () => {
    * Internal helper function
    */
   function clearAuth(options?: { preservePendingAuthSession?: boolean }): void {
+    sessionVersion++
     // Stop auto-refresh
     stopAutoRefresh()
     // Stop token refresh

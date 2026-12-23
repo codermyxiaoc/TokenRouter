@@ -26,6 +26,7 @@ import (
 	"golang.org/x/net/http2"
 
 	"github.com/TokenFlux/TokenRouter/internal/config"
+	pkghttputil "github.com/TokenFlux/TokenRouter/internal/pkg/httputil"
 	"github.com/TokenFlux/TokenRouter/internal/pkg/proxyurl"
 	"github.com/TokenFlux/TokenRouter/internal/pkg/proxyutil"
 	"github.com/TokenFlux/TokenRouter/internal/pkg/servertiming"
@@ -310,7 +311,8 @@ func doUpstreamRequest(client *http.Client, req *http.Request) (*http.Response, 
 	if err := service.ClaimCreativeTextUpstreamRequest(req); err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithCancel(req.Context())
+	// 非流式网关可在断开后限时读取用量，其他请求继续跟随传入的上下文。
+	ctx, cancel := pkghttputil.NewUpstreamAttemptContext(req.Context(), 0)
 	resp, err := servertiming.Do(client, req.WithContext(ctx))
 	if err != nil {
 		cancel()

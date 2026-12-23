@@ -188,6 +188,26 @@ describe('KeyUsageView', () => {
     wrapper.unmount()
   })
 
+  it('卸载后不再为用量环安排下一帧', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const requestFrame = vi.fn((cb: FrameRequestCallback) => setTimeout(() => cb(performance.now()), 16))
+    vi.stubGlobal('requestAnimationFrame', requestFrame)
+    mockFetch.mockResolvedValue({
+      ok: true,
+      json: async () => ({ mode: 'quota_limited', isValid: true, status: 'active',
+        quota: { limit: 10, used: 1, remaining: 9, unit: 'USD' } })
+    })
+    const wrapper = await mountView()
+    await wrapper.find('input').setValue('sk-test-key')
+    await wrapper.find('input').trigger('keydown.enter')
+    await flushPromises()
+    expect(requestFrame).toHaveBeenCalled()
+    wrapper.unmount()
+    requestFrame.mockClear()
+    vi.advanceTimersByTime(1200)
+    expect(requestFrame).not.toHaveBeenCalled()
+  })
+
   it('renders daily usage detail rows after a successful query', async () => {
     mockFetch.mockResolvedValue({
       ok: true,

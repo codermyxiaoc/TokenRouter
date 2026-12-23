@@ -109,4 +109,9 @@ func TestApplyUserPromptReplacementMessages_OnlyUserText(t *testing.T) {
 	require.Contains(t, got, `{"role":"system","content":"secret"}`)
 	require.Contains(t, got, `{"role":"assistant","content":"secret"}`)
 	require.Equal(t, 2, strings.Count(got, "public"))
+
+	// Interactions 只应替换用户本轮文本，保留模型历史和请求的其余配置。
+	interaction := []byte(`{"input":[{"role":"model","content":"secret"},{"role":"user","content":[{"type":"text","text":"secret"}]},{"role":"user","parts":[{"text":"secret"}]}],"model":"secret"}`)
+	replaced := applyUserPromptReplacementGemini(interaction, compiled.rules, time.Now())
+	require.JSONEq(t, `{"input":[{"role":"model","content":"secret"},{"role":"user","content":[{"type":"text","text":"public"}]},{"role":"user","parts":[{"text":"public"}]}],"model":"secret"}`, string(replaced))
 }

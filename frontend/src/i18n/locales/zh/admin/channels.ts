@@ -348,6 +348,8 @@ riskControl: {
         block: '拦截',
         keywordBlock: '关键词拦截',
         hashBlock: '哈希拦截',
+        claudeSafeguard: 'Claude 安全拒绝',
+        openaiSafety: 'OpenAI 安全拒绝',
         imageSafety: '生图安全拒绝',
         error: '异常',
       },

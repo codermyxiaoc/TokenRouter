@@ -250,7 +250,7 @@ func (a *Account) typeSafeSystemOneTarget(routingModel string) (string, bool) {
 	mapping := a.GetModelMapping()
 	target, matched := resolveRequestedModelInMapping(mapping, routingModel)
 	target = strings.TrimSpace(target)
-	whitelist, _ := resolveFinalModelWhitelist(a.Platform, a.Credentials, mapping)
+	whitelist, _ := a.finalModelWhitelist(mapping)
 	_, direct := whitelist[routingModel]
 	if target == "" || (!matched && !direct && routingModel != DefaultTypeSafeModel) {
 		return "", false

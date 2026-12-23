@@ -539,7 +539,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 							result.ReleaseFunc()
 							continue
 						}
-						if sessionHash != "" && s.cache != nil {
+						if sessionHash != "" && s.cache != nil && !deferStickyUntilSuccess(ctx) {
 							_ = s.cache.SetSessionAccountID(ctx, derefGroupID(groupID), sessionHash, item.account.ID, stickySessionTTL)
 						}
 						if s.debugModelRoutingEnabled() {
@@ -626,7 +626,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 								"session", shortSessionHash(sessionHash),
 								"result", "slot_acquired",
 							)
-							if s.cache != nil {
+							if s.cache != nil && !deferStickyUntilSuccess(ctx) {
 								_ = s.cache.RefreshSessionTTL(ctx, derefGroupID(groupID), sessionHash, stickySessionTTL)
 							}
 							return s.newSelectionResult(ctx, groupID, account, true, result.ReleaseFunc, nil)
@@ -821,7 +821,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 				if !s.checkAndRegisterSession(ctx, selected.account, sessionHash) {
 					result.ReleaseFunc()
 				} else {
-					if sessionHash != "" && s.cache != nil {
+					if sessionHash != "" && s.cache != nil && !deferStickyUntilSuccess(ctx) {
 						_ = s.cache.SetSessionAccountID(ctx, derefGroupID(groupID), sessionHash, selected.account.ID, stickySessionTTL)
 					}
 					return s.newSelectionResult(ctx, groupID, selected.account, true, result.ReleaseFunc, nil)
@@ -964,7 +964,7 @@ func (s *GatewayService) tryAcquireByAdvancedScheduler(
 			result.ReleaseFunc()
 			continue
 		}
-		if sessionHash != "" && s.cache != nil && !shouldPreserveAdvancedSchedulerStickyBinding(ctx) {
+		if sessionHash != "" && s.cache != nil && !shouldPreserveAdvancedSchedulerStickyBinding(ctx) && !deferStickyUntilSuccess(ctx) {
 			_ = s.cache.SetSessionAccountID(ctx, derefGroupID(groupID), sessionHash, candidate.account.ID, stickySessionTTL)
 		}
 		selection, selectErr := s.newSelectionResult(ctx, groupID, candidate.account, true, result.ReleaseFunc, nil)
@@ -1032,7 +1032,7 @@ func (s *GatewayService) tryAcquireByLegacyOrder(ctx context.Context, candidates
 				result.ReleaseFunc() // 释放槽位，继续尝试下一个账号
 				continue
 			}
-			if sessionHash != "" && s.cache != nil {
+			if sessionHash != "" && s.cache != nil && !deferStickyUntilSuccess(ctx) {
 				_ = s.cache.SetSessionAccountID(ctx, derefGroupID(groupID), sessionHash, acc.ID, stickySessionTTL)
 			}
 			selection, err := s.newSelectionResult(ctx, groupID, acc, true, result.ReleaseFunc, nil)
@@ -1876,6 +1876,9 @@ func (s *GatewayService) newSelectionResult(ctx context.Context, groupID *int64,
 		ReleaseFunc: release,
 		WaitPlan:    waitPlan,
 	}
+	if deferStickyUntilSuccess(ctx) && !shouldPreserveAdvancedSchedulerStickyBinding(ctx) {
+		selection.commitSticky = &successStickyBinding{groupID: derefGroupID(groupID)}
+	}
 	if group, ok := ctx.Value(ctxkey.Group).(*Group); ok && IsGroupContextValid(group) && group.UsesAdvancedScheduler() {
 		// 让转发层只依据选择结果写入高级运行时反馈，避免基础分组污染统计。
 		selection.AdvancedScheduler = true
@@ -2317,7 +2320,7 @@ func (s *GatewayService) selectAccountForModelWithPlatform(ctx context.Context, 
 		}
 
 		if selected != nil {
-			if sessionHash != "" && s.cache != nil {
+			if sessionHash != "" && s.cache != nil && !deferStickyUntilSuccess(ctx) {
 				if err := s.cache.SetSessionAccountID(ctx, derefGroupID(groupID), sessionHash, selected.ID, stickySessionTTL); err != nil {
 					logger.LegacyPrintf("service.gateway", "set session account failed: session=%s account_id=%d err=%v", sessionHash, selected.ID, err)
 				}
@@ -2433,7 +2436,7 @@ func (s *GatewayService) selectAccountForModelWithPlatform(ctx context.Context, 
 		return nil, ErrNoAvailableAccounts
 	}
 
-	if sessionHash != "" && s.cache != nil {
+	if sessionHash != "" && s.cache != nil && !deferStickyUntilSuccess(ctx) {
 		if err := s.cache.SetSessionAccountID(ctx, derefGroupID(groupID), sessionHash, selected.ID, stickySessionTTL); err != nil {
 			logger.LegacyPrintf("service.gateway", "set session account failed: session=%s account_id=%d err=%v", sessionHash, selected.ID, err)
 		}
@@ -2574,7 +2577,7 @@ func (s *GatewayService) selectAccountWithMixedScheduling(ctx context.Context, g
 		}
 
 		if selected != nil {
-			if sessionHash != "" && s.cache != nil {
+			if sessionHash != "" && s.cache != nil && !deferStickyUntilSuccess(ctx) {
 				if err := s.cache.SetSessionAccountID(ctx, derefGroupID(groupID), sessionHash, selected.ID, stickySessionTTL); err != nil {
 					logger.LegacyPrintf("service.gateway", "set session account failed: session=%s account_id=%d err=%v", sessionHash, selected.ID, err)
 				}
@@ -2692,7 +2695,7 @@ func (s *GatewayService) selectAccountWithMixedScheduling(ctx context.Context, g
 		return nil, ErrNoAvailableAccounts
 	}
 
-	if sessionHash != "" && s.cache != nil {
+	if sessionHash != "" && s.cache != nil && !deferStickyUntilSuccess(ctx) {
 		if err := s.cache.SetSessionAccountID(ctx, derefGroupID(groupID), sessionHash, selected.ID, stickySessionTTL); err != nil {
 			logger.LegacyPrintf("service.gateway", "set session account failed: session=%s account_id=%d err=%v", sessionHash, selected.ID, err)
 		}

@@ -47,7 +47,7 @@ func isAcceptableFingerprintUserAgent(userAgent string) bool {
 	if userAgent == "" || len(userAgent) > maxFingerprintUserAgentLength {
 		return false
 	}
-	if !fingerprintUserAgentPattern.MatchString(userAgent) {
+	if !fingerprintUserAgentPattern.MatchString(userAgent) || hasClaudeCLIThirdPartyMarker(userAgent) {
 		return false
 	}
 	// 其它产品只校验稳定形态，避免把 Claude CLI 的版本窗口误用于第三方客户端。
@@ -166,7 +166,7 @@ func (s *IdentityService) GetOrCreateFingerprint(ctx context.Context, accountID 
 		needWrite := false
 
 		// 仅在非法值原本会升级缓存时记录拒绝，避免异常客户端高频重试刷屏。
-		if !uaAcceptable && clientUA != "" && isNewerVersion(clientUA, cached.UserAgent) {
+		if !uaAcceptable && clientUA != "" && !hasClaudeCLIThirdPartyMarker(clientUA) && isNewerVersion(clientUA, cached.UserAgent) {
 			logger.LegacyPrintf("service.identity",
 				"Rejected fingerprint user-agent for account %d: %q (malformed or implausible version)",
 				accountID, clientUA)
@@ -561,4 +561,39 @@ func isNewerVersion(newUA, cachedUA string) bool {
 	}
 
 	return newPatch > cachedPatch
+}
+
+// 受限第三方标识不作为 OAuth 账号的长期身份。
+var claudeCLIThirdPartyMarkerRegex = regexp.MustCompile(`(?i)\bclaude-(?:[a-z0-9]+-)+3p\b`)
+
+// hasClaudeCLIThirdPartyMarker 判断 UA 是否携带 claude-*-3p 第三方标记。
+func hasClaudeCLIThirdPartyMarker(ua string) bool {
+	return claudeCLIThirdPartyMarkerRegex.MatchString(strings.TrimSpace(ua))
+}
+
+// sanitizeClaudeOAuthUserAgent 清理 OAuth 路径上的第三方标记 UA；版本号异常时回退默认 UA。
+func sanitizeClaudeOAuthUserAgent(ua string) string {
+	sanitized, _ := sanitizeClaudeOAuthUserAgentWithFallback(ua, claude.DefaultUserAgent())
+	return sanitized
+}
+
+// sanitizeClaudeOAuthUserAgentWithFallback 清理第三方标记 UA，版本号合法时保留原版本号并
+// 改写为标准 CLI 形态；形态异常或版本不合理时回退调用方传入的 fallbackUA 并返回 usedFallback=true。
+func sanitizeClaudeOAuthUserAgentWithFallback(ua, fallbackUA string) (string, bool) {
+	trimmed := strings.TrimSpace(ua)
+	if !claudeCLIThirdPartyMarkerRegex.MatchString(trimmed) {
+		return ua, false
+	}
+	if fingerprintUserAgentPattern.MatchString(trimmed) {
+		if version := ExtractCLIVersion(trimmed); version != "" {
+			candidate := claudeCLIUserAgentProduct + "/" + version + " (external, cli)"
+			if isAcceptableFingerprintUserAgent(candidate) {
+				return candidate, false
+			}
+		}
+	}
+	if fallbackUA != "" {
+		return fallbackUA, true
+	}
+	return claude.DefaultUserAgent(), true
 }

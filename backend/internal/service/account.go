@@ -982,6 +982,19 @@ func resolveFinalModelWhitelist(platform string, credentials map[string]any, map
 	return extractFinalModelWhitelist(platform, mapping), false
 }
 
+// 兼容上游旧版 TypeSafe 逐名声明。新白名单即使显式清空也优先，已有映射不会因旧清单而额外公开模型。
+// @project-doc docs/interfaces/aggregator_upstreams.md#provider_protocols
+func (a *Account) finalModelWhitelist(mapping map[string]string) (map[string]struct{}, bool) {
+	if a.IsTypeSafe() && len(mapping) == 0 {
+		if _, explicit := a.Credentials["model_whitelist"]; !explicit {
+			if models := extractExplicitFinalModelWhitelist(a.Platform, a.Extra["allowed_models"]); len(models) > 0 {
+				return models, true
+			}
+		}
+	}
+	return resolveFinalModelWhitelist(a.Platform, a.Credentials, mapping)
+}
+
 // isModelInFinalWhitelist 检查最终上游模型是否命中白名单。
 // Gemini / Antigravity 仍复用既有归一化逻辑，避免 customtools 这类别名导致误判。
 func isModelInFinalWhitelist(platform, model string, whitelist map[string]struct{}) bool {
@@ -1014,7 +1027,7 @@ func (a *Account) isFinalModelWhitelisted(finalModel string) bool {
 		return false
 	}
 	mapping := a.GetModelMapping()
-	whitelist, _ := resolveFinalModelWhitelist(a.Platform, a.Credentials, mapping)
+	whitelist, _ := a.finalModelWhitelist(mapping)
 	return isModelInFinalWhitelist(a.Platform, finalModel, whitelist)
 }
 
@@ -1061,7 +1074,7 @@ func (a *Account) isModelMappingSupported(requestedModel string) bool {
 		// 转发仍保持透传请求体，不改写模型，映射目标不授予访问。
 		requestedModel = strings.TrimSpace(requestedModel)
 		mapping := a.GetModelMapping()
-		whitelist, explicit := resolveFinalModelWhitelist(a.Platform, a.Credentials, mapping)
+		whitelist, explicit := a.finalModelWhitelist(mapping)
 		if len(mapping) == 0 && (!explicit || len(whitelist) == 0) {
 			return true
 		}
@@ -1080,7 +1093,7 @@ func (a *Account) isModelMappingSupported(requestedModel string) bool {
 		_, matched := a.ResolveMappedModel(requestedModel)
 		return matched
 	}
-	whitelist, _ := resolveFinalModelWhitelist(a.Platform, a.Credentials, mapping)
+	whitelist, _ := a.finalModelWhitelist(mapping)
 	if a.Platform == PlatformQoder {
 		mappedModel, matched := a.ResolveMappedModel(requestedModel)
 		if matched {
@@ -1131,7 +1144,7 @@ func (a *Account) GetConfiguredRequestModels() []string {
 				}
 			}
 		}
-		whitelist, _ := resolveFinalModelWhitelist(a.Platform, a.Credentials, mapping)
+		whitelist, _ := a.finalModelWhitelist(mapping)
 		for model := range whitelist {
 			if a.IsModelSupported(model) {
 				models[model] = model
@@ -1139,7 +1152,7 @@ func (a *Account) GetConfiguredRequestModels() []string {
 		}
 		return sortedModelMappingSources(models)
 	}
-	whitelist, _ := resolveFinalModelWhitelist(a.Platform, a.Credentials, mapping)
+	whitelist, _ := a.finalModelWhitelist(mapping)
 	if a.Platform == PlatformQoder {
 		return configuredQoderRequestModels(mapping, whitelist)
 	}

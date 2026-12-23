@@ -14,7 +14,6 @@ import (
 	"github.com/TokenFlux/TokenRouter/internal/pkg/apicompat"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
-	"github.com/tidwall/sjson"
 )
 
 type antigravityCompatProtocol uint8
@@ -157,43 +156,49 @@ func (s *AntigravityGatewayService) ForwardAsResponses(
 // 只改写指令和系统角色文本，保留普通消息、工具定义及参数原文。
 // @project-doc docs/interfaces/antigravity_upstream.md#antigravity_protocol_dispatch
 func convertAntigravityCompatResponsesToAnthropic(request *apicompat.ResponsesRequest) (*apicompat.AnthropicRequest, error) {
+	// 保留调用方请求原文，按原始字节位置一次性应用所有系统提示词修改。
 	normalized := *request
 	normalized.Instructions = antigravity.NeutralizeSystemIdentity(request.Instructions)
-	normalizeText := func(path string, value gjson.Result) error {
-		if value.Type != gjson.String {
-			return nil
+	var edits []jsonSpanEdit
+	collectNeutralized := func(text gjson.Result) {
+		if text.Type != gjson.String {
+			return
 		}
-		text := antigravity.NeutralizeSystemIdentity(value.String())
-		if text == value.String() {
-			return nil
+		neutral := antigravity.NeutralizeSystemIdentity(text.String())
+		if neutral == text.String() {
+			return
 		}
-		var err error
-		normalized.Input, err = sjson.SetBytes(normalized.Input, path, text)
-		return err
+		if edit, ok := newJSONSpanEdit(text, string(appendSJSONString(nil, neutral))); ok {
+			edits = append(edits, edit)
+		}
 	}
-	for i, item := range gjson.ParseBytes(request.Input).Array() {
-		role := item.Get("role").String()
-		if role != "system" && role != "developer" {
-			continue
-		}
-		content := item.Get("content")
-		path := fmt.Sprintf("%d.content", i)
-		if content.Type == gjson.String {
-			if err := normalizeText(path, content); err != nil {
-				return nil, err
+	if root := parseRawJSONView(request.Input); root.IsArray() {
+		root.ForEach(func(_, item gjson.Result) bool {
+			role := item.Get("role").String()
+			if role != "system" && role != "developer" {
+				return true
 			}
-			continue
-		}
-		if !content.IsArray() {
-			continue
-		}
-		for j, part := range content.Array() {
-			switch part.Get("type").String() {
-			case "text", "input_text", "output_text":
-				if err := normalizeText(fmt.Sprintf("%s.%d.text", path, j), part.Get("text")); err != nil {
-					return nil, err
+			content := item.Get("content")
+			if content.Type == gjson.String {
+				collectNeutralized(content)
+				return true
+			}
+			if !content.IsArray() {
+				return true
+			}
+			content.ForEach(func(_, part gjson.Result) bool {
+				switch part.Get("type").String() {
+				case "text", "input_text", "output_text":
+					collectNeutralized(part.Get("text"))
 				}
-			}
+				return true
+			})
+			return true
+		})
+	}
+	if len(edits) > 0 {
+		if rewritten, ok := applyJSONSpanEdits(request.Input, edits); ok {
+			normalized.Input = rewritten
 		}
 	}
 	return apicompat.ResponsesToAnthropicRequest(&normalized)
@@ -339,7 +344,8 @@ func (s *AntigravityGatewayService) buildAntigravityCompatGeminiBody(
 	mappedModel string,
 ) ([]byte, error) {
 	if strings.HasPrefix(strings.ToLower(mappedModel), "gemini-") {
-		body, err := convertClaudeMessagesToGeminiGenerateContent(claudeBody)
+		// 本项目注入身份补丁时不再二次处理归属头，转换阶段仅剥离严格匹配的首行。
+		body, err := buildGeminiGenerateContent(claudeBody, mappedModel, false, stripClaudeBillingHeaderLine)
 		if err != nil {
 			return nil, err
 		}

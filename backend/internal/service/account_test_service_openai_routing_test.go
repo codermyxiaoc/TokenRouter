@@ -49,7 +49,7 @@ func successfulOpenAIAutomaticProbeResponse() *http.Response {
 	return &http.Response{
 		StatusCode: http.StatusOK,
 		Header:     make(http.Header),
-		Body: io.NopCloser(strings.NewReader(`data: {"type":"response.completed"}
+		Body: io.NopCloser(strings.NewReader(`data: {"type":"response.completed","response":{"output_text":"ok"}}
 
 `)),
 	}
@@ -399,7 +399,7 @@ func TestAccountTestService_AutomaticOpenAIProbeRoutesChatCompletionsAndImages(t
 		upstream := &httpUpstreamRecorder{resp: &http.Response{
 			StatusCode: http.StatusOK,
 			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
-			Body:       io.NopCloser(strings.NewReader("data: [DONE]\n\n")),
+			Body:       io.NopCloser(strings.NewReader("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n")),
 		}}
 		cfg := &config.Config{Security: config.SecurityConfig{URLAllowlist: config.URLAllowlistConfig{Enabled: false}}}
 		svc := newOpenAIAutomaticProbeTestService([]Account{account}, upstream, router, nil, cfg)

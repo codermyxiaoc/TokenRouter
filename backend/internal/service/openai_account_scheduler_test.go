@@ -4042,3 +4042,44 @@ func TestOpenAIGatewayService_MessagesRoutingModelUsesFullMappingChain(t *testin
 		})
 	}
 }
+
+// 基础调度探测 WebSocket 能力失败时，不能新建绑定，也不能把现有 HTTP 粘性指向错误账号。
+func TestOpenAIBasicSchedulerWebSocketProbePreservesHTTPBinding(t *testing.T) {
+	resetAdvancedSchedulerSettingCacheForTest()
+	ctx := context.Background()
+	groupID := int64(38100)
+	const session = "codex-http-session"
+	for _, tc := range []struct {
+		name  string
+		batch bool
+		err   error
+	}{
+		{"priority", false, nil}, {"batch", true, nil}, {"batch_fallback", true, errors.New("load unavailable")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			accounts := []Account{
+				{ID: 38101, GroupIDs: []int64{groupID}, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Status: StatusActive, Schedulable: true, Concurrency: 1},
+				{ID: 38102, GroupIDs: []int64{groupID}, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Status: StatusActive, Schedulable: true, Concurrency: 1, Priority: 5},
+			}
+			cfg := newSchedulerTestOpenAIWSV2Config()
+			cfg.Gateway.Scheduling.LoadBatchEnabled = tc.batch
+			cache := &schedulerTestGatewayCache{}
+			svc := &OpenAIGatewayService{
+				accountRepo: schedulerTestOpenAIAccountRepo{accounts: accounts},
+				cache:       cache, cfg: cfg, concurrencyService: NewConcurrencyService(schedulerTestConcurrencyCache{loadBatchErr: tc.err}),
+			}
+			probe := func() {
+				selection, _, err := svc.SelectAccountWithScheduler(ctx, &groupID, "", session, "gpt-5.1", nil, OpenAIUpstreamTransportResponsesWebsocketV2, false)
+				require.Error(t, err)
+				require.Nil(t, selection)
+			}
+			probe()
+			require.Empty(t, cache.sessionBindings)
+			require.NoError(t, svc.BindStickySession(ctx, &groupID, session, accounts[1].ID))
+			probe()
+			bound, err := svc.getStickySessionAccountID(ctx, &groupID, session)
+			require.NoError(t, err)
+			require.Equal(t, accounts[1].ID, bound)
+		})
+	}
+}

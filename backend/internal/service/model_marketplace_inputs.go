@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"slices"
 	"strings"
 )
@@ -71,8 +72,14 @@ func loadAccountInputs(a *Account) accountInputCatalog {
 			}
 		}
 	}
-	if snapshot := a.GetUpstreamModelMetadataSnapshot(); snapshot != nil && snapshot.Binding != "" && snapshot.Binding == inputCatalogBinding(a) {
-		result.synced = snapshot.Models
+	if snapshot := a.GetUpstreamModelMetadataSnapshot(); snapshot != nil && snapshot.Binding != "" {
+		binding := inputCatalogBinding(a)
+		if a.IsAnthropic() {
+			binding = anthropicCatalogBinding(a)
+		}
+		if snapshot.Binding == binding {
+			result.synced = snapshot.Models
+		}
 	}
 	return result
 }
@@ -105,6 +112,11 @@ func (c marketplaceInputCatalog) observe(public string, account *Account, target
 	astra := account.IsOpenAI() && isOpenAIGPT63Model(target)
 	commandFlash := account.IsCommandCode() && strings.TrimPrefix(target, "deepseek/") == "deepseek-v4.1-flash"
 	if !known {
+		if account.IsAnthropic() {
+			image = isClaudeCodexImageInputFallbackModel(target)
+		} else if officialMiniMaxCodexImageInput(account, target) {
+			image = true
+		}
 		if commandFlash {
 			image = strings.TrimRight(account.GetOpenAIBaseURL(), "/") == DefaultCommandCodeBaseURL &&
 				strings.TrimRight(account.GetCNProtocolBaseURL(APIProtocolResponses), "/") == DefaultCommandCodeBaseURL &&
@@ -121,7 +133,7 @@ func (c marketplaceInputCatalog) observe(public string, account *Account, target
 		audio = false
 	}
 	current, seen := c.models[public]
-	current.imageKnown = current.imageKnown || known || image || commandFlash || astra
+	current.imageKnown = current.imageKnown || known || image || commandFlash || astra || account.IsMiniMax() || account.IsAnthropic()
 	current.audioKnown = current.audioKnown || known || astra
 	current.image = (!seen || current.image) && image
 	current.audio = (!seen || current.audio) && audio
@@ -153,4 +165,58 @@ func (m marketplaceInputSupport) apply(input, output []string) ([]string, []stri
 		output = []string{"text"}
 	}
 	return sanitizeModalities(values), output
+}
+
+// 平台名不能证明模型能力，只在声明缺失时识别真正的 Claude 型号。
+func isClaudeCodexImageInputFallbackModel(modelID string) bool {
+	normalized := strings.ToLower(strings.TrimSpace(modelID))
+	for {
+		previous := normalized
+		for _, prefix := range []string{"models/", "anthropic/", "claude/", "anthropic."} {
+			if strings.HasPrefix(normalized, prefix) {
+				normalized = normalized[len(prefix):]
+				break
+			}
+		}
+		for _, prefix := range bedrockCrossRegionPrefixes {
+			if strings.HasPrefix(normalized, prefix) {
+				normalized = normalized[len(prefix):]
+				break
+			}
+		}
+		if normalized == previous {
+			break
+		}
+	}
+	return strings.HasPrefix(normalized, "claude-")
+}
+
+// 仅信任官方 MiniMax 路径上的指定型号，第三方兼容站仍需显式证据。
+func officialMiniMaxCodexImageInput(account *Account, upstreamModel string) bool {
+	if account.Type != AccountTypeAPIKey || (account.Platform != PlatformMiniMax && account.Platform != PlatformOpenAI) {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(upstreamModel)) {
+	case "minimax-m3", "minimax-m3.1-flash", "minimax-m4", "minimax-m4-highspeed":
+	default:
+		return false
+	}
+	baseURL := account.GetOpenAIBaseURL()
+	if account.IsMiniMax() && account.IsAdaptiveAPIProtocol() {
+		baseURL = account.GetCNProtocolBaseURL(APIProtocolResponses)
+	}
+	parsed, err := url.Parse(baseURL)
+	if err != nil || parsed.Scheme != "https" || parsed.User != nil {
+		return false
+	}
+	switch strings.ToLower(parsed.Hostname()) {
+	case "api.minimaxi.com", "api.minimax.cn", "api.minimax.io", "api-us.minimax.io":
+		return true
+	}
+	return false
+}
+
+// 广场可按型号推断输入能力，不因此新增供应商目录或扩大上游同步范围。
+func supportsMarketplaceInputCatalog(platform string) bool {
+	return supportsInputCatalog(platform) || platform == PlatformAnthropic || platform == PlatformMiniMax
 }

@@ -3069,6 +3069,26 @@ describe("admin SettingsView security tab controls", () => {
     adminSettingsFetch.mockResolvedValue(undefined);
   });
 
+  it("仅提交主动修改的安全开关，避免覆盖其他管理员的设置", async () => {
+    getSettings.mockResolvedValue({ ...baseSettingsResponse, totp_encryption_key_configured: true });
+    updateSettings.mockImplementation(async (payload) => ({
+      ...baseSettingsResponse, totp_encryption_key_configured: true, ...payload,
+    }));
+    const wrapper = mountView();
+    await flushPromises();
+    await wrapper.get("form").trigger("submit.prevent");
+    await flushPromises();
+    for (const key of ["step_up_enabled", "session_binding_enabled", "totp_enabled"]) {
+      expect(updateSettings.mock.calls[0][0]).not.toHaveProperty(key);
+    }
+    await openSecurityTab(wrapper);
+    await wrapper.get('[data-testid="totp-toggle"]').setValue(true);
+    await wrapper.get("form").trigger("submit.prevent");
+    await flushPromises();
+    expect(updateSettings.mock.calls[1][0].totp_enabled).toBe(true);
+    expect(updateSettings.mock.calls[1][0]).not.toHaveProperty("step_up_enabled");
+  });
+
   it("shows and saves frontend URL when password reset is disabled", async () => {
     getSettings.mockResolvedValueOnce({
       ...baseSettingsResponse,

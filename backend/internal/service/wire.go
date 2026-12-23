@@ -711,8 +711,11 @@ func ProvideScheduledTestRunnerService(
 	accountTestSvc *AccountTestService,
 	rateLimitSvc *RateLimitService,
 	cfg *config.Config,
+	lockCache LeaderLockCache,
+	db *sql.DB,
 ) *ScheduledTestRunnerService {
 	svc := NewScheduledTestRunnerService(planRepo, scheduledSvc, accountTestSvc, rateLimitSvc, cfg)
+	svc.SetLeaderLock(lockCache, db)
 	svc.Start()
 	return svc
 }
@@ -1113,8 +1116,11 @@ func ProvideImageObjectRetention(store ImageObjectCleanupStore, encryptor Secret
 }
 
 // ProvideImageTaskService 保持热更新开关和已接收任务的查询能力。
-func ProvideImageTaskService(store ImageTaskStore, settings *ImageStorageSettingService, billing UsageBillingRepository, gateway *OpenAIGatewayService, keys *APIKeyService, retention *ImageObjectRetention) *ImageTaskService {
+func ProvideImageTaskService(store ImageTaskStore, settings *ImageStorageSettingService, billing UsageBillingRepository, gateway *OpenAIGatewayService, keys *APIKeyService, retention *ImageObjectRetention, cfg *config.Config) *ImageTaskService {
 	svc := NewImageTaskServiceWithResolver(store, settings.Resolver(), 0, 0)
+	if cfg != nil {
+		svc.resultTTL = imageTaskResultTTL(int64(cfg.ImageTaskResultTTLSeconds))
+	}
 	svc.objectRetention = retention
 	svc.imageBilling, _ = billing.(ImageBillingReservationRepository)
 	svc.chargeRecorder, _ = billing.(UsageBillingRequestRecorder)

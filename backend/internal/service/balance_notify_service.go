@@ -77,6 +77,11 @@ func (s *BalanceNotifyService) CheckBalanceAfterDeduction(ctx context.Context, u
 
 // 仅在跨过余额阈值时触发。相同扣款按事件去重，充值后再次跌破阈值可以再次通知。
 func (s *BalanceNotifyService) CheckBalanceAfterDeductionWithKey(ctx context.Context, user *User, oldBalance, cost float64, deductionKey string) {
+	s.checkBalanceTransitionWithKey(ctx, user, oldBalance, oldBalance-cost, deductionKey)
+}
+
+// 直接比较事务返回的扣费前后余额，避免反复浮点加减抹掉低余额提醒。
+func (s *BalanceNotifyService) checkBalanceTransitionWithKey(ctx context.Context, user *User, oldBalance, newBalance float64, deductionKey string) {
 	if !s.canNotifyBalance(user) {
 		return
 	}
@@ -84,7 +89,6 @@ func (s *BalanceNotifyService) CheckBalanceAfterDeductionWithKey(ctx context.Con
 	if !ok {
 		return
 	}
-	newBalance := oldBalance - cost
 	if !crossedDownward(oldBalance, newBalance, effectiveThreshold) {
 		return
 	}

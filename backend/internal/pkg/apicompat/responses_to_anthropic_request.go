@@ -3,6 +3,7 @@ package apicompat
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"strings"
 
 	"github.com/TokenFlux/TokenRouter/internal/pkg/claude"
@@ -18,9 +19,12 @@ func ResponsesToAnthropicRequest(req *ResponsesRequest, upstreamModel ...string)
 	if len(upstreamModel) > 0 && upstreamModel[0] != "" {
 		thinkingModel = upstreamModel[0]
 	}
-	if claude.IsSonnet55Model(thinkingModel) || claude.IsHaiku55Model(thinkingModel) || claude.IsClaude52Model(thinkingModel) {
+	if claude.Claude56ModelID(thinkingModel) != "" || claude.IsSonnet55Model(thinkingModel) || claude.IsHaiku55Model(thinkingModel) || claude.IsClaude52Model(thinkingModel) {
 		body, err := json.Marshal(req)
 		if err != nil {
+			return nil, err
+		}
+		if err := claude.ValidateClaude56Request(body, thinkingModel); err != nil {
 			return nil, err
 		}
 		if err := claude.ValidateClaude52Request(body, thinkingModel); err != nil {
@@ -80,8 +84,11 @@ func ResponsesToAnthropicRequest(req *ResponsesRequest, upstreamModel ...string)
 
 	// Sonnet 5.5、Haiku 5.5 与 Fable/Mythos 5.2 默认启用自适应思考（默认 high）；
 	// none 只关闭工具调用之外的思考。
-	if claude.IsSonnet55Model(thinkingModel) || claude.IsHaiku55Model(thinkingModel) || claude.IsClaude52Model(thinkingModel) {
+	if claude.Claude56ModelID(thinkingModel) != "" || claude.IsSonnet55Model(thinkingModel) || claude.IsHaiku55Model(thinkingModel) || claude.IsClaude52Model(thinkingModel) {
 		effort := "high"
+		if claude.Claude56ModelID(thinkingModel) != "" {
+			effort = "medium"
+		}
 		if req.Reasoning != nil && strings.TrimSpace(req.Reasoning.Effort) != "" {
 			effort = strings.ToLower(strings.TrimSpace(req.Reasoning.Effort))
 		}
@@ -195,14 +202,29 @@ func convertResponsesInputToAnthropic(instructions string, inputRaw json.RawMess
 	}
 
 	var messages []AnthropicMessage
+	// 第一次模型输出后的系统和开发者消息以用户侧 <system-reminder> 原位保留。
+	// 保持顶层系统提示与历史前缀稳定，便于后续轮次复用提示缓存。
+	seenModelOutput := false
 
 	for _, item := range items {
+		if item.Role == "assistant" || item.Type == "function_call" || item.Type == "reasoning" {
+			seenModelOutput = true
+		}
 		switch {
 		case item.Role == "system" || item.Role == "developer":
 			text := extractTextFromContent(item.Content)
-			if text != "" {
-				systemParts = append(systemParts, text)
+			if text == "" {
+				continue
 			}
+			if !seenModelOutput {
+				systemParts = append(systemParts, text)
+				continue
+			}
+			content, _ := json.Marshal("<system-reminder>\n" + text + "\n</system-reminder>")
+			messages = append(messages, AnthropicMessage{
+				Role:    "user",
+				Content: content,
+			})
 
 		case item.Type == "function_call":
 			// function_call → assistant message with tool_use block
@@ -344,7 +366,7 @@ func responsesFunctionOutputToAnthropicContent(item ResponsesInputItem) json.Raw
 					blocks = append(blocks, AnthropicContentBlock{Type: "text", Text: part.Text})
 				}
 			case "input_image":
-				if source := dataURIToAnthropicImageSource(part.ImageURL); source != nil {
+				if source := responsesImageSource(part.ImageURL); source != nil {
 					blocks = append(blocks, AnthropicContentBlock{Type: "image", Source: source})
 				}
 			}
@@ -551,7 +573,7 @@ func convertResponsesUserToAnthropicContent(raw json.RawMessage) (json.RawMessag
 				})
 			}
 		case "input_image":
-			src := dataURIToAnthropicImageSource(p.ImageURL)
+			src := responsesImageSource(p.ImageURL)
 			if src != nil {
 				blocks = append(blocks, AnthropicContentBlock{
 					Type:   "image",
@@ -619,6 +641,19 @@ func fromResponsesCallIDToAnthropic(id string) string {
 		return "toolu_" + id
 	}
 	return id
+}
+
+// 远程图片以引用形式透传，网关不下载。文档仍只接受内嵌数据。
+func responsesImageSource(raw string) *AnthropicImageSource {
+	raw = strings.TrimSpace(raw)
+	if strings.HasPrefix(raw, "data:") {
+		return dataURIToAnthropicImageSource(raw)
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" || u.User != nil {
+		return nil
+	}
+	return &AnthropicImageSource{Type: "url", URL: raw}
 }
 
 // dataURIToAnthropicImageSource parses a data URI into an AnthropicImageSource.

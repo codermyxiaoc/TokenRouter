@@ -1791,6 +1791,7 @@ func validateOpenAIWSPassthroughModelFields(payload []byte) error {
 }
 
 func markOpenAIWSV2PassthroughCyberPolicy(c *gin.Context, payload []byte) bool {
+	observeOpenAISafety(c, http.StatusOK, payload)
 	hit, code, message := detectOpenAICyberPolicy(payload)
 	if !hit {
 		return false

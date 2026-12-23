@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/shopspring/decimal"
 	"log/slog"
 	"strings"
 	"time"
 
 	"github.com/TokenFlux/TokenRouter/internal/config"
 	"github.com/TokenFlux/TokenRouter/internal/pkg/ctxkey"
+	pkghttputil "github.com/TokenFlux/TokenRouter/internal/pkg/httputil"
 	"github.com/TokenFlux/TokenRouter/internal/pkg/logger"
 	"github.com/TokenFlux/TokenRouter/internal/pkg/timezone"
 )
@@ -469,7 +471,7 @@ func notifyBalanceLow(p *usageBillingParams, deps *billingDeps, result *UsageBil
 		return
 	}
 
-	oldBalance := resolveOldBalance(p, result)
+	oldBalance, newBalance := resolveBalanceTransition(p, result)
 	slog.Debug("notifyBalanceLow: calling CheckBalanceAfterDeduction",
 		"user_id", p.User.ID,
 		"old_balance", oldBalance,
@@ -478,17 +480,17 @@ func notifyBalanceLow(p *usageBillingParams, deps *billingDeps, result *UsageBil
 		"threshold", p.User.BalanceNotifyThreshold,
 		"result_has_new_balance", result != nil && result.NewBalance != nil,
 	)
-	deps.balanceNotifyService.CheckBalanceAfterDeductionWithKey(context.Background(), p.User, oldBalance, balanceAmount, p.BalanceNotificationKey)
+	deps.balanceNotifyService.checkBalanceTransitionWithKey(context.Background(), p.User, oldBalance, newBalance, p.BalanceNotificationKey)
 }
 
-// resolveOldBalance returns the pre-deduction balance.
-// Prefers the DB transaction result (newBalance + cost) over snapshot.
-func resolveOldBalance(p *usageBillingParams, result *UsageBillingApplyResult) float64 {
-	if result != nil && result.NewBalance != nil {
-		return *result.NewBalance + result.BalanceAmountUSD
+// 仅按实际从余额扣除的部分还原交易前金额，不能叠加套餐或已释放的预留。
+func resolveBalanceTransition(p *usageBillingParams, result *UsageBillingApplyResult) (float64, float64) {
+	if result.NewBalance != nil {
+		after := *result.NewBalance
+		before, _ := decimal.NewFromFloat(after).Add(decimal.NewFromFloat(result.BalanceAmountUSD).Round(UsageBillingMonetaryScale)).Float64()
+		return before, after
 	}
-	// Legacy fallback: snapshot balance from request context
-	return p.User.Balance
+	return p.User.Balance, p.User.Balance - result.BalanceAmountUSD
 }
 
 // notifyAccountQuota sends account quota threshold notification after increment.
@@ -540,6 +542,10 @@ func detachStreamUpstreamContext(ctx context.Context, stream bool) (context.Cont
 		return context.Background(), func() {}
 	}
 	if !stream {
+		// 仅对明确开启断连结算的请求解绑，已取消的请求不能借此重新发起上游调用。
+		if drain := NonStreamDisconnectDrainFromContext(ctx); drain != nil && ctx.Err() == nil {
+			return pkghttputil.DetachUpstreamContext(ctx, drain.Timeout), func() {}
+		}
 		return ctx, func() {}
 	}
 	return context.WithoutCancel(ctx), func() {}
@@ -1197,6 +1203,16 @@ func (s *GatewayService) buildRecordUsageLog(
 ) *UsageLog {
 	durationMs := int(result.Duration.Milliseconds())
 	requestID := resolveUsageBillingRequestID(ctx, result.RequestID)
+	if result.geminiImageOutputObserved && result.ImageCount > 0 && result.Usage.ImageOutputTokens <= 0 &&
+		cost != nil && cost.BillingMode == string(BillingModeToken) {
+		slog.Warn("gemini_image_output_tokens_missing",
+			"account_id", account.ID,
+			"request_id", requestID,
+			"sent_model", firstNonEmpty(result.UpstreamModel, result.Model),
+			"image_count", result.ImageCount,
+			"output_tokens", result.Usage.OutputTokens,
+		)
+	}
 	usageLog := &UsageLog{
 		UserID:            usageActorUserID(apiKey, user),
 		BillingUserID:     user.ID,

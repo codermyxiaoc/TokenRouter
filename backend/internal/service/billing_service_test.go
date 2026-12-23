@@ -711,7 +711,7 @@ func TestGetFallbackPricing_FamilyMatching(t *testing.T) {
 		{name: "kimi k3 embedded name", model: "foo-kimi-k3-bar", expectNilPricing: true},
 		{name: "kimi k3 client context suffix", model: "kimi-k3[1m]", expectNilPricing: true},
 		{name: "kimi k3 vendor client context suffix", model: "moonshot/kimi-k3[1m]", expectNilPricing: true},
-		{name: "kimi k2.6 ordering", model: "kimi-k2.6", expectedInput: 0.95e-6, expectedOutput: testPtrFloat64(4e-6), expectedCache: testPtrFloat64(0.15e-6)},
+		{name: "kimi k2.6 ordering", model: "kimi-k2.6", expectedInput: 0.95e-6, expectedOutput: testPtrFloat64(4e-6), expectedCache: testPtrFloat64(0.16e-6)},
 		{name: "kimi k2.5 ordering", model: "kimi-k2.5", expectedInput: 0.60e-6, expectedOutput: testPtrFloat64(3e-6), expectedCache: testPtrFloat64(0.098e-6)},
 		{name: "kimi k2 thinking ordering", model: "kimi-k2-thinking-preview", expectedInput: 0.56e-6, expectedOutput: testPtrFloat64(2.24e-6), expectedCache: testPtrFloat64(0.14e-6)},
 		{name: "kimi k2 base", model: "kimi-k2", expectedInput: 0.56e-6, expectedOutput: testPtrFloat64(2.24e-6), expectedCache: testPtrFloat64(0.14e-6)},
@@ -2054,5 +2054,84 @@ func TestGetModelPricing_Grok47FastFallbackDoesNotOverrideStandard(t *testing.T)
 		require.InDelta(t, 2e-6, p.InputPricePerToken, 1e-12)
 		require.InDelta(t, 0.5e-6, p.CacheReadPricePerToken, 1e-12)
 		require.InDelta(t, 6e-6, p.OutputPricePerToken, 1e-12)
+	}
+}
+func TestGetModelPricing_CNProviderFallbackRates(t *testing.T) {
+	svc := newTestBillingService()
+	for _, tt := range []struct {
+		model                string
+		input, output, cache float64
+	}{
+		{"glm-4.5v", 0.60e-6, 1.80e-6, 0.11e-6},
+		{"glm-4.6v", 0.30e-6, 0.90e-6, 0.05e-6},
+		{"glm-4.6v-flash", 0, 0, 0},
+		{"zhipu/GLM-4.6V-FlashX", 0.04e-6, 0.40e-6, 0.004e-6},
+		{"glm-5.3-flashx-legal", 0.37e-6, 1.25e-6, 0.075e-6},
+		{"kimi-k2.7-code", 0.95e-6, 4e-6, 0.19e-6},
+		{"kimi-k2.7-code-highspeed", 1.90e-6, 8e-6, 0.38e-6},
+		{"kimi-for-coding-highspeed", 1.90e-6, 8e-6, 0.38e-6},
+		{"MiniMax-M4", 0.80e-6, 3.10e-6, 0.05e-6},
+		{"minimax/MiniMax-M4-Highspeed", 1.60e-6, 6.20e-6, 0.10e-6},
+	} {
+		t.Run(tt.model, func(t *testing.T) {
+			pricing, err := svc.GetModelPricing(tt.model)
+			require.NoError(t, err)
+			require.InDelta(t, tt.input, pricing.InputPricePerToken, 1e-12)
+			require.InDelta(t, tt.output, pricing.OutputPricePerToken, 1e-12)
+			require.InDelta(t, tt.cache, pricing.CacheReadPricePerToken, 1e-12)
+		})
+	}
+}
+
+func TestGetModelPricing_KimiK3SeriesFallbackRates(t *testing.T) {
+	svc := newTestBillingService()
+	for _, tt := range []struct {
+		model                                  string
+		input, output, cacheRead, cacheWrite1h float64
+	}{
+		{"kimi-k3", 3e-6, 15e-6, 0.30e-6, 6e-6},
+		{"kimi-k3.1-pro", 2e-6, 10e-6, 0.20e-6, 4e-6},
+		{"k3.1-pro", 2e-6, 10e-6, 0.20e-6, 4e-6},
+		{"kimi/KIMI-K3.1-PRO-HIGHSPEED", 4e-6, 20e-6, 0.20e-6, 8e-6},
+		{"k3.1-pro-highspeed", 4e-6, 20e-6, 0.20e-6, 8e-6},
+	} {
+		t.Run(tt.model, func(t *testing.T) {
+			cost, err := svc.CalculateCost(tt.model, UsageTokens{
+				InputTokens: 100, OutputTokens: 20, CacheReadTokens: 50,
+				CacheCreationTokens: 30, CacheCreation5mTokens: 10, CacheCreation1hTokens: 20,
+			}, 1)
+			require.NoError(t, err)
+			require.InDelta(t, 100*tt.input, cost.InputCost, 1e-12)
+			require.InDelta(t, 20*tt.output, cost.OutputCost, 1e-12)
+			require.InDelta(t, 50*tt.cacheRead, cost.CacheReadCost, 1e-12)
+			require.InDelta(t, 10*tt.input+20*tt.cacheWrite1h, cost.CacheCreationCost, 1e-12)
+		})
+	}
+	_, err := svc.GetModelPricing("kimi-k3.1-pro-preview")
+	require.ErrorIs(t, err, ErrModelPricingUnavailable)
+}
+
+// 仅使用已发布价目覆盖确切版本，不能把自定义公开型号或免费版本套用标准价。
+func TestGetModelPricing_JevPublishedFallbackRates(t *testing.T) {
+	svc := newTestBillingService()
+	for _, model := range []string{"jev-latest", "jev-1.16.0", "jev-1.14.0", "jev-1.13.0", "jev-preview"} {
+		cost, err := svc.CalculateCost(model, UsageTokens{InputTokens: 1000000, OutputTokens: 100}, 1)
+		require.NoError(t, err, model)
+		require.InDelta(t, 0.042, cost.TotalCost, 1e-12, model)
+	}
+	require.Nil(t, svc.getFallbackPricing("jev-unpublished"))
+	require.Equal(t, &ModelPricing{}, svc.getFallbackPricing("jev-1.13-free"))
+}
+
+// 两个系列沿用各自 5.5 的基础与缓存价格。
+func TestGetModelPricing_Claude56FallbackRates(t *testing.T) {
+	svc := newTestBillingService()
+	for _, family := range []string{"opus", "sonnet"} {
+		base := "claude-" + family + "-5-"
+		for _, id := range []string{base + "6", "anthropic/" + base + "6", "us.anthropic." + base + "6"} {
+			got := svc.getFallbackPricing(id)
+			require.NotNil(t, got, id)
+			require.Equal(t, svc.getFallbackPricing(base+"5"), got, id)
+		}
 	}
 }

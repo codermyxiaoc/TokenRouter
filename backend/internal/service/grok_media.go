@@ -1401,16 +1401,35 @@ func normalizeGrokMediaForwardBody(endpoint GrokMediaEndpoint, body []byte, cont
 func canonicalizeGrokMediaImageURLFields(body []byte, fields ...string) ([]byte, error) {
 	out := body
 	for _, field := range fields {
-		value := gjson.GetBytes(out, field)
+		value := parseRawJSONView(out).Get(field)
 		if !value.Exists() {
 			continue
 		}
 		if value.IsArray() {
-			for index := range value.Array() {
-				var err error
-				out, err = canonicalizeGrokMediaImageURLObject(out, fmt.Sprintf("%s.%d", field, index))
+			var edits []jsonSpanEdit
+			var editErr error
+			value.ForEach(func(_, item gjson.Result) bool {
+				if !item.IsObject() {
+					return true
+				}
+				rewritten, changed, err := canonicalizeGrokMediaImageURLItemRaw(item)
 				if err != nil {
-					return nil, err
+					editErr = err
+					return false
+				}
+				if changed {
+					if edit, ok := newJSONSpanEdit(item, rewritten); ok {
+						edits = append(edits, edit)
+					}
+				}
+				return true
+			})
+			if editErr != nil {
+				return nil, editErr
+			}
+			if len(edits) > 0 {
+				if next, ok := applyJSONSpanEdits(out, edits); ok {
+					out = next
 				}
 			}
 			continue
@@ -1821,4 +1840,24 @@ func grokMediaContentProxyURL(c *gin.Context, requestID string) string {
 		pathPrefix = "/v1"
 	}
 	return pathPrefix + "/videos/" + url.PathEscape(strings.Trim(requestID, "/")) + "/content"
+}
+
+func canonicalizeGrokMediaImageURLItemRaw(item gjson.Result) (string, bool, error) {
+	legacy := item.Get("image_url")
+	if !legacy.Exists() {
+		return "", false, nil
+	}
+	updated := item.Raw
+	if strings.TrimSpace(item.Get("url").String()) == "" {
+		next, err := sjson.Set(updated, "url", legacy.Value())
+		if err != nil {
+			return "", false, fmt.Errorf("normalize grok media image url: %w", err)
+		}
+		updated = next
+	}
+	updated, err := sjson.Delete(updated, "image_url")
+	if err != nil {
+		return "", false, fmt.Errorf("remove legacy grok media image url: %w", err)
+	}
+	return updated, updated != item.Raw, nil
 }

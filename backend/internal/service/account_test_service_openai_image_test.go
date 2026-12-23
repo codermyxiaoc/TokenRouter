@@ -182,7 +182,7 @@ func TestAccountTestService_OpenAIExplicitTextTypeDoesNotInspectModelName(t *tes
 		resp: &http.Response{
 			StatusCode: http.StatusOK,
 			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
-			Body:       io.NopCloser(strings.NewReader("data: {\"type\":\"response.completed\"}\n\n")),
+			Body:       io.NopCloser(strings.NewReader("data: {\"type\":\"response.completed\",\"response\":{\"output_text\":\"ok\"}}\n\n")),
 		},
 	}
 	svc := &AccountTestService{

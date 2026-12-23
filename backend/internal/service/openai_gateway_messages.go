@@ -406,47 +406,7 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 		// 既有 body/session/conversation 行为。身份头在 post-build 阶段统一恢复。
 		setOpenAICompatMessagesBridgeContext(c, true)
 	}
-	upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
-	var upstreamReq *http.Request
-	if account.Platform == PlatformGrok {
-		upstreamReq, err = buildGrokResponsesRequest(upstreamCtx, c, account, responsesBody, token, grokCacheIdentity, s.cfg, s.settingService)
-	} else {
-		upstreamReq, err = s.buildUpstreamRequest(upstreamCtx, c, account, responsesBody, token, isStream, promptCacheKey, false, tlsRouterMatch...)
-	}
-	releaseUpstreamCtx()
-	if err != nil {
-		return nil, fmt.Errorf("build upstream request: %w", err)
-	}
-
-	// Override session_id with a deterministic UUID derived from the isolated
-	// session key, ensuring different API keys produce different upstream sessions.
-	if account.Platform != PlatformGrok && promptCacheKey != "" {
-		isolatedSessionID := generateSessionUUID(isolateOpenAIUpstreamSessionID(apiKeyID, codexAccountIdentitySource(c, account), promptCacheKey))
-		upstreamReq.Header.Set("session_id", isolatedSessionID)
-		if upstreamReq.Header.Get("conversation_id") != "" {
-			upstreamReq.Header.Set("conversation_id", isolatedSessionID)
-		}
-	}
-	if account.UsesOpenAICodexProtocol() && account.Platform != PlatformGrok {
-		// buildUpstreamRequest 保留 Messages bridge 的 body/session 兼容行为，并会先
-		// 清除身份头。真正发送前恢复完整 Codex 身份，避免 ChatGPT Codex 上游因缺失
-		// originator/OpenAI-Beta 返回 404（issue #3901）。
-		ensureCodexIdentityHeaders(upstreamReq.Header)
-		enforceCodexIdentityHeadersForRouting(upstreamReq.Header, tlsRouterMatch...)
-		logger.L().Debug("openai messages: upstream identity restored",
-			zap.Int64("account_id", account.ID),
-			zap.String("upstream_model", upstreamModel),
-			zap.Bool("compat_identity_restored", true),
-		)
-	}
-	if account.UsesOpenAICodexProtocol() && promptCacheKey != "" && strings.TrimSpace(c.GetHeader("conversation_id")) == "" {
-		upstreamReq.Header.Del("conversation_id")
-	}
-	if compatTurnState != "" && upstreamReq.Header.Get("x-codex-turn-state") == "" {
-		upstreamReq.Header.Set("x-codex-turn-state", compatTurnState)
-	}
-
-	// 7. Send request
+	// 兼容字段重试必须重新构造请求，保留本次账号的凭据、会话与指纹。
 	proxyURL := ""
 	if account.Proxy != nil {
 		proxyURL = account.Proxy.URL()
@@ -454,24 +414,62 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	// Grok 可能拒绝在不同 OAuth 账号或缓存身份下回放的加密推理。与
 	// forwardGrokResponses 保持一致：先剥离密文并重试一次，再将 400 作为硬失败
 	// 或故障转移触发条件处理。
+	rejectedFields := openAIResponsesRejectedFieldRetryStateForRequest(c, responsesBody)
 	var resp *http.Response
 	for attempt := 0; ; attempt++ {
-		if attempt > 0 {
-			if account.Platform != PlatformGrok {
-				break
-			}
-			upstreamCtxRetry, releaseRetry := detachUpstreamContext(ctx)
-			upstreamReq, err = buildGrokResponsesRequest(upstreamCtxRetry, c, account, responsesBody, token, grokCacheIdentity, s.cfg, s.settingService)
-			releaseRetry()
-			if err != nil {
-				return nil, fmt.Errorf("build grok retry request: %w", err)
+		upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
+		var upstreamReq *http.Request
+		if account.Platform == PlatformGrok {
+			upstreamReq, err = buildGrokResponsesRequest(upstreamCtx, c, account, responsesBody, token, grokCacheIdentity, s.cfg, s.settingService)
+		} else {
+			upstreamReq, err = s.buildUpstreamRequest(upstreamCtx, c, account, responsesBody, token, isStream, promptCacheKey, false, tlsRouterMatch...)
+		}
+		releaseUpstreamCtx()
+		if err != nil {
+			return nil, fmt.Errorf("build upstream request: %w", err)
+		}
+
+		// 覆盖会话头时保持租户隔离。
+		if account.Platform != PlatformGrok && promptCacheKey != "" {
+			isolatedSessionID := generateSessionUUID(isolateOpenAIUpstreamSessionID(apiKeyID, codexAccountIdentitySource(c, account), promptCacheKey))
+			upstreamReq.Header.Set("session_id", isolatedSessionID)
+			if upstreamReq.Header.Get("conversation_id") != "" {
+				upstreamReq.Header.Set("conversation_id", isolatedSessionID)
 			}
 		}
+		if account.UsesOpenAICodexProtocol() && account.Platform != PlatformGrok {
+			// buildUpstreamRequest 保留 Messages bridge 的 body/session 兼容行为，并会先
+			// 清除身份头。真正发送前恢复完整 Codex 身份，避免 ChatGPT Codex 上游因缺失
+			// originator/OpenAI-Beta 返回 404（issue #3901）。
+			ensureCodexIdentityHeaders(upstreamReq.Header)
+			enforceCodexIdentityHeadersForRouting(upstreamReq.Header, tlsRouterMatch...)
+			logger.L().Debug("openai messages: upstream identity restored",
+				zap.Int64("account_id", account.ID),
+				zap.String("upstream_model", upstreamModel),
+				zap.Bool("compat_identity_restored", true),
+			)
+		}
+		if account.UsesOpenAICodexProtocol() && promptCacheKey != "" && strings.TrimSpace(c.GetHeader("conversation_id")) == "" {
+			upstreamReq.Header.Del("conversation_id")
+		}
+		if compatTurnState != "" && upstreamReq.Header.Get("x-codex-turn-state") == "" {
+			upstreamReq.Header.Set("x-codex-turn-state", compatTurnState)
+		}
+
 		resp, err = s.doOpenAIUpstream(upstreamReq, proxyURL, account, s.resolveOpenAITLSProfile(account, tlsRouterMatch...))
 		if err != nil {
 			return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)
 		}
-		if account.Platform != PlatformGrok || attempt > 0 || resp.StatusCode != http.StatusBadRequest {
+		if account.Platform != PlatformGrok {
+			if retryBody, retryErr := s.compatResponsesFieldRetry(resp, responsesBody, rejectedFields); retryErr != nil {
+				return nil, retryErr
+			} else if retryBody != nil {
+				responsesBody = retryBody
+				continue
+			}
+			break
+		}
+		if attempt > 0 || resp.StatusCode != http.StatusBadRequest {
 			break
 		}
 		respBody := s.readUpstreamErrorBody(resp)
@@ -568,6 +566,10 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 		// Client wants JSON: buffer the streaming response and assemble a JSON reply.
 		result, handleErr = s.handleAnthropicBufferedStreamingResponse(resp, c, account, originalModel, billingModel, upstreamModel, startTime)
 	}
+	if handleErr != nil && result != nil && openAIStreamHasBillableResult(&result.Usage, result.ImageCount) {
+		// 部分结果必须交由原账号结算，禁止外层智能路由改组后重放。
+		MarkSmartRoutingAttemptNonReplayable(ctx, "upstream_stream_output_or_usage")
+	}
 	if GetOpsCyberPolicy(c) != nil {
 		if handleErr == nil {
 			handleErr = errOpenAICyberPolicyForwarded
@@ -583,6 +585,8 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 		if promptCacheKey != "" && anthropicDigestChain != "" {
 			s.bindOpenAICompatAnthropicDigestPromptCacheKey(account, apiKeyID, anthropicDigestChain, promptCacheKey, anthropicMatchedDigestChain)
 		}
+	}
+	if result != nil {
 		// 计费 tier 优先采用上游回显值；上游未回显时回退到最终出站 body（经过
 		// fast policy filter/force 之后）里的 tier。
 		if tier := resolvedOpenAIUpstreamServiceTier(c, extractOpenAIServiceTierFromBody(responsesBody)); tier != nil {
@@ -649,18 +653,23 @@ func (s *OpenAIGatewayService) handleAnthropicBufferedStreamingResponse(
 ) (*OpenAIForwardResult, error) {
 	requestID := resp.Header.Get("x-request-id")
 
-	finalResponse, usage, acc, err := s.readOpenAICompatBufferedTerminal(resp, c, account, "openai messages buffered", requestID)
+	var evidence openAICompatBufferedEvidence
+	finalResponse, usage, acc, err := s.readOpenAICompatBufferedTerminal(resp, c, account, "openai messages buffered", requestID, &evidence)
+	payload := evidence.payload
+	partial := func() *OpenAIForwardResult {
+		return evidence.partialResult(c, resp, usage, originalModel, billingModel, upstreamModel, startTime)
+	}
 	if err != nil {
 		var readErr *openAICompatBufferedReadError
 		if errors.As(err, &readErr) && readErr != nil {
-			return nil, readErr.cause
+			return partial(), readErr.cause
 		}
-		return nil, err
+		return partial(), err
 	}
 
 	if finalResponse == nil {
 		writeAnthropicError(c, http.StatusBadGateway, "api_error", "Upstream stream ended without a terminal response event")
-		return nil, fmt.Errorf("upstream stream ended without terminal event")
+		return partial(), fmt.Errorf("upstream stream ended without terminal event")
 	}
 	observer := upstreamResponseModelObserverFromContext(c)
 	if observer == nil {
@@ -669,7 +678,10 @@ func (s *OpenAIGatewayService) handleAnthropicBufferedStreamingResponse(
 	observer.Observe(finalResponse.Model, true)
 	observer.ObserveServiceTier(finalResponse.ServiceTier, true)
 	if strings.TrimSpace(finalResponse.Status) == "failed" {
-		payload, _ := json.Marshal(gin.H{"type": "response.failed", "response": finalResponse})
+		if len(payload) == 0 {
+			payload, _ = json.Marshal(gin.H{"type": "response.failed", "response": finalResponse})
+		}
+		observeOpenAISafety(c, http.StatusOK, payload)
 		if hit, code, msg := detectOpenAICyberPolicy(payload); hit {
 			MarkOpsCyberPolicy(c, CyberPolicyMark{
 				Code:           code,
@@ -692,9 +704,13 @@ func (s *OpenAIGatewayService) handleAnthropicBufferedStreamingResponse(
 		)
 		if decision.ShouldReturnGenericError() {
 			writeAnthropicError(c, http.StatusInternalServerError, "api_error", "Upstream gateway error")
-			return nil, fmt.Errorf("upstream response failed: status=%d (not in custom error codes)", policyStatus)
+			return partial(), fmt.Errorf("upstream response failed: status=%d (not in custom error codes)", policyStatus)
 		}
-		if decision.ShouldFailover(account, policyStatus, openAIStreamFailedEventShouldFailover(payload, message)) {
+		retry := openAIStreamFailedEventShouldFailover(payload, message)
+		if gjson.GetBytes(payload, "type").String() == "error" {
+			retry = openAIStreamErrorEventShouldFailover(payload, message)
+		}
+		if !openAIStreamHasBillableResult(&usage, evidence.images.Count()) && decision.ShouldFailover(account, policyStatus, retry) {
 			markOpenAIWSFailureSideEffectsApplied(c, policyStatus, decision.StopScheduling)
 			return nil, s.newOpenAIStreamPolicyFailoverErrorWithModel(
 				c, account, false, requestID, resp.Header, policyStatus, payload, message,
@@ -712,10 +728,15 @@ func (s *OpenAIGatewayService) handleAnthropicBufferedStreamingResponse(
 			}
 			MarkResponseCommitted(c)
 			writeAnthropicError(c, status, errType, errMsg)
-			return nil, fmt.Errorf("upstream response failed (passthrough): %s", errMsg)
+			return partial(), fmt.Errorf("upstream response failed (passthrough): %s", errMsg)
+		}
+		if IsOpsRequestScopedError(c) {
+			MarkResponseCommitted(c)
+			writeAnthropicError(c, http.StatusBadRequest, openAIUpstreamClientErrorFallbackType, message)
+			return partial(), fmt.Errorf("upstream response failed: %s", message)
 		}
 		writeAnthropicError(c, http.StatusBadGateway, "api_error", message)
-		return nil, fmt.Errorf("upstream response failed: %s", message)
+		return partial(), fmt.Errorf("upstream response failed: %s", message)
 	}
 	if strings.TrimSpace(finalResponse.Status) == "completed" {
 		logOpenAISuccessMissingUsage(c.Request.Context(), c, account, resp, &usage, "response.completed", false)
@@ -738,6 +759,8 @@ func (s *OpenAIGatewayService) handleAnthropicBufferedStreamingResponse(
 		UpstreamHeaders:             resp.Header,
 		ResponseID:                  finalResponse.ID,
 		Usage:                       usage,
+		ImageCount:                  evidence.images.Count(),
+		ImageOutputSizes:            evidence.images.Sizes(),
 		Model:                       originalModel,
 		BillingModel:                billingModel,
 		UpstreamModel:               upstreamModel,
@@ -823,13 +846,55 @@ func openAICompatTerminalResponse(event *apicompat.ResponsesStreamEvent, payload
 	}
 }
 
+// 聚合响应保留原失败字段和已完成图片。即使没有发出正文，也不能重放已发生消费的请求。
+type openAICompatBufferedEvidence struct {
+	payload []byte
+	images  *openAIImageOutputCounter
+}
+
+func (e *openAICompatBufferedEvidence) partialResult(c *gin.Context, resp *http.Response, usage OpenAIUsage, originalModel, billingModel, upstreamModel string, start time.Time) *OpenAIForwardResult {
+	if !openAIStreamHasBillableResult(&usage, e.images.Count()) {
+		return nil
+	}
+	return &OpenAIForwardResult{
+		RequestID:                   resp.Header.Get("x-request-id"),
+		UpstreamHeaders:             resp.Header,
+		Usage:                       usage,
+		Model:                       originalModel,
+		BillingModel:                billingModel,
+		UpstreamModel:               upstreamModel,
+		UpstreamResponseModel:       observedUpstreamResponseModel(c),
+		UpstreamResponseServiceTier: observedUpstreamResponseServiceTier(c),
+		ImageCount:                  e.images.Count(),
+		ImageOutputSizes:            e.images.Sizes(),
+		Duration:                    time.Since(start),
+	}
+}
+
+// 只在可能有完整产物的事件中解析图片，避免把逐字增量反复解析为 JSON。
+func observeOpenAICompatImages(images *openAIImageOutputCounter, payload []byte, eventType string) {
+	switch eventType {
+	case "response.output_item.done", "response.completed", "response.done", "image_generation.completed", "image_edit.completed":
+		images.AddSSEData(payload)
+	case "response.failed", "response.incomplete", "error":
+		images.AddJSONResponse(payload)
+	}
+}
+
 func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 	resp *http.Response,
 	c *gin.Context,
 	account *Account,
 	logPrefix string,
 	requestID string,
+	metadata ...*openAICompatBufferedEvidence,
 ) (*apicompat.ResponsesResponse, OpenAIUsage, *apicompat.BufferedResponseAccumulator, error) {
+	var evidence openAICompatBufferedEvidence
+	e := &evidence
+	if len(metadata) > 0 && metadata[0] != nil {
+		e = metadata[0]
+	}
+	e.images = newOpenAIImageOutputCounter()
 	acc := apicompat.NewBufferedResponseAccumulator()
 	// xAI 上游的服务端搜索调用按原条目重建，不当作客户端 function_call。
 	acc.XAIServerSideSearch = account != nil && account.IsGrok()
@@ -915,16 +980,21 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 					if err := json.Unmarshal([]byte(payload), &event); err == nil {
 						observeOpenAIServiceTierInContext(c, []byte(payload), event.Type)
 						s.parseSSEUsageBytesWithType([]byte(payload), event.Type, &usage)
+						observeOpenAICompatImages(e.images, []byte(payload), event.Type)
 						acc.ProcessEvent(&event)
 						if response := openAICompatTerminalResponse(&event, []byte(payload)); isOpenAICompatResponsesTerminalEvent(event.Type) && response != nil {
 							if event.Usage != nil {
-								usage = copyOpenAIUsageFromResponsesUsage(event.Usage)
+								mergeOpenAIUsageNonZero(&usage, copyOpenAIUsageFromResponsesUsage(event.Usage))
 								if response.Usage == nil {
 									response.Usage = event.Usage
 								}
 							}
 							if response.Usage != nil {
-								usage = copyOpenAIUsageFromResponsesUsage(response.Usage)
+								mergeOpenAIUsageNonZero(&usage, copyOpenAIUsageFromResponsesUsage(response.Usage))
+							}
+							// 仅保留失败终态中的原始参数与状态，避免在协议转换中丢失分类依据。
+							if response.Status == "failed" {
+								e.payload = []byte(payload)
 							}
 							outputSlots.fillTerminalOutput(event.Type, response)
 							return response, usage, acc, nil
@@ -965,18 +1035,23 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 			}
 			observeOpenAIServiceTierInContext(c, []byte(payload), event.Type)
 			s.parseSSEUsageBytesWithType([]byte(payload), event.Type, &usage)
+			observeOpenAICompatImages(e.images, []byte(payload), event.Type)
 
 			acc.ProcessEvent(&event)
 
 			if response := openAICompatTerminalResponse(&event, []byte(payload)); isOpenAICompatResponsesTerminalEvent(event.Type) && response != nil {
 				if event.Usage != nil {
-					usage = copyOpenAIUsageFromResponsesUsage(event.Usage)
+					mergeOpenAIUsageNonZero(&usage, copyOpenAIUsageFromResponsesUsage(event.Usage))
 					if response.Usage == nil {
 						response.Usage = event.Usage
 					}
 				}
 				if response.Usage != nil {
-					usage = copyOpenAIUsageFromResponsesUsage(response.Usage)
+					mergeOpenAIUsageNonZero(&usage, copyOpenAIUsageFromResponsesUsage(response.Usage))
+				}
+				// 仅保留失败终态中的原始参数与状态，避免在协议转换中丢失分类依据。
+				if response.Status == "failed" {
+					e.payload = []byte(payload)
 				}
 				outputSlots.fillTerminalOutput(event.Type, response)
 				return response, usage, acc, nil
@@ -1045,12 +1120,15 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 	}
 
 	// resultWithUsage builds the final result snapshot.
+	images := newOpenAIImageOutputCounter()
 	resultWithUsage := func() *OpenAIForwardResult {
 		out := &OpenAIForwardResult{
 			RequestID:                   requestID,
 			UpstreamHeaders:             resp.Header,
 			ResponseID:                  responseID,
 			Usage:                       usage,
+			ImageCount:                  images.Count(),
+			ImageOutputSizes:            images.Sizes(),
 			Model:                       originalModel,
 			BillingModel:                billingModel,
 			UpstreamModel:               upstreamModel,
@@ -1115,6 +1193,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 			return false
 		}
 		observeOpenAIServiceTierInContext(c, []byte(payload), event.Type)
+		observeOpenAICompatImages(images, []byte(payload), event.Type)
 		s.parseSSEUsageBytesWithType([]byte(payload), event.Type, &usage)
 
 		eventType := strings.TrimSpace(event.Type)
@@ -1123,14 +1202,14 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 		if isTerminalEvent {
 			terminalEventType = eventType
 			if event.Usage != nil {
-				usage = copyOpenAIUsageFromResponsesUsage(event.Usage)
+				mergeOpenAIUsageNonZero(&usage, copyOpenAIUsageFromResponsesUsage(event.Usage))
 			}
 			if event.Response != nil {
 				if id := strings.TrimSpace(event.Response.ID); id != "" {
 					responseID = id
 				}
 				if event.Response.Usage != nil {
-					usage = copyOpenAIUsageFromResponsesUsage(event.Response.Usage)
+					mergeOpenAIUsageNonZero(&usage, copyOpenAIUsageFromResponsesUsage(event.Response.Usage))
 				}
 			}
 		}
@@ -1172,7 +1251,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 			if isBareErrorEvent {
 				shouldFailoverSignal = openAIStreamErrorEventShouldFailover(payloadBytes, message)
 			}
-			if !clientOutputStarted && decision.ShouldFailover(account, policyStatus, shouldFailoverSignal) {
+			if !clientOutputStarted && !openAIStreamHasBillableResult(&usage, images.Count()) && decision.ShouldFailover(account, policyStatus, shouldFailoverSignal) {
 				markOpenAIWSFailureSideEffectsApplied(c, policyStatus, decision.StopScheduling)
 				streamFailoverErr = s.newOpenAIStreamPolicyFailoverErrorWithModel(
 					c, account, false, requestID, resp.Header, policyStatus, payloadBytes, message,
@@ -1182,6 +1261,9 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 			}
 			message = s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", payloadBytes, message)
 			errStatus, errType, errMsg := http.StatusBadGateway, "api_error", message
+			if IsOpsRequestScopedError(c) {
+				errStatus, errType = http.StatusBadRequest, openAIUpstreamClientErrorFallbackType
+			}
 			if policyGeneric {
 				errStatus, errType, errMsg = http.StatusInternalServerError, "api_error", "Upstream gateway error"
 			}
@@ -1271,8 +1353,19 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 		return resultWithUsage(), nil
 	}
 
+	writeInterruptionError := func(readErr error) {
+		if !clientOutputStarted || clientDisconnected || c.Request.Context().Err() != nil {
+			return
+		}
+		if readErr != nil {
+			s.recordOpenAIMessagesStreamUpstreamError(c, account, requestID, "stream_read_error", "OpenAI messages stream read error")
+		}
+		writeAnthropicError(c, http.StatusBadGateway, "api_error", "Upstream stream interrupted")
+	}
+
 	// handleScanErr logs scanner errors if meaningful.
 	handleScanErr := func(err error) {
+		writeInterruptionError(err)
 		if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 			logger.L().Warn("openai messages stream: read error",
 				zap.Error(err),
@@ -1289,10 +1382,11 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 			return result, fmt.Errorf("stream usage incomplete: missing terminal event")
 		}
 		message := "OpenAI messages stream ended before a terminal event"
-		if !clientOutputStarted {
+		if !clientOutputStarted && !openAIStreamHasBillableResult(&usage, images.Count()) {
 			return result, s.newOpenAIStreamFailoverError(c, account, false, requestID, nil, message)
 		}
 		s.recordOpenAIMessagesStreamUpstreamError(c, account, requestID, "stream_missing_terminal", message)
+		writeInterruptionError(nil)
 		return result, fmt.Errorf("stream usage incomplete: missing terminal event")
 	}
 	processFrame := func(frame openAICompatSSEFrame) bool {

@@ -39,6 +39,8 @@ Compose 的 `.env` 还包含只供部署工具插值的变量：`SUB2API_IMAGE` 
 
 `gateway.disable_openai_transport_error_cooldown`（环境变量 `GATEWAY_DISABLE_OPENAI_TRANSPORT_ERROR_COOLDOWN`）默认 `false`。OpenAI 账号遇到 DNS 域名不存在、连接拒绝或网络不可达时，非池模式冷却 30 秒，池模式只在本次请求内换号。代理拒绝认证时，两种模式均冷却 10 分钟。设为 `true` 只关闭这两种传输故障冷却，错误记录与请求内换号不变，也不清除已有冷却、管理员暂停或其它类型冷却。修改需要重启。
 
+`gateway.non_stream_client_disconnect_timeout`（秒）控制 Anthropic 非流式请求在客户端断开后继续等待上游用量的时间。默认 1800，设为 0 则直接取消，其余值须在 30 到 3600 之间。等待期间保持原有并发槽位，避免已有费用的请求失去结算依据。
+
 `gateway.openai_ws.http_bridge_threshold_bytes` 默认 `0`，表示自动确定首帧触发 HTTP 桥的字节阈值。网关按账号记住上游握手声明的消息上限，最长 24 小时。上限大于 1 MiB 时预留 1 MiB，否则直接采用该上限。显式正值限制最大阈值。两者都没有时使用 15 MiB。该配置不改变客户端入站消息大小限制。
 
 `gateway.min_output_tokens`（环境变量 `GATEWAY_MIN_OUTPUT_TOKENS`）默认 128，最小允许 16，低于 16 拒绝启动；修改后需要重启。它只约束协议兼容转换中的显式正数输出预算，省略预算继续由上游决定。原生透传和无需转换的请求不强行改写；不改变费用计算、模型上下文上限或账户授权。
@@ -58,6 +60,8 @@ Compose 的 `.env` 还包含只供部署工具插值的变量：`SUB2API_IMAGE` 
 3. 文件不存在允许继续使用默认值和环境变量；文件存在但 YAML 无法读取/解析则启动失败。
 
 环境变量把点分键转成大写下划线，例如 `database.host` 对应 `DATABASE_HOST`，`gateway.max_body_size` 对应 `GATEWAY_MAX_BODY_SIZE`。`setDefaults` 还负责把所有 struct 键注册进 Viper，使纯环境变量部署能被 `Unmarshal` 看到；新增字段不能只加 `mapstructure` tag 而不注册默认/可达键。定价进程配置中的 `pricing.override_file` 是可选本地 JSON 补丁，按字段浅合并覆盖远程目录和回退文件，修改后在重启或下一次目录下载时生效；文件缺失/非法只记录告警并保留原目录。少量变量有显式绑定或专用解析：`ENABLE_SERVER_TIMING`，逗号分隔的 `SERVER_TRUSTED_PROXIES` 和 `SECURITY_FORWARDED_CLIENT_IP_HEADERS`，以及受兼容条件约束的旧 WeChat 变量。
+
+顶层 `image_task_result_ttl_seconds`（环境变量 `IMAGE_TASK_RESULT_TTL_SECONDS`）控制异步图片任务完成或失败后结果的保留时间，默认 86400 秒。已持久化的到期时间优先，图片对象、签名链接和处理中任务各有独立期限。
 
 `image_storage.presign_expiry_hours`（环境变量 `IMAGE_STORAGE_PRESIGN_EXPIRY_HOURS`）控制异步图片结果签名链接的有效期，默认 24 小时，非正数兼容为默认值，正数上限为 168 小时。后台保存、测试及运行时创建存储客户端均校验上限；无效的历史或 YAML/环境值不能启用异步图片存储，但不会阻止配置加载或禁用状态下的应用启动。数据库中已有图片存储设置仍优先于文件回落。生成前存储读写探针及各保留期限的区别见[异步图片与任务记录](../domains/media_tasks.md#async_image_lifecycle)。
 
@@ -93,7 +97,7 @@ setup 使用 `DATA_DIR > 可写 /app/data > 当前目录` 选择 `config.yaml` �
 
 ## 数据库运行时设置
 
-搜索模拟支持 Brave、Tavily 和 Exa。Exa 使用专用 API Key，按已有供应商配置选择代理和用量上限，向固定搜索接口请求摘要。管理员测试和运行日志中的失败诊断只保留供应商、HTTP 状态码或本地生成的错误分类，不展示上游错误正文、查询内容或代理地址。
+搜索模拟支持 Brave、Tavily、Exa 和 SearchApi。SearchApi 使用其 Google 搜索接口，返回当页自然结果，按请求上限裁剪。搜索客户端移出缓存时关闭空闲连接。Exa 使用专用 API Key，按已有供应商配置选择代理和用量上限，向固定搜索接口请求摘要。管理员测试和运行日志中的失败诊断只保留供应商、HTTP 状态码或本地生成的错误分类，不展示上游错误正文、查询内容或代理地址。
 
 `chanshui_enabled` 是仅管理员可见的掺水检测总开关，默认关闭；不进入公开设置、HTML 注入或普通用户菜单。关闭隐藏管理员检测入口与页面，阻止新提交、自动停用与自动恢复；已提交任务继续在后台查询，配置和历史保留，重新开启后可查看。检测按上游账号配置模型、协议、定时与停用阈值，不借用用户 API Key 或分组；详见[掺水检测](../domains/chanshui_tests.md)。
 

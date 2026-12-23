@@ -32,6 +32,22 @@ func (*kimiCodingUsageAdapter) Query(ctx context.Context, client *upstreamUsageH
 	return cnUsageLimits(PlatformKimi, tiers)
 }
 
+// 按智谱团队额度协议规范化裸 ID；已带前缀时避免重复拼接。
+func normalizeZhipuPrefixedID(raw, prefix string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if len(trimmed) >= len(prefix) && strings.EqualFold(trimmed[:len(prefix)], prefix) {
+		rest := trimmed[len(prefix):]
+		if rest == "" {
+			return ""
+		}
+		return prefix + rest
+	}
+	return prefix + trimmed
+}
+
 type zhipuCodingUsageAdapter struct{}
 
 func (*zhipuCodingUsageAdapter) Name() string { return UpstreamUsageAdapterZhipuCoding }
@@ -42,7 +58,7 @@ func (*zhipuCodingUsageAdapter) Query(ctx context.Context, client *upstreamUsage
 	}
 	// 智谱 Coding Plan 额度接口使用裸 API key，不是 Bearer token。
 	teamHeaders := map[string]string{"Authorization": client.apiKey}
-	organization := strings.TrimSpace(client.account.GetCredential("zhipu_organization"))
+	organization := normalizeZhipuPrefixedID(client.account.GetCredential("zhipu_organization"), "org-")
 	if organization != "" {
 		if strings.ContainsAny(organization, "\r\n") {
 			return nil, ErrUpstreamUsageConfigInvalid
@@ -57,7 +73,7 @@ func (*zhipuCodingUsageAdapter) Query(ctx context.Context, client *upstreamUsage
 		parsed.RawQuery = query.Encode()
 		endpoint = parsed.String()
 		teamHeaders["bigmodel-organization"] = organization
-		if project := strings.TrimSpace(client.account.GetCredential("zhipu_project")); project != "" {
+		if project := normalizeZhipuPrefixedID(client.account.GetCredential("zhipu_project"), "proj_"); project != "" {
 			if strings.ContainsAny(project, "\r\n") {
 				return nil, ErrUpstreamUsageConfigInvalid
 			}
@@ -84,7 +100,12 @@ type minimaxCodingUsageAdapter struct{}
 
 func (*minimaxCodingUsageAdapter) Name() string { return UpstreamUsageAdapterMiniMaxCoding }
 func (*minimaxCodingUsageAdapter) Query(ctx context.Context, client *upstreamUsageHTTPClient) (*UpstreamUsageInfo, error) {
-	endpoint, err := cnUsageEndpoint(client.baseURL, "/v1/api/openplatform/coding_plan/remains", false)
+	path := "/v1/api/openplatform/coding_plan/remains"
+	// 仅中国大陆官方端点使用 M Plan 协议，其他站点仍向配置的主机发送请求。
+	if isOfficialProviderHost(client.baseURL, "api.minimax.cn") {
+		path = "/backend/account/token_plan/remains_percent"
+	}
+	endpoint, err := cnUsageEndpoint(client.baseURL, path, false)
 	if err != nil {
 		return nil, ErrUpstreamUsageConfigInvalid.WithCause(err)
 	}

@@ -160,6 +160,7 @@ func (s *GatewayService) ForwardAsResponses(
 	// 12. Handle error response with failover
 	if resp.StatusCode >= 400 {
 		respBody, _ := s.readUpstreamErrorBody(resp)
+		observeAnthropicSafety(c, resp.StatusCode, respBody)
 		_ = resp.Body.Close()
 		resp.Body = io.NopCloser(bytes.NewReader(respBody))
 

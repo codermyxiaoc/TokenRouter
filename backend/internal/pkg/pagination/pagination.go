@@ -25,6 +25,8 @@ type PaginationResult struct {
 	Page     int
 	PageSize int
 	Pages    int
+	// TotalIsLowerBound 表示跳过精确计数，以额外读取的一行证明仍有下一页。
+	TotalIsLowerBound bool `json:"-"`
 }
 
 // DefaultPagination 默认分页参数

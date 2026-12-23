@@ -348,6 +348,8 @@ riskControl: {
         block: 'Blocked',
         keywordBlock: 'Keyword Blocked',
         hashBlock: 'Hash Blocked',
+        claudeSafeguard: 'Claude safety rejection',
+        openaiSafety: 'OpenAI safety rejection',
         imageSafety: 'Image safety rejection',
         error: 'Error',
       },

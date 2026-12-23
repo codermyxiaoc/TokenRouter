@@ -85,6 +85,7 @@ func detectOpenAICyberPolicy(payload []byte) (bool, string, string) {
 // markOpenAICyberPolicyEvent 记录 WS 各种错误终止事件中的 cyber_policy 证据。
 // 统一入口避免不同传输路径重复维护 usage 与响应体截断逻辑。
 func markOpenAICyberPolicyEvent(c *gin.Context, payload []byte, upstreamStatus int, usage *OpenAIUsage) bool {
+	observeOpenAISafety(c, upstreamStatus, payload)
 	hit, code, message := detectOpenAICyberPolicy(payload)
 	if !hit {
 		return false

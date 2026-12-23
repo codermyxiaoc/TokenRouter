@@ -77,7 +77,7 @@ func (a *Account) isOpenAIOAuthServableModel(upstreamModel string) bool {
 
 // Kimi Coding 的短 ID 以末段精确区分，避免误匹配自定义型号。
 func isKimiK31Model(model string) bool {
-	id := strings.ToLower(lastOpenAIModelSegment(model))
+	id := strings.TrimPrefix(strings.ToLower(lastOpenAIModelSegment(model)), "kimi-")
 	return id == "k3.1-pro" || id == "k3.1-pro-highspeed"
 }
 

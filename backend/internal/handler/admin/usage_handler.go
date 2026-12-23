@@ -225,7 +225,9 @@ func (h *UsageHandler) List(c *gin.Context) {
 		out = append(out, *dto.UsageLogFromServiceAdmin(&records[i]))
 	}
 	h.enrichDetailedTimings(c.Request.Context(), records, out)
-	response.Paginated(c, out, result.Total, page, pageSize)
+	data := response.NewPaginatedData(out, result.Total, page, pageSize)
+	data.TotalIsLowerBound = result.TotalIsLowerBound
+	response.Success(c, data)
 }
 
 // enrichDetailedTimings 将已落库的 usage log 与同一内部请求 ID 的 http.access 日志批量关联。

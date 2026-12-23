@@ -302,12 +302,24 @@ func anthropicThinkingToReasoningContent(blocks []AnthropicContentBlock, hasTool
 	return strings.Join(parts, "\n")
 }
 
+// 过滤只能由上游执行的工具，保留没有输入模式的客户端工具。
+func unsupportedAnthropicServerTool(toolType string) bool {
+	switch toolType {
+	case "code_execution_20250522", "code_execution_20250825", "code_execution_20260120", "code_execution_20260521",
+		"web_fetch_20250910", "web_fetch_20260209", "web_fetch_20260309", "web_fetch_20260318",
+		"advisor_20260301",
+		"tool_search_tool_regex_20251119", "tool_search_tool_bm25_20251119":
+		return true
+	}
+	return false
+}
+
 // anthropicToolsToChatTools 把 Anthropic 工具映射为 Chat function tools，
 // 并丢弃没有 Chat Completions 等价表示的 web_search_* 等 server tool。
 func anthropicToolsToChatTools(tools []AnthropicTool) []ChatTool {
 	var out []ChatTool
 	for _, t := range tools {
-		if strings.HasPrefix(t.Type, "web_search") {
+		if strings.HasPrefix(t.Type, "web_search") || unsupportedAnthropicServerTool(t.Type) {
 			continue
 		}
 		out = append(out, ChatTool{

@@ -116,6 +116,10 @@ func sanitizeGrokResponsesModelInput(body []byte) ([]byte, error) {
 			if content, exists := item["content"]; exists && content == nil {
 				delete(item, "content")
 			}
+			// xAI 要求每个推理项都包含 summary，带签名的 Anthropic 思考块可能缺少该字段。
+			if _, ok := item["summary"].([]any); !ok {
+				item["summary"] = []any{}
+			}
 		} else if itemType == "function_call" {
 			name := strings.TrimSpace(grokStringValue(item["name"]))
 			arguments := item["arguments"]

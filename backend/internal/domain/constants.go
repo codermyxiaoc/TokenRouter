@@ -58,6 +58,7 @@ func DefaultMiniMaxModelIDs() []string {
 		"MiniMax-M2.7",
 		"MiniMax-M3",
 		"MiniMax-M4",
+		"MiniMax-M4-Highspeed",
 		"MiniMax-M2.7-highspeed",
 		"MiniMax-M2.5",
 		"MiniMax-M2.5-highspeed",

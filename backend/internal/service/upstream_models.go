@@ -195,7 +195,7 @@ func (s *AccountTestService) fetchUpstreamModelsWithRequest(req *http.Request, a
 		return nil, newUpstreamModelSyncUpstreamError("Upstream returned no supported models", nil)
 	}
 
-	return models, nil
+	return s.appendClineRecommendedModels(req, account, models), nil
 }
 
 // readUpstreamModelsResponse 保留第三方网关兼容判断并限制响应大小。

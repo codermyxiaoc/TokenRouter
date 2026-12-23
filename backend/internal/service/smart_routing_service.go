@@ -402,6 +402,8 @@ func smartRoutingGroupEndpointEligible(platform, endpoint string) bool {
 	switch {
 	case strings.HasSuffix(strings.TrimSuffix(endpoint, "/"), "/contents/generations/tasks"):
 		return platform == PlatformOpenAI
+	case endpoint == "/v1beta/interactions":
+		return platform == PlatformGemini
 	case strings.Contains(endpoint, "/v1beta/models/"):
 		if strings.HasPrefix(endpoint, "/antigravity/") {
 			return platform == PlatformAntigravity
@@ -455,6 +457,10 @@ func smartRoutingAccountCatalogContains(account *Account, model string, channelM
 
 // smartRoutingAccountEndpointEligible 保留账号类型和端点能力边界；跨平台协议准入另由路由层检查。
 func smartRoutingAccountEndpointEligible(ctx context.Context, account *Account, model, endpoint string) bool {
+	// Interactions 不允许模型同名的 Code Assist 或混合分组账号截获请求。
+	if endpoint == "/v1beta/interactions" {
+		return IsGeminiInteractionsSupportedAccount(account)
+	}
 	// Antigravity 的 Gemini 原生入口只接收映射后的 Gemini，不能把同组 Claude 误路由过去。
 	if account.Platform == PlatformAntigravity && strings.Contains(endpoint, "/v1beta/models/") {
 		return IsAntigravityGeminiModel(resolveAccountUpstreamModel(ctx, account, model))

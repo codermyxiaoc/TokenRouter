@@ -1,6 +1,7 @@
 package service
 
 import (
+	"net/http"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -196,6 +197,7 @@ func (f ChannelUsageFields) responseModel(model string) *string {
 
 // 原生 Messages 的计费档位由已有 usage 解析器负责，这里只观测模型，避免影响结算。
 func observeAnthropicResponseModel(c *gin.Context, payload []byte) {
+	observeAnthropicSafety(c, http.StatusOK, payload)
 	if observer := upstreamResponseModelObserverFromContext(c); observer != nil {
 		observer.Observe(firstValidTrimmedGJSONModel(payload, "message.model", "model"), false)
 	}
@@ -255,6 +257,10 @@ func observeOpenAIServiceTierInContext(c *gin.Context, payload []byte, eventType
 		observer = beginUpstreamResponseModelObservation(c)
 	}
 	observer.ObserveOpenAI(payload, eventType)
+	switch eventType {
+	case "response.failed", "error", "response.incomplete", "response.completed", "response.done":
+		observeOpenAISafety(c, http.StatusOK, payload)
+	}
 }
 
 // observeOpenAISSEBody 逐帧记录 Responses SSE 中的实际服务档位。

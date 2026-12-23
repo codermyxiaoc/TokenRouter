@@ -1356,6 +1356,16 @@ func (s *PricingService) GetModelPricing(modelName string) *LiteLLMModelPricing 
 			}
 			return claude52FallbackPricing
 		}
+		// 5.6 与 5.5 官方标价相同，不能继承用户为 5.5 自定义的价格。
+		if id := claude.Claude56ModelID(candidate); id != "" {
+			if p := s.pricingData[id]; p != nil {
+				return p
+			}
+			if id == "claude-opus-5-6" {
+				return claudeOpus55FallbackPricing
+			}
+			return claudeSonnet55FallbackPricing
+		}
 		if claude.IsHaiku55Model(candidate) {
 			return claudeHaiku55FallbackPricing
 		}
@@ -1741,6 +1751,9 @@ func (s *PricingService) matchByModelFamily(model string) *LiteLLMModelPricing {
 		for key, pricing := range s.pricingData {
 			keyLower := strings.ToLower(key)
 			// 旧 Opus 5 的子串匹配不能借用新增 5.5 的低价。
+			if id := claude.Claude56ModelID(keyLower); id != "" && id != claude.Claude56ModelID(model) {
+				continue
+			}
 			if claude.IsSonnet55Model(keyLower) && !claude.IsSonnet55Model(model) {
 				continue
 			}
@@ -1997,9 +2010,9 @@ func (s *PricingService) getIdentifiedCacheStoragePricing(model string) *LiteLLM
 	return s.lookupModelCatalogEntryLocked(buildModelLookupCandidates(strings.ToLower(strings.TrimSpace(model))))
 }
 
-// normalizeAntigravityClaudeTierAlias 只为Claude 5.5精确思考档位增加同型号基名候选。
+// normalizeAntigravityClaudeTierAlias 只为 Claude 5.5 和 5.6 精确思考档位增加同型号基名候选。
 func normalizeAntigravityClaudeTierAlias(model string) string {
-	for _, baseModel := range []string{"claude-opus-5-5", "claude-sonnet-5-5"} {
+	for _, baseModel := range []string{"claude-opus-5-5", "claude-sonnet-5-5", "claude-opus-5-6", "claude-sonnet-5-6"} {
 		for _, tier := range []string{"-high", "-low", "-medium"} {
 			if model == baseModel+tier {
 				return baseModel

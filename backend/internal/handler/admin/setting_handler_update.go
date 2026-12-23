@@ -551,6 +551,10 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		userEmailChangeEnabled = *req.UserEmailChangeEnabled
 	}
 	// 两个安全开关同样保留省略字段语义。
+	// 省略的 TOTP 开关沿用当前值，审计记录也不能误报关闭。
+	if _, keep := omitted[service.SettingKeyTotpEnabled]; keep {
+		req.TotpEnabled = previousSettings.TotpEnabled
+	}
 	sessionBindingEnabled := previousSettings.SessionBindingEnabled
 	if req.SessionBindingEnabled != nil {
 		sessionBindingEnabled = *req.SessionBindingEnabled

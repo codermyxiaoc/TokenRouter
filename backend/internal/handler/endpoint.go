@@ -35,6 +35,7 @@ const (
 	EndpointSystemOne            = "/v1/systemone"
 	EndpointSeedanceTasks        = "/api/v3/contents/generations/tasks"
 	EndpointGeminiModels         = "/v1beta/models"
+	EndpointGeminiInteractions   = "/v1beta/interactions"
 	EndpointGeminiCachedContents = "/v1beta/cachedContents"
 )
 
@@ -215,8 +216,8 @@ func DeriveUpstreamEndpoint(inbound, rawRequestPath, platform string) string {
 		return EndpointMessages
 
 	case service.PlatformGemini:
-		if inbound == EndpointGeminiCachedContents {
-			return EndpointGeminiCachedContents
+		if inbound == EndpointGeminiCachedContents || inbound == EndpointGeminiInteractions {
+			return inbound
 		}
 		return EndpointGeminiModels
 

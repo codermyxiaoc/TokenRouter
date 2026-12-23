@@ -1054,7 +1054,9 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			if !recordedWarning {
 				h.recordOpenAICyberWarning(c, reqLog, apiKey, account, reqModel, statusCode, nil, err.Error())
 			}
-			h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, forwardModel, requireCompact, result), false, nil, err)
+			if !service.IsOpsRequestScopedError(c) && !service.HasOpsClientBusinessLimited(c) {
+				h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, forwardModel, requireCompact, result), false, nil, err)
+			}
 			upstreamErrorAlreadyCommunicated := openAIForwardErrorAlreadyCommunicated(c, writerSizeBeforeForward, err)
 			wroteFallback := false
 			// cyber warning 场景下，service 层可能已经把上游 response.failed/JSON 错误写给下游。
@@ -1654,7 +1656,9 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 				if !recordedWarning {
 					h.recordOpenAICyberWarning(c, reqLog, apiKey, account, reqModel, statusCode, nil, err.Error())
 				}
-				h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, currentRoutingModel, false, result), false, nil, err)
+				if !service.IsOpsRequestScopedError(c) && !service.HasOpsClientBusinessLimited(c) {
+					h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, currentRoutingModel, false, result), false, nil, err)
+				}
 				upstreamErrorAlreadyCommunicated := openAIForwardErrorAlreadyCommunicated(c, writerSizeBeforeForward, err)
 				wroteFallback := false
 				if !upstreamErrorAlreadyCommunicated && (!recordedWarning || c.Writer.Size() == writerSizeBeforeForward) {
@@ -3233,6 +3237,8 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 					turnRequestBody = wsFirstMessageForUsageFallback
 				}
 				turnPayloadHash := service.HashUsageRequestPayload(turnRequestBody)
+				// 每轮按实际转发的载荷判断，故障切换后不复用首轮标记。
+				nativeV2 := service.HasCompactionTriggerInInput(turnRequestBody)
 				cyberBlocked := cyberPolicyHandled
 				quotaPlatform := service.QuotaPlatform(c.Request.Context(), apiKey)
 				clientSessionID := service.ExtractClientSessionID(c)
@@ -3249,6 +3255,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 						UserAgent:          userAgent,
 						IPAddress:          clientIP,
 						RequestPayloadHash: turnPayloadHash,
+						NativeCompactionV2: nativeV2,
 						RequestBody:        append([]byte(nil), turnRequestBody...),
 						PricingAt:          capture.StartedAt,
 						APIKeyService:      h.apiKeyService,

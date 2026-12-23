@@ -17,6 +17,8 @@ const (
 
 // imageTaskRuntime 只维护执行租约与结果补偿，不保存请求正文，也不重新发送生图请求。
 type imageTaskRuntime struct {
+	// 同一实例的重复结束回调不能同时覆盖对象或结算。不同实例由任务记录的执行标识隔离。
+	finishing   sync.Map
 	executionID string
 	ctx         context.Context
 	cancel      context.CancelFunc

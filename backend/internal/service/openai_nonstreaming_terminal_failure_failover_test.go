@@ -144,7 +144,13 @@ func TestNonStreamingSSEToJSON_NonRetryableFailedEventStillWritesProtocolError(t
 			require.Error(t, err)
 			var failoverErr *UpstreamFailoverError
 			require.False(t, errors.As(err, &failoverErr), "不可重试的上游错误不得换号")
-			require.Equal(t, http.StatusBadGateway, rec.Code)
+			// 确定性的客户端错误在聚合响应中返回 400，不能计入账号故障。
+			require.Equal(t, http.StatusBadRequest, rec.Code)
+			require.True(t, IsOpsRequestScopedError(c))
+			require.Contains(t, rec.Body.String(), "invalid_request_error")
+			if tc.name == "context_window" {
+				require.Contains(t, rec.Body.String(), "context_length_exceeded")
+			}
 			require.Contains(t, rec.Body.String(), tc.wantMsg)
 			require.Contains(t, rec.Header().Get("Content-Type"), "application/json")
 		})

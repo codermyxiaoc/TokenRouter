@@ -9,7 +9,7 @@ import (
 
 // 签名和隐去的思考必须原样回传，同时保留文本与思考交错顺序。
 func TestClaude55SignedThinkingResponsesRoundTrip(t *testing.T) {
-	for _, model := range []string{"claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"} {
+	for _, model := range []string{"claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5", "claude-opus-5-6", "claude-sonnet-5-6"} {
 		t.Run(model, func(t *testing.T) {
 			blocks := []AnthropicContentBlock{{Type: "text", Text: "先回答"}, {Type: "thinking", Thinking: "分析", Signature: "opaque-signature"}, {Type: "redacted_thinking", Data: "opaque-data"}, {Type: "text", Text: "继续回答"}}
 			resp := AnthropicToResponsesResponse(&AnthropicResponse{Model: model, Content: blocks})
@@ -52,4 +52,23 @@ func TestClaude55SignedThinkingStreamAndForeignHistory(t *testing.T) {
 	require.Error(t, err)
 	_, err = decodeAnthropicThinking(encodeAnthropicThinking(AnthropicContentBlock{Type: "tool_use", ID: "fake"}))
 	require.Error(t, err)
+}
+
+// 5.6 默认使用自适应中档思考，显式禁用和旧采样字段需按目标型号拒绝。
+func TestClaude56ResponsesAdaptiveThinking(t *testing.T) {
+	for _, model := range []string{"claude-opus-5-6", "claude-sonnet-5-6"} {
+		req := &ResponsesRequest{Model: model, Input: json.RawMessage(`"hello"`)}
+		out, err := ResponsesToAnthropicRequest(req)
+		require.NoError(t, err)
+		require.Equal(t, "adaptive", out.Thinking.Type)
+		require.Equal(t, "medium", out.OutputConfig.Effort)
+		req.Reasoning = &ResponsesReasoning{Effort: "none"}
+		_, err = ResponsesToAnthropicRequest(req)
+		require.Error(t, err)
+		req.Reasoning = nil
+		temp := 1.0
+		req.Temperature = &temp
+		_, err = ResponsesToAnthropicRequest(req)
+		require.ErrorContains(t, err, "temperature")
+	}
 }

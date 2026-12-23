@@ -515,6 +515,7 @@ export interface ApiError {
 export interface PaginatedResponse<T> {
   items: T[]
   total: number
+  total_is_lower_bound?: boolean
   page: number
   page_size: number
   pages: number
@@ -658,6 +659,7 @@ export interface MarketplaceModelPricing {
   image_price_1k?: number
   image_price_2k?: number
   image_price_4k?: number
+  image_price_8k?: number
   audio_price?: MarketplaceAudioPrice | null
   video_prices?: MarketplaceVideoPrice[]
   video_image_input_pricing?: VideoImageInputPricing | null
@@ -839,6 +841,7 @@ export interface Group {
   image_price_1k: number | null
   image_price_2k: number | null
   image_price_4k: number | null
+  image_price_8k?: number | null
   video_rate_independent: boolean
   video_rate_multiplier: number
   video_subscription_rate_priority?: boolean
@@ -1071,6 +1074,7 @@ export interface CreateGroupRequest {
   image_price_1k?: number | null
   image_price_2k?: number | null
   image_price_4k?: number | null
+  image_price_8k?: number | null
   video_rate_independent?: boolean
   video_rate_multiplier?: number
   video_subscription_rate_priority?: boolean
@@ -1141,6 +1145,7 @@ export interface UpdateGroupRequest {
   image_price_1k?: number | null
   image_price_2k?: number | null
   image_price_4k?: number | null
+  image_price_8k?: number | null
   video_rate_independent?: boolean
   video_rate_multiplier?: number
   video_subscription_rate_priority?: boolean

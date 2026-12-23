@@ -216,6 +216,9 @@ func TestSmartRoutingEndpointPlatformBoundaries(t *testing.T) {
 	}{
 		{PlatformAnthropic, "/v1beta/models/shared-model:generateContent", false},
 		{PlatformGemini, "/v1beta/models/shared-model:generateContent", true},
+		{PlatformGemini, "/v1beta/interactions", true},
+		{PlatformAntigravity, "/v1beta/interactions", false},
+		{PlatformOpenAI, "/v1beta/interactions", false},
 		{PlatformAntigravity, "/v1beta/models/shared-model:generateContent", true}, // 型号资格在账号映射后另行校验。
 		{PlatformAntigravity, "/antigravity/v1beta/models/shared-model:generateContent", true},
 		{PlatformGemini, "/v1/images/generations", false},

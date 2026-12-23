@@ -33,11 +33,16 @@ type stickyWritebackCall struct {
 type stickyWritebackCache struct {
 	service.GatewayCache
 	accountID int64
+	readErr   error // 仅第一次查询模拟缓存读取错误。
 	finished  bool
 	calls     []stickyWritebackCall
 }
 
 func (s *stickyWritebackCache) GetSessionAccountID(context.Context, int64, string) (int64, error) {
+	if err := s.readErr; err != nil {
+		s.readErr = nil
+		return 0, err
+	}
 	return s.accountID, nil
 }
 
@@ -85,6 +90,7 @@ func TestGatewayMessagesStickyWritebackAfterForward(t *testing.T) {
 		for _, tt := range []struct {
 			name       string
 			bound      int64
+			rebound    int64
 			cancel     bool
 			fail       bool
 			wantWrites int
@@ -93,7 +99,8 @@ func TestGatewayMessagesStickyWritebackAfterForward(t *testing.T) {
 			{name: "new binding after disconnect", cancel: true, wantWrites: 1},
 			{name: "refresh binding", bound: 9401, wantWrites: 1},
 			{name: "refresh after disconnect", bound: 9401, cancel: true, wantWrites: 1},
-			{name: "different binding", bound: 9499, cancel: true},
+			{name: "replace invalid account after success", bound: 9499, cancel: true, wantWrites: 1},
+			{name: "different binding", bound: 9499, rebound: 9498, cancel: true},
 			{name: "forward failed", cancel: true, fail: true},
 		} {
 			t.Run(name+"/"+tt.name, func(t *testing.T) {
@@ -125,8 +132,10 @@ func TestGatewayMessagesStickyWritebackAfterForward(t *testing.T) {
 					StatusCode: status,
 					Header:     http.Header{"Content-Type": []string{contentType}},
 					Body: &stickyWritebackBody{Reader: strings.NewReader(responseBody), finish: func() {
-						// Forward closes its upstream body on return. Cancel precisely
-						// after that work, before the handler's terminal sticky write.
+						// 无效绑定会在调度阶段被清理，模拟转发期间其他请求写入新的有效绑定。
+						if tt.rebound > 0 {
+							cache.accountID = tt.rebound
+						}
 						cache.finished = true
 						if tt.cancel {
 							cancel()
@@ -170,6 +179,9 @@ func TestGatewayMessagesStickyWritebackAfterForward(t *testing.T) {
 					require.ErrorIs(t, ctx.Err(), context.Canceled)
 				}
 				require.Len(t, cache.calls, tt.wantWrites)
+				if tt.rebound > 0 {
+					require.Equal(t, tt.rebound, cache.accountID)
+				}
 				for _, call := range cache.calls {
 					require.NoError(t, call.err, "a completed upstream request must retain its terminal sticky write")
 					require.Equal(t, groupID, call.groupID)

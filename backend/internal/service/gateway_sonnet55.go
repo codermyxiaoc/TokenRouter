@@ -33,13 +33,13 @@ func adaptMappedClaudeThinking(ctx context.Context, account *Account, body []byt
 	if source == target || resolveAnthropicAccountUpstreamModel(account, normalizeClaudeCodeLongContextModel(source)) == target {
 		return body, false
 	}
-	if !claude.IsSonnet55Model(target) && !claude.IsOpus55Model(target) && !claude.IsHaiku55Model(target) {
+	if claude.Claude56ModelID(target) == "" && !claude.IsSonnet55Model(target) && !claude.IsOpus55Model(target) && !claude.IsHaiku55Model(target) {
 		return body, false
 	}
 	return adaptClaude55LegacyThinking(body, target)
 }
 
-// adaptClaude55LegacyThinking 只替换目标 5.5 型号不接受的旧模式；其它思考参数交由目标型号校验。
+// adaptClaude55LegacyThinking 只替换目标 5.5 或 5.6 型号不接受的旧模式；其它思考参数交由目标型号校验。
 func adaptClaude55LegacyThinking(body []byte, model string) ([]byte, bool) {
 	switch gjson.GetBytes(body, "thinking.type").String() {
 	case "enabled":
@@ -57,7 +57,10 @@ func adaptClaude55LegacyThinking(body []byte, model string) ([]byte, bool) {
 
 // ValidateSonnet55Request 供各协议桥共用映射后的 Sonnet 5.5 参数边界。
 func ValidateSonnet55Request(body []byte, model string) error {
-	// Fable/Mythos 5.2 与 Haiku 5.5 同样锁定采样参数，共用同一入口校验。
+	// Fable/Mythos 5.2、Haiku 5.5 和 Opus/Sonnet 5.6 同样锁定采样参数，共用同一入口校验。
+	if err := claude.ValidateClaude56Request(body, model); err != nil {
+		return err
+	}
 	if err := claude.ValidateClaude52Request(body, model); err != nil {
 		return err
 	}
@@ -70,7 +73,7 @@ func ValidateSonnet55Request(body []byte, model string) error {
 // filterSonnet55ToolsetBeta 移除与稳定 computer/browser 工具集不兼容的旧流式 beta。
 // 每个工具自己的 eager_input_streaming 字段仍保持不变。
 func filterSonnet55ToolsetBeta(header string, body []byte, model string) string {
-	if !claude.IsSonnet55Model(model) && !claude.IsHaiku55Model(model) {
+	if claude.Claude56ModelID(model) == "" && !claude.IsSonnet55Model(model) && !claude.IsHaiku55Model(model) {
 		return header
 	}
 	for _, tool := range gjson.GetBytes(body, "tools").Array() {

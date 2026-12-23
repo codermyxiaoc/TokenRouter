@@ -29,6 +29,7 @@ var anthropicCompatDisconnectDrainInterval = 180 * time.Second
 // 继续读取上游以合并最终 usage。逐行读间隔受 gateway.stream_data_interval_timeout
 // 限制；该配置未启用时，客户端断开后以 anthropicCompatDisconnectDrainInterval 限制。
 type anthropicCompatStream struct {
+	c           *gin.Context
 	pump        *anthropicNativeLinePump
 	body        io.Closer
 	maxLineSize int
@@ -67,6 +68,7 @@ func newAnthropicCompatStream(cfg *config.Config, c *gin.Context, resp *http.Res
 	}
 	scanner.Buffer(make([]byte, 0, 64*1024), maxLineSize)
 	stream := &anthropicCompatStream{
+		c:           c,
 		pump:        newAnthropicNativeLinePump(scanner, anthropicNativeStreamInterval(cfg)),
 		body:        resp.Body,
 		maxLineSize: maxLineSize,
@@ -198,6 +200,9 @@ func (st *anthropicCompatStream) nextEvent() (string, string, bool) {
 // observe 记录决定收尾方式的上游事件。收到上游 error 事件时关闭上游 body，
 // 调用方不再处理该事件并结束读取。
 func (st *anthropicCompatStream) observe(event *apicompat.AnthropicStreamEvent, payload string) {
+	if event.Type == "message_start" || event.Type == "message_delta" || event.Type == "error" {
+		observeAnthropicSafety(st.c, http.StatusOK, []byte(payload))
+	}
 	switch event.Type {
 	case "message_start":
 		st.sawMessageStart = true

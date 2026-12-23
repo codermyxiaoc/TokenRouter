@@ -335,3 +335,16 @@ func TestForwardListModelsWithQuery_ForwardsPaginationParams(t *testing.T) {
 		require.Equal(t, "https://us-central1-aiplatform.googleapis.com/v1beta1/publishers/google/models?pageSize=300", upstream.lastReq.URL.String())
 	})
 }
+
+// 混合组内只有不受模型映射约束的 Gemini 账号可作为上游模型目录来源。
+func TestGeminiDiscoveryExcludesMappedAccount(t *testing.T) {
+	groupID := int64(9)
+	accounts := []Account{
+		{ID: 1, Platform: PlatformGemini, Type: AccountTypeAPIKey, Priority: 1, Credentials: map[string]any{"api_key": "key", "model_mapping": map[string]any{"alias": "real"}}},
+		{ID: 2, Platform: PlatformGemini, Type: AccountTypeAPIKey, Priority: 8, Credentials: map[string]any{"api_key": "key"}},
+	}
+	svc := newGeminiModelsEndpointsTestService(accounts, nil)
+	selected, err := svc.SelectAccountForModelsEndpoints(context.Background(), &groupID)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, selected.ID)
+}

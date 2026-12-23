@@ -2140,6 +2140,32 @@ function generateOpenCodeConfig(
         }
       },
       // Sonnet 5.5 使用自适应思考，effort 保留上游明确支持的档位。
+      'claude-sonnet-5-6': {
+        name: 'Claude Sonnet 5.6',
+        limit: { context: 1000000, output: 128000 },
+        modalities: { input: ['text', 'image', 'pdf'], output: ['text'] },
+        options: { thinking: { type: 'adaptive' }, effort: 'medium' },
+        variants: {
+          low: { effort: 'low' },
+          medium: { effort: 'medium' },
+          high: { effort: 'high' },
+          xhigh: { effort: 'xhigh' },
+          max: { effort: 'max' }
+        }
+      },
+      'claude-opus-5-6': {
+        name: 'Claude Opus 5.6',
+        limit: { context: 1000000, output: 128000 },
+        modalities: { input: ['text', 'image', 'pdf'], output: ['text'] },
+        options: { thinking: { type: 'adaptive' }, effort: 'medium' },
+        variants: {
+          low: { effort: 'low' },
+          medium: { effort: 'medium' },
+          high: { effort: 'high' },
+          xhigh: { effort: 'xhigh' },
+          max: { effort: 'max' }
+        }
+      },
       'claude-sonnet-5-5': {
         name: 'Claude Sonnet 5.5',
         limit: { context: 1000000, output: 128000 },

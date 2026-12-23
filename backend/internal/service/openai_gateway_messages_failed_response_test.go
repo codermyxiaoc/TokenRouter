@@ -47,7 +47,8 @@ func TestForwardAsAnthropic_BufferedResponseFailed_ReturnsError(t *testing.T) {
 
 	require.Error(t, err, "non-cyber response.failed must return an error, not swallow as 200")
 	require.Contains(t, err.Error(), "upstream response failed")
-	require.Equal(t, http.StatusBadGateway, rec.Code, "should write 502 for non-failover failed response")
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+	require.True(t, IsOpsRequestScopedError(c))
 }
 
 func TestForwardAsAnthropic_StreamingResponseFailed_ReturnsError(t *testing.T) {
@@ -190,7 +191,8 @@ func TestForwardAsAnthropic_BufferedResponseFailed_Failover(t *testing.T) {
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(body))
 	c.Request.Header.Set("Content-Type", "application/json")
 
-	ssePayload := buildResponsesFailedSSEStream("rate_limit_error", "Rate limit reached")
+	// 只有确认未计量的 429 才能安全切换账号。
+	ssePayload := unmeteredResponsesRateLimit()
 
 	upstream := &httpUpstreamRecorder{resp: &http.Response{
 		StatusCode: http.StatusOK,
@@ -219,7 +221,8 @@ func TestForwardAsAnthropic_StreamingResponseFailed_FailoverBeforeOutput(t *test
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(body))
 	c.Request.Header.Set("Content-Type", "application/json")
 
-	ssePayload := buildResponsesFailedSSEStream("rate_limit_error", "Rate limit reached")
+	// 只有确认未计量的 429 才能安全切换账号。
+	ssePayload := unmeteredResponsesRateLimit()
 	upstream := &httpUpstreamRecorder{resp: &http.Response{
 		StatusCode: http.StatusOK,
 		Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
@@ -237,4 +240,57 @@ func TestForwardAsAnthropic_StreamingResponseFailed_FailoverBeforeOutput(t *test
 	var failoverErr *UpstreamFailoverError
 	require.ErrorAs(t, err, &failoverErr)
 	require.False(t, c.Writer.Written(), "故障转移前不应向客户端写入响应")
+}
+
+// 各协议的故障转移正例使用未产生消费的上游失败。
+func unmeteredResponsesRateLimit() string {
+	return "data: " + `{"type":"response.failed","response":{"id":"resp_err","object":"response","status":"failed","error":{"type":"rate_limit_error","message":"Rate limit reached"},"output":[]}}` + "\n\n"
+}
+
+// HTTP 200 流可能先返回用量或完整图片，再以限流错误收尾。原始计量应返回给处理器且不得重放。
+func TestOpenAICompatMeteredRateLimitDoesNotReplay(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		sse  string
+	}{
+		{"input", buildResponsesFailedSSEStream("rate_limit_error", "Rate limit reached")},
+		{"cache", "data: " + `{"type":"response.in_progress","response":{"usage":{"input_tokens_details":{"cached_tokens":5}}}}` + "\n\n" + unmeteredResponsesRateLimit()},
+		{"image", "data: " + `{"type":"response.output_item.done","item":{"type":"image_generation_call","result":"image","id":"img1","status":"completed","size":"1024x1024"}}` + "\n\n" + unmeteredResponsesRateLimit()},
+	} {
+		for _, stream := range []bool{false, true} {
+			for _, chat := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/stream=%v/chat=%v", tc.name, stream, chat), func(t *testing.T) {
+					body := []byte(fmt.Sprintf(`{"model":"gpt-5.4","max_tokens":32,"messages":[{"role":"user","content":"hello"}],"stream":%t}`, stream))
+					c, _ := gin.CreateTestContext(httptest.NewRecorder())
+					path := "/v1/messages"
+					if chat {
+						path = "/v1/chat/completions"
+					}
+					c.Request = httptest.NewRequest(http.MethodPost, path, bytes.NewReader(body))
+					c.Request.Header.Set("Content-Type", "application/json")
+					upstream := &httpUpstreamRecorder{resp: &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(tc.sse))}}
+					svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: upstream}
+					var result *OpenAIForwardResult
+					var err error
+					if chat {
+						result, err = svc.ForwardAsChatCompletions(context.Background(), c, forcedResponsesChatTestAccount(), body, "", "")
+					} else {
+						result, err = svc.ForwardAsAnthropic(context.Background(), c, rawChatCompletionsTestAccount(), body, "", "")
+					}
+					require.Error(t, err)
+					var failover *UpstreamFailoverError
+					require.False(t, errors.As(err, &failover))
+					require.NotNil(t, result)
+					switch tc.name {
+					case "input":
+						require.Equal(t, 10, result.Usage.InputTokens)
+					case "cache":
+						require.Equal(t, 5, result.Usage.CacheReadInputTokens)
+					case "image":
+						require.Equal(t, 1, result.ImageCount)
+					}
+				})
+			}
+		}
+	}
 }

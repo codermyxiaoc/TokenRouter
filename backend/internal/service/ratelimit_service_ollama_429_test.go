@@ -380,7 +380,9 @@ func TestOllamaProbeCallback_StaleLongDoesNotOverrideNewShort(t *testing.T) {
 	svc.handle429(context.Background(), acct, http.Header{}, nil) // 捕获五秒冷却的代次
 	require.Equal(t, 1, scheduler.count())
 
-	newShort := time.Now().Add(5 * time.Second)
+	previous := repo.currentReset(acct.ID)
+	require.NotNil(t, previous)
+	newShort := previous.Add(time.Second)
 	repo.mutate(acct.ID, func(a *Account) {
 		a.RateLimitResetAt = ollama429TimePtr(newShort)
 		advanceOllamaTestRateLimitGeneration(a)

@@ -1193,3 +1193,18 @@ func BenchmarkFrontendServerServeIndexHTML(b *testing.B) {
 		server.serveIndexHTML(c)
 	}
 }
+
+// 热更新后旧页面请求过期脚本时，不能缓存 SPA 的入口页。
+func TestMissingEmbeddedAssetIsNotSPA(t *testing.T) {
+	server, err := NewFrontendServer(&mockSettingsProvider{settings: map[string]string{}})
+	require.NoError(t, err)
+	for _, handler := range []gin.HandlerFunc{server.Middleware(), ServeEmbeddedFrontend()} {
+		r := gin.New()
+		r.Use(handler)
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/assets/retired-build-AbCd1234.js", nil))
+		require.Equal(t, http.StatusNotFound, rec.Code)
+		require.Equal(t, "no-store", rec.Header().Get("Cache-Control"))
+		require.NotContains(t, rec.Body.String(), "<html")
+	}
+}

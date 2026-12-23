@@ -111,7 +111,14 @@ func TestCodexLatestInstructionsForward(t *testing.T) {
 			}
 			require.Error(t, err)
 			require.NotEmpty(t, upstream.lastBody)
-			require.Equal(t, tc.want, gjson.GetBytes(upstream.lastBody, "instructions").String())
+			if tc.enabled && tc.want == latest {
+				// 新模板注入 developer 前缀，仍按最终映射后的目标选模板。
+				require.Equal(t, "developer", gjson.GetBytes(upstream.lastBody, "input.0.role").String())
+				require.Equal(t, tc.want, gjson.GetBytes(upstream.lastBody, "input.0.content.0.text").String())
+				require.Empty(t, gjson.GetBytes(upstream.lastBody, "instructions").String())
+			} else {
+				require.Equal(t, tc.want, gjson.GetBytes(upstream.lastBody, "instructions").String())
+			}
 		})
 	}
 }
@@ -122,4 +129,25 @@ func TestCodexLatestInstructionsWSHTTPBridge(t *testing.T) {
 	body, err := prepareOpenAIWSHTTPBridgeBody(account, []byte(`{"type":"response.create","model":"gpt-6.3-astra","input":"hi"}`))
 	require.NoError(t, err)
 	require.False(t, gjson.GetBytes(body, "instructions").Exists())
+}
+
+// 新版 6.2 与 6.3 保留开发者前缀，系统文本不再复制到顶层，显式指令不被覆盖。
+func TestCodexLatestInstructionsDeveloperPrefix(t *testing.T) {
+	for _, model := range []string{"gpt-6.2-sol", "gpt-6.3-astra"} {
+		req := map[string]any{
+			"model": model, "instructions": "client instructions",
+			"input": []any{
+				map[string]any{"type": "message", "role": "system", "content": "client system"},
+				map[string]any{"type": "message", "role": "user", "content": "hello"},
+			},
+		}
+		result := applyCodexOAuthTransformWithOptions(req, codexOAuthTransformOptions{UseLatestInstructions: true})
+		require.NoError(t, result.Error)
+		require.Equal(t, "client instructions", req["instructions"])
+		items := req["input"].([]any)
+		require.Len(t, items, 2)
+		first := items[0].(map[string]any)
+		require.Equal(t, "developer", first["role"])
+		require.Equal(t, "client system", first["content"])
+	}
 }

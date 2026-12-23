@@ -32,7 +32,7 @@ func safeSearchFailure(provider string, err error) error {
 		return status
 	}
 	switch provider {
-	case ProviderTypeBrave, ProviderTypeTavily, ProviderTypeExa:
+	case ProviderTypeBrave, ProviderTypeTavily, ProviderTypeExa, ProviderTypeSearchAPI:
 	default:
 		provider = "websearch"
 	}

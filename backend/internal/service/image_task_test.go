@@ -121,3 +121,28 @@ func TestImageTaskServiceMapsStoreFailures(t *testing.T) {
 	_, err := svc.Create(context.Background(), ImageTaskOwner{UserID: 1, APIKeyID: 2})
 	require.ErrorIs(t, err, ErrImageTaskUnavailable)
 }
+
+// 结果寿命只从完成或失败起算，不能缩短处理中记录、执行预算或之前任务的保留期。
+func TestImageTaskTerminalResultTTL(t *testing.T) {
+	ctx := context.Background()
+	for _, success := range []bool{true, false} {
+		store := &imageTaskMemoryStore{}
+		svc := NewImageTaskServiceWithResultTTL(store, 24*time.Hour, 30*time.Minute, 5*time.Minute)
+		task, err := svc.Create(ctx, ImageTaskOwner{UserID: 1, APIKeyID: 2})
+		require.NoError(t, err)
+		require.Equal(t, 24*time.Hour, store.ttl)
+		require.Equal(t, int64(86400), task.ExpiresAt-task.CreatedAt)
+		require.Equal(t, 30*time.Minute, svc.ExecutionTimeout())
+		svc.resultTTL = time.Hour
+		if success {
+			require.NoError(t, svc.Complete(ctx, task.ID, http.StatusOK, json.RawMessage(`{"data":[{"url":"https://cdn.example.test/image.png"}]}`)))
+		} else {
+			require.NoError(t, svc.Fail(ctx, task.ID, http.StatusBadGateway, nil))
+		}
+		require.Equal(t, 5*time.Minute, store.ttl)
+		require.NotNil(t, store.task.CompletedAt)
+		require.Equal(t, int64(300), store.task.ExpiresAt-*store.task.CompletedAt)
+	}
+	require.Equal(t, 24*time.Hour, (&ImageTaskRecord{}).ResultTTL())
+	require.Equal(t, 24*time.Hour, imageTaskResultTTL(-1))
+}

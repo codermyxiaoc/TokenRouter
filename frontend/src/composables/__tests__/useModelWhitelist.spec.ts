@@ -18,6 +18,31 @@ import {
 } from '../useModelWhitelist'
 
 describe('useModelWhitelist', () => {
+  it.each([
+    ['claude-opus-5-6', 'Opus 5.6'],
+    ['claude-sonnet-5-6', 'Sonnet 5.6']
+  ])('原生 Anthropic 新增 %s，不扩展未验证的 Bedrock 地域映射', (model, label) => {
+    const models = getModelsByPlatform('anthropic')
+    expect(buildModelMappingObject('whitelist', models, [])?.[model]).toBe(model)
+    expect(getPresetMappingsByPlatform('anthropic')).toContainEqual(
+      expect.objectContaining({ label, from: model, to: model })
+    )
+    expect(getPresetMappingsByPlatform('bedrock').some(mapping => mapping.from === model)).toBe(false)
+  })
+
+  it('智谱、Kimi 与 MiniMax 保留公开型号对应的拼写和高速档', () => {
+    expect(getModelsByPlatform('zhipu')).toEqual(expect.arrayContaining([
+      'glm-4.5v', 'glm-4.6v', 'glm-4.6v-flash', 'glm-4.6v-flashx', 'glm-5.3-flashx', 'glm-5.3-flashx-legal', 'glm-5.4'
+    ]))
+    for (const platform of ['kimi', 'moonshot']) {
+      expect(getModelsByPlatform(platform)).toEqual(expect.arrayContaining([
+        'kimi-k3.1-pro', 'kimi-k3.1-pro-highspeed', 'kimi-k3', 'k3.1-pro', 'k3.1-pro-highspeed',
+        'kimi-k2.7-code', 'kimi-k2.7-code-highspeed', 'kimi-k2.6', 'kimi-for-coding-highspeed'
+      ]))
+    }
+    expect(getModelsByPlatform('minimax')).toEqual(expect.arrayContaining(['MiniMax-M4', 'MiniMax-M4-Highspeed']))
+  })
+
   it('Video has no text model or mapping defaults', () => {
     expect(getModelsByPlatform('video')).toEqual([])
     expect(getPresetMappingsByPlatform('video')).toEqual([])

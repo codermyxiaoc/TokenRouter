@@ -10,6 +10,7 @@ import (
 func TestAPIKeyService_SnapshotRoundTrip_PreservesGroupCaptureControls(t *testing.T) {
 	svc := NewAPIKeyService(nil, nil, nil, nil, nil, nil, nil)
 	groupID := int64(9)
+	price8K := 0.42
 	videoPrice480P := 0.08
 	videoPrice720P := 0.14
 	videoPrice1080P := 0.25
@@ -47,6 +48,7 @@ func TestAPIKeyService_SnapshotRoundTrip_PreservesGroupCaptureControls(t *testin
 			VideoRateIndependent:          true,
 			VideoSubscriptionRatePriority: true,
 			VideoRateMultiplier:           0.25,
+			ImagePrice8K:                  &price8K,
 			VideoPrice480P:                &videoPrice480P,
 			VideoPrice720P:                &videoPrice720P,
 			VideoPrice1080P:               &videoPrice1080P,
@@ -68,6 +70,8 @@ func TestAPIKeyService_SnapshotRoundTrip_PreservesGroupCaptureControls(t *testin
 	require.True(t, roundTrip.Group.ImageRateIndependent)
 	require.True(t, roundTrip.Group.ImageSubscriptionRatePriority)
 	require.InDelta(t, 0.5, roundTrip.Group.ImageRateMultiplier, 1e-12)
+	require.NotNil(t, roundTrip.Group.ImagePrice8K)
+	require.InDelta(t, price8K, *roundTrip.Group.ImagePrice8K, 1e-12)
 	require.True(t, roundTrip.Group.VideoRateIndependent)
 	require.True(t, roundTrip.Group.VideoSubscriptionRatePriority)
 	require.InDelta(t, 0.25, roundTrip.Group.VideoRateMultiplier, 1e-12)

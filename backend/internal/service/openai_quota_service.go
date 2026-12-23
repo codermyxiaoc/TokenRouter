@@ -11,6 +11,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -162,10 +163,70 @@ func NewOpenAIQuotaService(
 
 // QueryUsage 查询账号当前上游限流窗口和可用重置次数。
 func (s *OpenAIQuotaService) QueryUsage(ctx context.Context, accountID int64) (*OpenAIQuotaUsage, error) {
+	return s.queryUsage(ctx, accountID, false)
+}
+
+// RefreshUsage 仅管理员显式刷新允许把撤销的登录标记为异常，普通查询、自动用卡和后台探测保持只读。
+func (s *OpenAIQuotaService) RefreshUsage(ctx context.Context, accountID int64) (*OpenAIQuotaUsage, error) {
+	return s.queryUsage(ctx, accountID, true)
+}
+
+// 普通 401 可能只需刷新，只识别明确撤销的错误。
+func quotaTokenRevoked(body []byte) bool {
+	switch extractUpstreamErrorCode(body) {
+	case "token_revoked", "token_invalidated":
+		return true
+	case "":
+		return strings.HasPrefix(strings.ToLower(strings.TrimSpace(extractUpstreamErrorMessage(body))), "encountered invalidated oauth token")
+	default:
+		return false
+	}
+}
+
+type openAIQuotaAuthErrorRepository interface {
+	SetOpenAIOAuthErrorIfCredentialsUnchanged(ctx context.Context, id int64, credentials map[string]any, proxyID *int64, message string) (bool, error)
+}
+
+func (s *OpenAIQuotaService) quotaTokenRevokedError(ctx context.Context, owner *Account, accessToken string) error {
+	const message = "Token revoked (401): OpenAI OAuth authorization is invalid. Please reauthorize this account."
+	upstreamErr := infraerrors.New(http.StatusUnauthorized, "OPENAI_QUOTA_UPSTREAM_ERROR", message)
+	// 缓存令牌可能已过期，写入时再原子核对网络请求前的凭据快照。
+	if owner == nil || !owner.IsOpenAIOAuth() || owner.Status != StatusActive ||
+		accessToken == "" || owner.GetOpenAIAccessToken() != accessToken {
+		return upstreamErr
+	}
+	repo, ok := s.accountRepo.(openAIQuotaAuthErrorRepository)
+	if !ok {
+		slog.Warn("openai_quota_conditional_error_update_unavailable", "account_id", owner.ID)
+		return upstreamErr
+	}
+	ctx, cancel := openAIAccountStateContext(ctx)
+	defer cancel()
+	applied, err := repo.SetOpenAIOAuthErrorIfCredentialsUnchanged(ctx, owner.ID, owner.Credentials, owner.ProxyID, message)
+	if err != nil {
+		slog.Warn("openai_quota_set_error_failed", "account_id", owner.ID, "error", err)
+		return upstreamErr
+	}
+	if !applied {
+		return upstreamErr
+	}
+	if provider := s.openAITokenProvider; provider != nil {
+		if provider.runtimeBlocker != nil {
+			provider.runtimeBlocker.BlockAccountScheduling(owner, time.Time{}, "token_revoked")
+		}
+		if provider.tokenCache != nil {
+			_ = provider.tokenCache.DeleteAccessToken(ctx, OpenAITokenCacheKey(owner))
+		}
+	}
+	return upstreamErr.WithMetadata(map[string]string{"account_error_id": strconv.FormatInt(owner.ID, 10)})
+}
+
+func (s *OpenAIQuotaService) queryUsage(ctx context.Context, accountID int64, refresh bool) (*OpenAIQuotaUsage, error) {
 	accountCtx, err := s.prepareAccount(ctx, accountID)
 	if err != nil {
 		return nil, err
 	}
+	accountCtx.refresh = refresh
 	raw, err := s.getJSON(ctx, accountCtx, chatGPTUsagePath, map[string]string{
 		"supports_rewardless_invites": codexInviteResetSupportsRewardless,
 	})
@@ -375,6 +436,7 @@ func (s *OpenAIQuotaService) consumeResetCredit(ctx context.Context, accountID i
 }
 
 type openAIQuotaAccountContext struct {
+	refresh    bool
 	account    *Account
 	token      string
 	proxyURL   string
@@ -606,6 +668,16 @@ func (s *OpenAIQuotaService) doJSON(req *http.Request, accountCtx *openAIQuotaAc
 // doJSONRaw 执行请求并保留原始响应；Agent task 失效时最多注册并重放一次。
 func (s *OpenAIQuotaService) doJSONRaw(req *http.Request, accountCtx *openAIQuotaAccountContext, expectedTaskID string) ([]byte, error) {
 	for recovered := false; ; {
+		// Agent Identity 重新签发任务后的重试也要重新核对自动兑换授权。
+		if identity, ok := req.Context().Value(openAIAutoResetContextKey{}).(string); ok && req.Method == http.MethodPost {
+			current, readErr := s.loadQuotaAccount(req.Context(), accountCtx.account.ID)
+			if readErr != nil {
+				return nil, readErr
+			}
+			if !autoResetAccountActive(current) || !ResolveOpenAIAutoResetCreditConfig(current).Enabled || quotaAutoResetIdentity(current) != identity {
+				return nil, infraerrors.Conflict("OPENAI_AUTO_RESET_DISABLED", "automatic reset account changed")
+			}
+		}
 		resp, err := s.httpUpstream.DoWithTLS(req, accountCtx.proxyURL, accountCtx.account.ID, accountCtx.account.Concurrency, accountCtx.tlsProfile)
 		if err != nil {
 			return nil, err
@@ -634,6 +706,12 @@ func (s *OpenAIQuotaService) doJSONRaw(req *http.Request, accountCtx *openAIQuot
 			expectedTaskID = refreshedTaskID
 			recovered = true
 			continue
+		}
+		if resp.StatusCode == http.StatusUnauthorized && strings.HasSuffix(req.URL.Path, chatGPTUsagePath) && quotaTokenRevoked(body) {
+			if accountCtx.refresh && !accountCtx.account.IsOpenAIAgentIdentity() {
+				return nil, s.quotaTokenRevokedError(req.Context(), accountCtx.account, accountCtx.token)
+			}
+			return nil, infraerrors.New(http.StatusUnauthorized, "OPENAI_QUOTA_UPSTREAM_ERROR", "OpenAI OAuth authorization is invalid. Please reauthorize this account.")
 		}
 		redactedBody := redactAgentIdentitySensitiveBodyForAccount(req.Context(), s.accountRepo, accountCtx.account, body)
 		message := strings.TrimSpace(string(redactedBody))

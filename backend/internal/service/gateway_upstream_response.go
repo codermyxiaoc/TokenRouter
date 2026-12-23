@@ -355,6 +355,7 @@ func (s *GatewayService) handleErrorResponse(ctx context.Context, resp *http.Res
 	// 上游返回非成功 HTTP 状态，仍应计入 Ollama Cloud 活动。
 	scheduleOllamaCloudUsageActivity(s.deferredService, account)
 	body, readErr := s.readUpstreamErrorBody(resp)
+	observeAnthropicSafety(c, resp.StatusCode, body)
 	if readErr != nil {
 		// 读取失败时 body 可能被截断，错误分类会基于不完整数据；记录日志以便排查，
 		// 避免静默吞掉导致误判。
@@ -578,6 +579,7 @@ func (s *GatewayService) handleFailoverSideEffects(ctx context.Context, resp *ht
 func (s *GatewayService) handleRetryExhaustedError(ctx context.Context, resp *http.Response, c *gin.Context, account *Account, requestedModel ...string) (*ForwardResult, error) {
 	// Capture upstream error body before side-effects consume the stream.
 	respBody, _ := s.readUpstreamErrorBody(resp)
+	observeAnthropicSafety(c, resp.StatusCode, respBody)
 	_ = resp.Body.Close()
 	resp.Body = io.NopCloser(bytes.NewReader(respBody))
 
@@ -944,6 +946,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 		}
 
 		if eventName == "error" {
+			observeAnthropicSafety(c, http.StatusOK, []byte(dataLine))
 			return nil, dataLine, nil, &sseStreamErrorEventError{RawData: dataLine}
 		}
 

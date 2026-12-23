@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/TokenFlux/TokenRouter/internal/pkg/openai"
@@ -166,10 +167,10 @@ var openAIChatGPTInternalUnsupportedFields = []string{
 	"stream_options",
 	"truncation",
 	"stop_sequences",
+	"max_tool_calls",
 }
 
 var openAICodexOAuthUnsupportedFields = append([]string{
-	"max_output_tokens",
 	"max_completion_tokens",
 	"temperature",
 	"top_p",
@@ -206,13 +207,11 @@ func applyCodexOAuthTransformWithOptions(reqBody map[string]any, opts codexOAuth
 	}
 
 	if opts.IsCompact {
-		if _, ok := reqBody["store"]; ok {
-			delete(reqBody, "store")
-			result.Modified = true
-		}
-		if _, ok := reqBody["stream"]; ok {
-			delete(reqBody, "stream")
-			result.Modified = true
+		for _, key := range []string{"store", "stream", "max_output_tokens"} {
+			if _, ok := reqBody[key]; ok {
+				delete(reqBody, key)
+				result.Modified = true
+			}
 		}
 	} else {
 		// OAuth 走 ChatGPT internal API 时，store 必须为 false；显式 true 也会强制覆盖。
@@ -223,6 +222,11 @@ func applyCodexOAuthTransformWithOptions(reqBody map[string]any, opts codexOAuth
 		}
 		if v, ok := reqBody["stream"].(bool); !ok || !v {
 			reqBody["stream"] = true
+			result.Modified = true
+		}
+		// Codex 支持 max_output_tokens，显式 null 应视作省略，避免触发类型校验错误。
+		if val, ok := reqBody["max_output_tokens"]; ok && val == nil {
+			delete(reqBody, "max_output_tokens")
 			result.Modified = true
 		}
 	}
@@ -301,16 +305,26 @@ func applyCodexOAuthTransformWithOptions(reqBody map[string]any, opts codexOAuth
 		}
 	}
 
-	// ChatGPT internal Codex endpoint 不接受 system role，因此把文本同步到 instructions。
-	// Responses JSON object 等调用方仍需在 input 中保留 developer 指引；Chat Completions
-	// 兼容路径可在无损提升纯文本消息后将其省略。
-	if extractSystemMessagesFromInput(reqBody, opts.OmitPromotedSystemMessagesFromInput) {
+	// Codex 不接受 system 角色。支持缓存前缀的型号将系统消息保留在输入中并改为 developer。
+	// 旧型号仍将系统文本提至顶层指令，混合内容和对象保留在 developer 消息内。
+	useCacheableDeveloperPrefix := opts.UseLatestInstructions && usesCacheableCodexDeveloperPrefix(normalizedModel)
+	if useCacheableDeveloperPrefix {
+		if rewriteSystemMessagesToDeveloper(reqBody) {
+			result.Modified = true
+		}
+	} else if extractSystemMessagesFromInput(reqBody, opts.OmitPromotedSystemMessagesFromInput) {
 		result.Modified = true
 	}
 
-	// 只切换原本需要补入的默认指令，保留客户端指令和已提升的系统消息。
-	if !opts.SkipDefaultInstructions && applyInstructions(reqBody, opts.UseLatestInstructions) {
-		result.Modified = true
+	// instructions 处理逻辑：仅在 instructions 为空时填充默认值。
+	if !opts.SkipDefaultInstructions && isInstructionsEmpty(reqBody) {
+		if useCacheableDeveloperPrefix && !opts.IsCompact {
+			if applyCacheableCodexDefault(reqBody, normalizedModel) {
+				result.Modified = true
+			}
+		} else if applyInstructions(reqBody, opts.UseLatestInstructions) {
+			result.Modified = true
+		}
 	}
 	if isCodexSparkModel(normalizedModel) && applyCodexSparkImageUnsupportedInstructions(reqBody) {
 		result.Modified = true
@@ -1366,6 +1380,29 @@ func extractTextFromContent(content any) string {
 	}
 }
 
+// GPT-6.2/6.3 顶层指令排在输入后且不参与缓存，复用的系统指令应放在开发者消息前缀中。
+func usesCacheableCodexDeveloperPrefix(model string) bool {
+	return isOpenAIGPT62Model(model) || isOpenAIGPT63Model(model)
+}
+
+// 仅原地调整 system 角色，避免系统文本在顶层指令中重复出现。
+func rewriteSystemMessagesToDeveloper(reqBody map[string]any) bool {
+	input, ok := reqBody["input"].([]any)
+	if !ok || len(input) == 0 {
+		return false
+	}
+	modified := false
+	for _, item := range input {
+		m, ok := item.(map[string]any)
+		if !ok || m["role"] != "system" {
+			continue
+		}
+		m["role"] = "developer"
+		modified = true
+	}
+	return modified
+}
+
 // extractSystemMessagesFromInput 扫描 role=="system" 的 input 消息并把文本同步到
 // instructions。默认将消息改为 developer，让 Responses JSON mode 仍能看到 input 指引；
 // omitPromoted 为 true 时删除已无损提升的纯文本项，混合或异常内容仍保留为 developer。
@@ -1488,6 +1525,49 @@ func codexSynthInstructions(requestedModel, upstreamModel string, useLatest bool
 		}
 	}
 	return defaultCodexSynthInstructions(requestedModel)
+}
+
+// 完整请求缺少指令时补齐可缓存前缀，OAuth 顶层字段保留空字符串。续接请求复用上游已有前缀。
+func applyCacheableCodexDefault(body map[string]any, model string) bool {
+	modified := false
+	if existing, ok := body["instructions"].(string); !ok || existing != "" {
+		body["instructions"] = ""
+		modified = true
+	}
+	if strings.TrimSpace(firstNonEmptyString(body["previous_response_id"])) != "" {
+		return modified
+	}
+	var input []any
+	switch v := body["input"].(type) {
+	case string:
+		if strings.TrimSpace(v) == "" {
+			return modified
+		}
+		input = []any{map[string]any{"type": "message", "role": "user", "content": v}}
+	case []any:
+		input = v
+	default:
+		return modified
+	}
+	// 保留开头的工具声明和配置更新顺序。
+	// 优先沿用调用方的系统或开发者前缀，已有 system 消息会原地改为 developer。
+	pos := 0
+	for ; pos < len(input); pos++ {
+		item, _ := input[pos].(map[string]any)
+		if item["type"] != "additional_tools" && item["type"] != responsesConfigurationUpdate {
+			break
+		}
+	}
+	if pos == len(input) {
+		return modified
+	}
+	first, _ := input[pos].(map[string]any)
+	if first["role"] != "user" {
+		return modified
+	}
+	prefix := map[string]any{"type": "message", "role": "developer", "content": []any{map[string]any{"type": "input_text", "text": codexSynthInstructions(model, model, true)}}}
+	body["input"] = slices.Insert(input, pos, any(prefix))
+	return true
 }
 
 // defaultCodexSynthInstructions 返回合成路径在 instructions 为空时应填入的默认提示词。
@@ -2007,6 +2087,10 @@ func normalizeCodexTools(reqBody map[string]any) bool {
 	validTools := make([]any, 0, len(tools))
 
 	for _, tool := range tools {
+		if tool == nil {
+			modified = true
+			continue
+		}
 		toolMap, ok := tool.(map[string]any)
 		if !ok {
 			// Keep unknown structure as-is to avoid breaking upstream behavior.
@@ -2014,7 +2098,12 @@ func normalizeCodexTools(reqBody map[string]any) bool {
 			continue
 		}
 
-		toolType, _ := toolMap["type"].(string)
+		rawType, present := toolMap["type"]
+		toolType, isString := rawType.(string)
+		if present && (rawType == nil || (isString && isOpenAIPlaceholderToolType(toolType))) {
+			modified = true
+			continue
+		}
 		toolType = strings.TrimSpace(toolType)
 		if toolType != "function" {
 			validTools = append(validTools, toolMap)

@@ -20,7 +20,7 @@ func IsHaiku55Model(model string) bool {
 
 // IsClaude55SignedThinkingModel 标识缺省开启思考、需要回传签名历史的型号。
 func IsClaude55SignedThinkingModel(model string) bool {
-	return IsOpus55Model(model) || IsSonnet55Model(model) || IsHaiku55Model(model) || IsClaude52Model(model)
+	return Claude56ModelID(model) != "" || IsOpus55Model(model) || IsSonnet55Model(model) || IsHaiku55Model(model) || IsClaude52Model(model)
 }
 
 func isClaude55Model(model, family string) bool {
@@ -38,4 +38,27 @@ func isClaude55Model(model, family string) bool {
 		}
 	}
 	return false
+}
+
+// Claude56ModelID 只接受标准型号、已知供应商前缀和标准快照，不能将任意用户别名合并进正式价卡。
+func Claude56ModelID(model string) string {
+	id := strings.ToLower(strings.TrimSpace(model))
+	if i := strings.LastIndexByte(id, '/'); i >= 0 {
+		id = id[i+1:]
+	}
+	for _, prefix := range []string{"us.", "eu.", "apac.", "jp.", "au.", "us-gov.", "global."} {
+		id = strings.TrimPrefix(id, prefix)
+	}
+	id = strings.TrimPrefix(id, "anthropic.")
+	id = strings.TrimSuffix(id, "-thinking")
+	if len(id) > 9 && (id[len(id)-9] == '-' || id[len(id)-9] == '@') && strings.Trim(id[len(id)-8:], "0123456789") == "" {
+		id = id[:len(id)-9]
+	}
+	switch id {
+	case "claude-opus-5-6", "claude-opus-5.6":
+		return "claude-opus-5-6"
+	case "claude-sonnet-5-6", "claude-sonnet-5.6":
+		return "claude-sonnet-5-6"
+	}
+	return ""
 }

@@ -178,7 +178,8 @@ describe('UseKeyModal', () => {
     await openCodeTab!.trigger('click')
     const openCodeConfig = JSON.parse(wrapper.get('pre code').text())
     expect(openCodeConfig.model).toBe('minimax/MiniMax-M2.7')
-    expect(Object.keys(openCodeConfig.provider.minimax.models)).toHaveLength(9)
+    expect(Object.keys(openCodeConfig.provider.minimax.models)).toHaveLength(10)
+    expect(openCodeConfig.provider.minimax.models).toHaveProperty('MiniMax-M4-Highspeed')
     expect(openCodeConfig.provider.minimax.models).toHaveProperty('MiniMax-M4')
     expect(openCodeConfig.provider.minimax.models).toHaveProperty('MiniMax-M3')
     const codexTab = wrapper.findAll('button').find(button =>
@@ -821,6 +822,12 @@ describe('UseKeyModal', () => {
     expect(config).not.toHaveProperty('model')
     expect(config.provider.anthropic.npm).toBe('@ai-sdk/anthropic')
     expect(config.provider.anthropic.options.baseURL).toBe('https://example.com/v1')
+    for (const model of ['claude-opus-5-6', 'claude-sonnet-5-6']) {
+      const entry = config.provider.anthropic.models[model]
+      expect(entry.limit).toEqual({ context: 1000000, output: 128000 })
+      expect(entry.options).toEqual({ thinking: { type: 'adaptive' }, effort: 'medium' })
+      expect(Object.keys(entry.variants)).toEqual(['low', 'medium', 'high', 'xhigh', 'max'])
+    }
     expect(config.provider.anthropic.models['claude-opus-5-5']).toEqual({
       name: 'Claude Opus 5.5',
       limit: { context: 1000000, output: 128000 },

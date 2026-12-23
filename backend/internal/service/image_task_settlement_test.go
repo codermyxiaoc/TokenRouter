@@ -114,3 +114,51 @@ func TestImageTaskDeliveredResultPersistRetriesAfterCapture(t *testing.T) {
 	require.Equal(t, ImageTaskStatusCompleted, got.Status)
 	require.NotEmpty(t, got.Result)
 }
+
+// 重复进入结束流程不得重写稳定对象键、再次扣费或用迟到的失败覆盖结果。
+func TestImageTaskDeliveryClaimProtectsObjectAndSettlement(t *testing.T) {
+	ctx := context.Background()
+	store := &imageTaskMemoryStore{}
+	storage := &fakeImageStorage{}
+	uploader := NewImageResultUploader(storage, "images/", 0, nil)
+	svc := NewImageTaskServiceWithUploader(store, uploader, time.Hour, time.Minute)
+	task, err := svc.Create(ctx, ImageTaskOwner{UserID: 1, APIKeyID: 2})
+	require.NoError(t, err)
+	result := json.RawMessage(`{"data":[{"b64_json":"` + base64.StdEncoding.EncodeToString(pngBytes) + `"}]}`)
+	foreign := NewImageTaskServiceWithUploader(store, uploader, time.Hour, time.Minute)
+	require.ErrorIs(t, foreign.Complete(ctx, task.ID, http.StatusOK, result), ErrImageTaskNotFound)
+	require.Empty(t, storage.saved)
+	charges := 0
+	settle := func(context.Context) error {
+		charges++
+		require.NoError(t, svc.Complete(ctx, task.ID, http.StatusOK, result))
+		require.NoError(t, svc.Fail(ctx, task.ID, http.StatusBadGateway, nil))
+		require.Equal(t, ImageTaskStatusProcessing, store.task.Status)
+		return nil
+	}
+	for _, first := range []bool{true, false} {
+		delivered, err := svc.CompleteDeliveredWithBilling(ctx, task.ID, http.StatusOK, result, uploader, "client:one", settle)
+		require.NoError(t, err)
+		require.Equal(t, first, delivered)
+	}
+	require.NoError(t, svc.Fail(ctx, task.ID, http.StatusBadGateway, nil))
+	require.Equal(t, ImageTaskStatusCompleted, store.task.Status)
+	require.Len(t, storage.saved, 1)
+	require.Equal(t, 1, charges)
+}
+
+// 超过执行硬期限的任务不可再上传，过期结果不能被晚到回调复活。
+func TestImageTaskLateDeliveryDoesNotUpload(t *testing.T) {
+	store := &imageTaskMemoryStore{}
+	storage := &fakeImageStorage{}
+	svc := NewImageTaskServiceWithUploader(store, NewImageResultUploader(storage, "images/", 0, nil), time.Hour, time.Minute)
+	ctx := context.Background()
+	task, err := svc.Create(ctx, ImageTaskOwner{UserID: 1, APIKeyID: 2})
+	require.NoError(t, err)
+	store.task.ExecutionDeadline = time.Now().Add(-time.Minute).Unix()
+	require.NoError(t, svc.Complete(ctx, task.ID, http.StatusOK, nil))
+	require.Equal(t, http.StatusGatewayTimeout, store.task.HTTPStatus)
+	store.task.ExpiresAt = time.Now().Add(-time.Minute).Unix()
+	require.ErrorIs(t, svc.Complete(ctx, task.ID, http.StatusOK, nil), ErrImageTaskNotFound)
+	require.Empty(t, storage.saved)
+}

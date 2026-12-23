@@ -88,6 +88,7 @@ func TestImageTaskGetResignsExpiredLinksWithoutPersisting(t *testing.T) {
 	store := &imageTaskMemoryStore{}
 	storage := &signingImageStorage{}
 	svc := NewImageTaskServiceWithUploader(store, NewImageResultUploader(storage, "images/", 0, nil), time.Hour, time.Minute)
+	svc.resultTTL = 7 * time.Minute
 	owner := ImageTaskOwner{UserID: 1, APIKeyID: 2}
 	created, err := svc.Create(context.Background(), owner)
 	require.NoError(t, err)
@@ -103,6 +104,7 @@ func TestImageTaskGetResignsExpiredLinksWithoutPersisting(t *testing.T) {
 	stored, err := store.Get(context.Background(), created.ID)
 	require.NoError(t, err)
 	require.Contains(t, string(stored.Result), "X-Amz-Signature=old", "重签只作用于返回结果，不改写存储记录")
+	require.Equal(t, int64(420), stored.ExpiresAt-*stored.CompletedAt)
 	require.Equal(t, time.Unix(stored.ExpiresAt, 0), storage.deadlines[0])
 }
 

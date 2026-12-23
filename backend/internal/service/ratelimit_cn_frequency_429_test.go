@@ -18,6 +18,9 @@ const zhipuFrequencyLimitedBody = `{"error":{"code":"1302","message":"您的账�
 // 智谱错误码 1305 实测 429 文案：平台服务过载，与账号额度无关。
 const zhipuOverloadLimitedBody = `{"error":{"code":"1305","message":"该模型当前访问量过大，请您稍后再试"}}`
 
+// Kimi（Moonshot）引擎过载的 429 文案（#8371）：瞬时过载，与账号额度无关。
+const kimiEngineOverloadedBody = `{"error":{"message":"The engine is currently overloaded, please try again later","type":"engine_overloaded_error"}}`
+
 // cnFrequencyRepoStub 记录 SetRateLimited 的冷却时间，区分秒级冷却与窗口冷却。
 type cnFrequencyRepoStub struct {
 	rateLimitAccountRepoStub

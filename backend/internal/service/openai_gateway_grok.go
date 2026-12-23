@@ -374,31 +374,58 @@ func sanitizeGrokCompactionReplayBody(body []byte) ([]byte, bool, error) {
 }
 
 func dropEmptyGrokReplayReasoning(requestBody map[string]any) bool {
-	items, ok := requestBody["input"].([]any)
-	if !ok {
+	switch input := requestBody["input"].(type) {
+	case []any:
+		filtered := input[:0]
+		changed := false
+		for _, rawItem := range input {
+			if isEmptyGrokReplayReasoningItem(rawItem) {
+				changed = true
+				continue
+			}
+			filtered = append(filtered, rawItem)
+		}
+		if !changed {
+			return false
+		}
+		if len(filtered) == 0 {
+			delete(requestBody, "input")
+			return true
+		}
+		requestBody["input"] = filtered
+		return true
+	case map[string]any:
+		if !isEmptyGrokReplayReasoningItem(input) {
+			return false
+		}
+		delete(requestBody, "input")
+		return true
+	default:
 		return false
 	}
-	filtered := items[:0]
-	changed := false
-	for _, rawItem := range items {
-		item, ok := rawItem.(map[string]any)
-		if !ok || strings.TrimSpace(grokStringValue(item["type"])) != "reasoning" {
-			filtered = append(filtered, rawItem)
-			continue
-		}
-		summary, _ := item["summary"].([]any)
-		content, hasContent := item["content"]
-		_, hasEncrypted := item["encrypted_content"]
-		if hasEncrypted || len(summary) > 0 || (hasContent && content != nil) {
-			filtered = append(filtered, rawItem)
-			continue
-		}
-		changed = true
+}
+
+func isEmptyGrokReplayReasoningItem(rawItem any) bool {
+	item, ok := rawItem.(map[string]any)
+	if !ok || !strings.EqualFold(strings.TrimSpace(grokStringValue(item["type"])), "reasoning") {
+		return false
 	}
-	if changed {
-		requestBody["input"] = filtered
+	summary, _ := item["summary"].([]any)
+	_, hasEncrypted := item["encrypted_content"]
+	return !hasEncrypted && len(summary) == 0 && !grokReasoningItemHasContent(item["content"])
+}
+
+func grokReasoningItemHasContent(content any) bool {
+	switch typed := content.(type) {
+	case nil:
+		return false
+	case string:
+		return strings.TrimSpace(typed) != ""
+	case []any:
+		return len(typed) > 0
+	default:
+		return true
 	}
-	return changed
 }
 
 // requestHasGrokEncryptedReasoning 判断出站 Responses 请求体是否仍包含可在重试前
@@ -511,6 +538,8 @@ func trimGrokInvalidEncryptedContentRetryBody(body []byte) ([]byte, bool, error)
 	if !trimOpenAIEncryptedReasoningItems(requestBody) {
 		return body, false, nil
 	}
+	// 为 xAI 的推理项补充空的 summary 数组，重试删除密文后同时清理已无内容的推理项。
+	dropEmptyGrokReplayReasoning(requestBody)
 
 	retryBody, err := marshalOpenAIUpstreamJSON(requestBody)
 	if err != nil {
@@ -884,6 +913,11 @@ func sanitizeGrokResponsesInput(body []byte) ([]byte, error) {
 // 当前轮的内联 input_image 已由 Grok 直接读取；同时保留本地 view_image
 // 可能让 Grok 只宣告工具调用而不继续作答，因此只移除该冗余自动工具。
 func stripRedundantGrokViewImageTool(body []byte) ([]byte, error) {
+	// 先检查工具列表，再按需展开可能很大的输入数组。
+	tools := gjson.GetBytes(body, "tools")
+	if !tools.IsArray() {
+		return body, nil
+	}
 	input := gjson.GetBytes(body, "input")
 	if !input.IsArray() {
 		return body, nil
@@ -909,10 +943,6 @@ func stripRedundantGrokViewImageTool(body []byte) ([]byte, error) {
 		}
 	}
 
-	tools := gjson.GetBytes(body, "tools")
-	if !tools.IsArray() {
-		return body, nil
-	}
 	filtered := make([]json.RawMessage, 0, len(tools.Array()))
 	changed := false
 	for _, tool := range tools.Array() {
@@ -962,6 +992,10 @@ func grokResponsesToolDedupKey(tool gjson.Result) string {
 // sanitizeGrokReasoningNullContent 清理 Responses input 中显式的 JSON null；
 // xAI 的 untagged ModelInput 反序列化器会拒收这些字段，compaction 项保持原样。
 func sanitizeGrokReasoningNullContent(body []byte) ([]byte, error) {
+	// 缺少字面量 null 时可省略解码，误命中则按原流程处理。
+	if !bytes.Contains(body, []byte("null")) {
+		return body, nil
+	}
 	input := gjson.GetBytes(body, "input")
 	if !input.Exists() || (!input.IsArray() && !input.IsObject()) {
 		return body, nil

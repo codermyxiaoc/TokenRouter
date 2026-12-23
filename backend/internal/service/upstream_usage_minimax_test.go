@@ -16,7 +16,7 @@ const minimaxUsageFixture = `{"base_resp":{"status_code":0},"model_remains":[{"m
 func TestMiniMaxUpstreamUsagePreservesConfiguredHost(t *testing.T) {
 	for _, test := range []struct{ baseURL, wantURL string }{
 		{"", "https://api.minimax.io/v1/api/openplatform/coding_plan/remains"},
-		{"https://api.minimax.cn/anthropic", "https://api.minimax.cn/v1/api/openplatform/coding_plan/remains"},
+		{"https://api.minimax.cn/anthropic", "https://api.minimax.cn/backend/account/token_plan/remains_percent"},
 		{"https://api.minimaxi.com/v1", "https://api.minimaxi.com/v1/api/openplatform/coding_plan/remains"},
 		{"https://relay.example/anthropic", "https://relay.example/v1/api/openplatform/coding_plan/remains"},
 	} {
@@ -143,4 +143,14 @@ func TestMiniMaxUsageMonitorRequiresExactOfficialOrAllowedHost(t *testing.T) {
 	service.cfg.Security.URLAllowlist.Enabled = true
 	service.cfg.Security.URLAllowlist.UpstreamHosts = []string{"relay.example"}
 	require.NoError(t, service.validateMonitorHost(account, UpstreamUsageQueryConfig{BaseURL: "https://relay.example/v1"}))
+}
+
+// 兼容直接上报的已用值、耗尽和无限制状态。
+func TestMiniMaxMainlandUsagePercent(t *testing.T) {
+	tiers := parseMiniMaxUsageTiers([]byte(`{"model_remains":[{"model_name":"general","current_interval_used_percent":"12.5%","current_weekly_status":2}]}`))
+	require.Len(t, tiers, 2)
+	require.Equal(t, 12.5, tiers[0].UsedPercent)
+	require.Equal(t, 100.0, tiers[1].UsedPercent)
+	require.Equal(t, "org-foo", normalizeZhipuPrefixedID(" ORG-foo ", "org-"))
+	require.Equal(t, "proj_bar", normalizeZhipuPrefixedID("bar", "proj_"))
 }

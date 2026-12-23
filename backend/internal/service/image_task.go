@@ -55,6 +55,8 @@ type ImageTaskRecord struct {
 	CreatedAt   int64           `json:"created_at"`
 	CompletedAt *int64          `json:"completed_at,omitempty"`
 	ExpiresAt   int64           `json:"expires_at"`
+	// 受理时冻结结果保留秒数，供重启后的中断恢复、到账补交和正常交付共用。
+	ResultTTLSeconds int64 `json:"result_ttl_seconds,omitempty"`
 	// 执行租约与列表快照仅供内部持久化使用，不包含请求正文或 API Key。
 	ExecutionID       string                `json:"execution_id,omitempty"`
 	LeaseExpiresAt    int64                 `json:"lease_expires_at,omitempty"`
@@ -121,6 +123,7 @@ type ImageTaskService struct {
 	enabled          bool
 	resolve          ImageStorageResolver
 	ttl              time.Duration
+	resultTTL        time.Duration
 	executionTimeout time.Duration
 	runtime          *imageTaskRuntime
 	imageBilling     ImageBillingReservationRepository
@@ -146,13 +149,33 @@ func NewImageTaskService(store ImageTaskStore) *ImageTaskService {
 }
 
 func NewImageTaskServiceWithOptions(store ImageTaskStore, ttl, executionTimeout time.Duration) *ImageTaskService {
+	return NewImageTaskServiceWithResultTTL(store, ttl, executionTimeout, ttl)
+}
+
+// ResultTTL 为旧任务保留 24 小时默认值，终态结果过期时间与执行租约独立。
+func (t *ImageTaskRecord) ResultTTL() time.Duration {
+	return imageTaskResultTTL(t.ResultTTLSeconds)
+}
+
+func imageTaskResultTTL(seconds int64) time.Duration {
+	if seconds <= 0 || seconds > int64((1<<63-1)/time.Second) {
+		return defaultImageTaskTTL
+	}
+	return time.Duration(seconds) * time.Second
+}
+
+// NewImageTaskServiceWithResultTTL 将处理中记录寿命与完成、失败后的结果保留期分开。
+func NewImageTaskServiceWithResultTTL(store ImageTaskStore, ttl, executionTimeout, resultTTL time.Duration) *ImageTaskService {
+	if resultTTL <= 0 {
+		resultTTL = defaultImageTaskTTL
+	}
 	if ttl <= 0 {
 		ttl = defaultImageTaskTTL
 	}
 	if executionTimeout <= 0 {
 		executionTimeout = defaultImageTaskExecutionTimeout
 	}
-	return &ImageTaskService{store: store, ttl: ttl, executionTimeout: executionTimeout, runtime: newImageTaskRuntime()}
+	return &ImageTaskService{store: store, ttl: ttl, resultTTL: resultTTL, executionTimeout: executionTimeout, runtime: newImageTaskRuntime()}
 }
 
 // NewImageTaskServiceWithUploader 构造一个已启用的图片任务服务：结果会先经 uploader
@@ -284,14 +307,15 @@ func (s *ImageTaskService) createObserved(ctx context.Context, owner ImageTaskOw
 	}
 	now := time.Now().UTC()
 	task := &ImageTaskRecord{
-		ID:             "imgtask_" + strings.ReplaceAll(uuid.NewString(), "-", ""),
-		UserID:         owner.UserID,
-		APIKeyID:       owner.APIKeyID,
-		Status:         ImageTaskStatusProcessing,
-		CreatedAt:      now.Unix(),
-		ExpiresAt:      now.Add(s.ttl).Unix(),
-		ExecutionID:    s.runtime.executionID,
-		LeaseExpiresAt: now.Add(imageTaskLeaseDuration).Unix(),
+		ID:               "imgtask_" + strings.ReplaceAll(uuid.NewString(), "-", ""),
+		UserID:           owner.UserID,
+		APIKeyID:         owner.APIKeyID,
+		Status:           ImageTaskStatusProcessing,
+		CreatedAt:        now.Unix(),
+		ExpiresAt:        now.Add(s.ttl).Unix(),
+		ResultTTLSeconds: int64(s.resultTTL / time.Second),
+		ExecutionID:      s.runtime.executionID,
+		LeaseExpiresAt:   now.Add(imageTaskLeaseDuration).Unix(),
 		// 截止时间额外包含转存重试窗口，避免维护循环在“已生成、等待保存”期间误判中断。
 		ExecutionDeadline: now.Add(s.executionTimeout + 3*time.Minute + s.deliveryRetryWindow()).Unix(),
 		IdempotencyKey:    idem.Key,
@@ -399,8 +423,29 @@ func (s *ImageTaskService) CompleteDelivered(ctx context.Context, id string, sta
 // billingRequestID 为空时退回只在内存中重试的旧流程。
 // @project-doc docs/domains/media_tasks.md#async_image_billing
 func (s *ImageTaskService) CompleteDeliveredWithBilling(ctx context.Context, id string, statusCode int, result json.RawMessage, uploader *ImageResultUploader, billingRequestID string, settle func(context.Context) error) (bool, error) {
+	task, release, err := s.claimImageTaskFinish(ctx, id)
+	if err != nil {
+		return false, err
+	}
+	if task == nil {
+		return false, nil
+	}
+	defer release()
+	if task.Status != ImageTaskStatusProcessing || len(task.PendingResult) != 0 {
+		// 已经进入结算的任务由账本恢复，调用方不可再上传或扣费。
+		if settle != nil && task.Status != ImageTaskStatusCompleted {
+			return false, ErrImageTaskBillingUnavailable
+		}
+		return false, nil
+	}
+	if task.ExecutionDeadline > 0 && time.Now().Unix() >= task.ExecutionDeadline {
+		return false, s.failClaimedTask(ctx, id, http.StatusGatewayTimeout, imageTaskErrorJSON("timeout_error", "image task timed out"))
+	}
+	if uploader == nil && s.resolve != nil {
+		return false, s.failClaimedTask(ctx, id, http.StatusServiceUnavailable, imageTaskErrorJSON("api_error", "image storage unavailable"))
+	}
 	if !json.Valid(result) {
-		return false, s.Fail(ctx, id, http.StatusBadGateway, imageTaskErrorJSON("api_error", "upstream returned a non-JSON image response"))
+		return false, s.failClaimedTask(ctx, id, http.StatusBadGateway, imageTaskErrorJSON("api_error", "upstream returned a non-JSON image response"))
 	}
 	var response struct {
 		Data []struct {
@@ -409,11 +454,11 @@ func (s *ImageTaskService) CompleteDeliveredWithBilling(ctx context.Context, id 
 		} `json:"data"`
 	}
 	if json.Unmarshal(result, &response) != nil || len(response.Data) == 0 {
-		return false, s.Fail(ctx, id, http.StatusBadGateway, imageTaskErrorJSON("api_error", "upstream returned no generated images"))
+		return false, s.failClaimedTask(ctx, id, http.StatusBadGateway, imageTaskErrorJSON("api_error", "upstream returned no generated images"))
 	}
 	for _, item := range response.Data {
 		if strings.TrimSpace(item.URL) == "" && strings.TrimSpace(item.B64) == "" {
-			return false, s.Fail(ctx, id, http.StatusBadGateway, imageTaskErrorJSON("api_error", "upstream returned an invalid image item"))
+			return false, s.failClaimedTask(ctx, id, http.StatusBadGateway, imageTaskErrorJSON("api_error", "upstream returned an invalid image item"))
 		}
 	}
 	if uploader != nil {
@@ -426,13 +471,16 @@ func (s *ImageTaskService) CompleteDeliveredWithBilling(ctx context.Context, id 
 			failureCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 			defer cancel()
 			taskErr, _ := json.Marshal(map[string]string{"type": "api_error", "code": code, "message": message})
-			return false, s.Fail(failureCtx, id, http.StatusBadGateway, taskErr)
+			return false, s.failClaimedTask(failureCtx, id, http.StatusBadGateway, taskErr)
+		}
+		if firstImageTaskURL(rewritten) == "" {
+			return false, s.failClaimedTask(ctx, id, http.StatusBadGateway, imageTaskErrorJSON("api_error", "image storage returned no image"))
 		}
 		result = rewritten
 	}
 	// 转存后只允许紧凑 JSON，未知扩展字段也不能把大 Base64 间接写进 Redis。
 	if len(result) > maxImageTaskStoredResultBytes {
-		return false, s.Fail(ctx, id, http.StatusBadGateway, imageTaskErrorJSON("api_error", "stored image result exceeds metadata limit"))
+		return false, s.failClaimedTask(ctx, id, http.StatusBadGateway, imageTaskErrorJSON("api_error", "stored image result exceeds metadata limit"))
 	}
 	billingRequestID = strings.TrimSpace(billingRequestID)
 	if settle != nil && billingRequestID != "" {
@@ -443,7 +491,7 @@ func (s *ImageTaskService) CompleteDeliveredWithBilling(ctx context.Context, id 
 			defer cancel()
 			taskErr, _ := json.Marshal(map[string]string{"type": "api_error", "code": "image_billing_unavailable",
 				"message": "image was generated but the result could not be saved; the result was not delivered and no charge was applied"})
-			return false, errors.Join(ErrImageTaskBillingUnavailable, s.Fail(failureCtx, id, http.StatusServiceUnavailable, taskErr))
+			return false, errors.Join(ErrImageTaskBillingUnavailable, s.failClaimedTask(failureCtx, id, http.StatusServiceUnavailable, taskErr))
 		}
 	}
 	if settle != nil {
@@ -473,7 +521,7 @@ func (s *ImageTaskService) CompleteDeliveredWithBilling(ctx context.Context, id 
 			failureCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 			defer cancel()
 			taskErr, _ := json.Marshal(map[string]string{"type": "api_error", "code": "image_billing_unavailable", "message": message})
-			return false, errors.Join(ErrImageTaskBillingUnavailable, s.Fail(failureCtx, id, http.StatusServiceUnavailable, taskErr))
+			return false, errors.Join(ErrImageTaskBillingUnavailable, s.failClaimedTask(failureCtx, id, http.StatusServiceUnavailable, taskErr))
 		}
 	}
 	// 上传可能耗尽自己的预算，结果入库使用独立预算，避免图片已保存却丢失终态。
@@ -609,7 +657,46 @@ func imageDeliveryRetryable(err error) bool {
 	return stage == "upload" || stage == "download" || stage == "result" || code == imageStorageTimeout || code == imageStorageUploadFailed
 }
 
+// claimImageTaskFinish 在写入稳定对象键之前核对执行归属，避免重复上传覆盖已交付内容。
+// 进程退出后只能由维护器核对账本和补交，不会转移执行权或重复调用模型。
+// @project-doc docs/domains/media_tasks.md#async_image_lifecycle
+func (s *ImageTaskService) claimImageTaskFinish(ctx context.Context, id string) (*ImageTaskRecord, func(), error) {
+	if s == nil || s.runtime == nil || s.store == nil {
+		return nil, nil, ErrImageTaskUnavailable
+	}
+	if _, busy := s.runtime.finishing.LoadOrStore(id, struct{}{}); busy {
+		return nil, nil, nil
+	}
+	release := func() { s.runtime.finishing.Delete(id) }
+	task, err := s.store.Get(ctx, id)
+	if err != nil {
+		release()
+		if errors.Is(err, ErrImageTaskNotFound) {
+			return nil, nil, ErrImageTaskNotFound
+		}
+		return nil, nil, ErrImageTaskUnavailable.WithCause(err)
+	}
+	if task == nil || task.ID != id || task.ExecutionID != s.runtime.executionID || task.ExpiresAt <= time.Now().Unix() {
+		release()
+		return nil, nil, ErrImageTaskNotFound
+	}
+	return task, release, nil
+}
+
 func (s *ImageTaskService) Fail(ctx context.Context, id string, statusCode int, taskErr json.RawMessage) error {
+	task, release, err := s.claimImageTaskFinish(ctx, id)
+	if err != nil || task == nil {
+		return err
+	}
+	defer release()
+	if task.Status != ImageTaskStatusProcessing || len(task.PendingResult) > 0 {
+		// 异常退出时不能抹掉已经登记、但账本尚未确认的交付凭证。
+		return nil
+	}
+	return s.failClaimedTask(ctx, id, statusCode, taskErr)
+}
+
+func (s *ImageTaskService) failClaimedTask(ctx context.Context, id string, statusCode int, taskErr json.RawMessage) error {
 	if !json.Valid(taskErr) || len(taskErr) > maxImageTaskStoredResultBytes {
 		taskErr = imageTaskErrorJSON("api_error", "image generation failed")
 	}
@@ -658,8 +745,8 @@ func (s *ImageTaskService) finishOnce(ctx context.Context, id, status string, st
 	// 终态不再保留待交付副本，避免记录翻倍；扣费请求 ID 保留供核对。
 	task.PendingResult, task.PendingHTTPStatus = nil, 0
 	task.CompletedAt = &completedAt
-	task.ExpiresAt = now.Add(s.ttl).Unix()
-	if err := s.store.Save(ctx, task, s.ttl); err != nil {
+	task.ExpiresAt = now.Add(task.ResultTTL()).Unix()
+	if err := s.store.Save(ctx, task, task.ResultTTL()); err != nil {
 		return ErrImageTaskUnavailable.WithCause(err)
 	}
 	return nil

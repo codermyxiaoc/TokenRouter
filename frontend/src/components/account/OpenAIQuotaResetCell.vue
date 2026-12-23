@@ -123,6 +123,7 @@
 </template>
 
 <script setup lang="ts">
+import { extractApiErrorMetadata } from '@/utils/apiError'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { Account } from '@/types'
@@ -142,6 +143,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   'quota-reset': [result: OpenAIQuotaResetResult]
+  'account-error': [failure: { id: number; message: string }]
 }>()
 
 const { t } = useI18n()
@@ -338,6 +340,8 @@ const handleQuery = async () => {
   } catch (e) {
     if (generation !== requestGeneration) return
     error.value = extractErrorMessage(e)
+    const id = Number(extractApiErrorMetadata(e)?.account_error_id)
+    if (Number.isSafeInteger(id) && id > 0) emit('account-error', { id, message: error.value })
   } finally {
     if (generation === requestGeneration) loading.value = false
   }

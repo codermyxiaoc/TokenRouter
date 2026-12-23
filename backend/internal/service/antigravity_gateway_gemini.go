@@ -446,20 +446,21 @@ handleSuccess:
 	}
 
 	return &ForwardResult{
-		RequestID:             requestID,
-		UpstreamHeaders:       resp.Header,
-		Usage:                 *usage,
-		Model:                 originalModel,
-		UpstreamModel:         billingModel,
-		UpstreamResponseModel: observedUpstreamResponseModel(c),
-		Stream:                stream,
-		ReasoningEffort:       extractGeminiReasoningEffortFromBody(injectedBody),
-		Duration:              time.Since(startTime),
-		FirstTokenMs:          firstTokenMs,
-		ClientDisconnect:      clientDisconnect,
-		ImageCount:            imageCount,
-		ImageSize:             imageSize,
-		ImageInputSize:        imageInputSize,
+		RequestID:                 requestID,
+		UpstreamHeaders:           resp.Header,
+		Usage:                     *usage,
+		Model:                     originalModel,
+		UpstreamModel:             billingModel,
+		UpstreamResponseModel:     observedUpstreamResponseModel(c),
+		Stream:                    stream,
+		ReasoningEffort:           extractGeminiReasoningEffortFromBody(injectedBody),
+		Duration:                  time.Since(startTime),
+		FirstTokenMs:              firstTokenMs,
+		ClientDisconnect:          clientDisconnect,
+		ImageCount:                imageCount,
+		geminiImageOutputObserved: observedGeminiImageOutputs(c) > 0,
+		ImageSize:                 imageSize,
+		ImageInputSize:            imageInputSize,
 	}, nil
 }
 

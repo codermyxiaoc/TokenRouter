@@ -91,7 +91,7 @@ func openAIModelSupportsMaxReasoningEffort(model string) bool {
 		return true
 	case strings.HasPrefix(normalized, "kimi-"), strings.HasPrefix(normalized, "moonshot-"):
 		return true
-	case normalized == "k3" || strings.HasPrefix(normalized, "k3-") || isKimiK31Model(normalized) || normalized == "minimax-m4":
+	case normalized == "k3" || strings.HasPrefix(normalized, "k3-") || isKimiK31Model(normalized) || normalized == "minimax-m4" || normalized == "minimax-m4-highspeed":
 		return true
 	default:
 		return false

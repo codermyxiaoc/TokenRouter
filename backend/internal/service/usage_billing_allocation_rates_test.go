@@ -201,6 +201,14 @@ func TestUsageBillingFingerprintIncludesDisabledPlanRate(t *testing.T) {
 // 捕获通知以数据库最终余额和实际净消费计算阈值，不读受理时旧余额或整笔预占金额。
 func TestResolveOldBalanceImageCaptureUsesFinalNetCost(t *testing.T) {
 	final := 0.88
-	old := resolveOldBalance(&usageBillingParams{User: &User{Balance: 100}, ImageReservation: &ImageBillingReservation{ID: "reserved"}}, &UsageBillingApplyResult{NewBalance: &final, BalanceAmountUSD: 0.12})
+	old, _ := resolveBalanceTransition(&usageBillingParams{User: &User{Balance: 100}, ImageReservation: &ImageBillingReservation{ID: "reserved"}}, &UsageBillingApplyResult{NewBalance: &final, BalanceAmountUSD: 0.12})
 	require.InDelta(t, 1, old, 1e-12)
+}
+
+// 余额扣款已按八位小数落库。仅差最后一位时也按真实阈值判断。
+func TestBalanceNotifyCommittedTransition(t *testing.T) {
+	after := 0.09999999
+	before, actual := resolveBalanceTransition(&usageBillingParams{User: &User{Balance: 99}}, &UsageBillingApplyResult{NewBalance: &after, BalanceAmountUSD: 0.000000009})
+	require.Equal(t, 0.1, before)
+	require.True(t, crossedDownward(before, actual, 0.1))
 }

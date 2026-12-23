@@ -37,6 +37,7 @@ type ModelMarketplacePricing struct {
 	ImagePrice1K                   float64                           `json:"image_price_1k,omitempty"`
 	ImagePrice2K                   float64                           `json:"image_price_2k,omitempty"`
 	ImagePrice4K                   float64                           `json:"image_price_4k,omitempty"`
+	ImagePrice8K                   float64                           `json:"image_price_8k,omitempty"`
 	VideoPrices                    []ModelMarketplaceVideoPrice      `json:"video_prices,omitempty"`
 	VideoImageInputPricing         *service.VideoImageInputPricing   `json:"video_image_input_pricing,omitempty"`
 	VideoFallbackPrice             *float64                          `json:"video_fallback_price,omitempty"`
@@ -301,6 +302,7 @@ func modelMarketplacePricingFromService(pricing service.ModelDisplayPricing) Mod
 		ImagePrice1K:                   pricing.ImagePrice1K,
 		ImagePrice2K:                   pricing.ImagePrice2K,
 		ImagePrice4K:                   pricing.ImagePrice4K,
+		ImagePrice8K:                   pricing.ImagePrice8K,
 		VideoPrices:                    videoPrices,
 		VideoImageInputPricing:         pricing.VideoImageInputPricing.Clone(),
 		VideoFallbackPrice:             (service.ChannelModelPricing{VideoFallbackPrice: pricing.VideoFallbackPrice}).Clone().VideoFallbackPrice,

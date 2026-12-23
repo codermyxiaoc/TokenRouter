@@ -53,6 +53,9 @@ func TestBedrockRegionRouting_ForwardAndAccountTestUseSameRoute(t *testing.T) {
 		name, model, region, wantID string
 		global                      bool
 	}{
+		{name: "5.6 印度地域", model: "claude-sonnet-5-6", region: "ap-south-2", wantID: "in.anthropic.claude-sonnet-5-6"},
+		{name: "5.6 欧洲全局", model: "claude-opus-5-6", region: "eu-central-1", global: true, wantID: "global.anthropic.claude-opus-5-6"},
+		{name: "5.6 显式全局", model: "global.anthropic.claude-sonnet-5-6", region: "us-east-1", wantID: "global.anthropic.claude-sonnet-5-6"},
 		{name: "大阪地域", model: "claude-opus-4-7", region: "ap-northeast-3", wantID: "jp.anthropic.claude-opus-4-7"},
 		{name: "墨尔本地域", model: "claude-opus-4-7", region: "ap-southeast-4", wantID: "au.anthropic.claude-opus-4-7"},
 		{name: "东京全局", model: "claude-sonnet-5", region: " ap-northeast-1 ", global: true, wantID: "global.anthropic.claude-sonnet-5"},
@@ -110,6 +113,8 @@ func TestBedrockRegionRouting_InvalidRouteStopsBeforeUpstream(t *testing.T) {
 		name, model, region string
 		global, hint        bool
 	}{
+		{name: "5.6 欧洲无地域", model: "claude-opus-5-6", region: "eu-central-1", hint: true},
+		{name: "5.6 GovCloud 不可全球", model: "claude-sonnet-5-6", region: "us-gov-east-1", global: true},
 		{name: "可启用全局", model: "claude-sonnet-5", region: "ap-northeast-1", hint: true},
 		{name: "型号不支持全局", model: "claude-opus-4-1", region: "us-east-1", global: true},
 		{name: "区域未核实", model: "claude-opus-5", region: "ap-northeast-99"},
@@ -203,7 +208,7 @@ func TestBedrockRegionRouting_MarketplaceUsesSharedResolution(t *testing.T) {
 			account.GroupIDs = []int64{groupID}
 			account.AccountGroups = []AccountGroup{{AccountID: 1, GroupID: groupID}}
 			// 同时映射一个本地区可用的型号：分组仍有可请求模型才会出现在广场，用来核对只移除不可用型号。
-			account.Credentials["model_mapping"] = map[string]any{"client-alias": "claude-sonnet-5", "regional-alias": "claude-sonnet-4-20250514"}
+			account.Credentials["model_mapping"] = map[string]any{"client-alias": "claude-sonnet-5", "client-56": "claude-sonnet-5-6", "regional-alias": "claude-sonnet-4-20250514"}
 			repo := &modelsListAccountRepoStub{all: []Account{account}, byGroup: map[int64][]Account{groupID: {account}}}
 			gateway := &GatewayService{accountRepo: repo}
 			models := gateway.ResolveRequestableModels(context.Background(), &groupID, PlatformAnthropic)
@@ -226,6 +231,11 @@ func TestBedrockRegionRouting_MarketplaceUsesSharedResolution(t *testing.T) {
 			// 其它可请求型号仍正常展示；只移除本地区不可用的型号及其别名。
 			require.Contains(t, RequestableModelIDs(models.Models), "regional-alias")
 			require.ElementsMatch(t, RequestableModelIDs(models.Models), publicModels)
+			if forceGlobal {
+				require.Contains(t, publicModels, "client-56")
+			} else {
+				require.NotContains(t, publicModels, "client-56")
+			}
 			if forceGlobal {
 				require.Contains(t, publicModels, "client-alias")
 			} else {

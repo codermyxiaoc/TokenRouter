@@ -46,6 +46,10 @@ func Claude56ModelID(model string) string {
 	if i := strings.LastIndexByte(id, '/'); i >= 0 {
 		id = id[i+1:]
 	}
+	// Bedrock 的印度推理配置只在 Sonnet 5.6 使用，不泛化到其他型号。
+	if id == "in.anthropic.claude-sonnet-5-6" {
+		return "claude-sonnet-5-6"
+	}
 	for _, prefix := range []string{"us.", "eu.", "apac.", "jp.", "au.", "us-gov.", "global."} {
 		id = strings.TrimPrefix(id, prefix)
 	}

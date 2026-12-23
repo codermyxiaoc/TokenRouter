@@ -90,6 +90,11 @@ func resolveBedrockModelRoute(account *Account, requestedModel string) (bedrockM
 		}
 		return route, failure
 	}
+	// 5.6 的完整 Global ID 已指定推理范围，不能再用来源区域拼出不存在的地域 ID。
+	// 开关只控制自动选择；显式全局目标也必须通过同一来源区域校验。
+	if rule.keepExplicitGlobal && !isDefaultAlias && modelID == rule.globalProfile.id {
+		failure.ForceGlobal = true
+	}
 	failure.GlobalAvailable = rule.globalProfile.supports(route.SourceRegion)
 	// 显式裸基础 ID 在已确认支持单区域调用的来源区域保持原样；默认地域预设仍按账号路由。
 	if !failure.ForceGlobal && !isDefaultAlias && modelID == baseID && slices.Contains(rule.inRegionSources, route.SourceRegion) {
@@ -123,6 +128,10 @@ func resolveBedrockModelRoute(account *Account, requestedModel string) (bedrockM
 
 // bedrockBaseModelID 仅识别推理范围前缀，不剥离版本、日期或 ARN 的任何组成部分。
 func bedrockBaseModelID(modelID string) string {
+	// 仅识别已核实的印度推理 ID，不扩大其它任意 in. 开头型号的透传范围。
+	if modelID == "in.anthropic.claude-sonnet-5-6" {
+		return "anthropic.claude-sonnet-5-6"
+	}
 	for _, prefix := range bedrockCrossRegionPrefixes {
 		if strings.HasPrefix(modelID, prefix) {
 			return strings.TrimPrefix(modelID, prefix)
@@ -145,6 +154,7 @@ type bedrockModelRegionRule struct {
 	sourceURL            string
 	geoProfiles          []bedrockInferenceProfile
 	globalProfile        bedrockInferenceProfile
+	keepExplicitGlobal   bool
 	inRegionSources      []string
 	documentedRegions    []string
 	unverifiedGeoRegions []string
@@ -190,6 +200,28 @@ var bedrockModelRegionRules = map[string]bedrockModelRegionRule{
 			bedrockProfile("au.anthropic.claude-opus-4-8", bedrockAUSources),
 		},
 		globalProfile:        bedrockProfile("global.anthropic.claude-opus-4-8", bedrockCommercialSources),
+		documentedRegions:    strings.Fields(bedrockCommercialSources + " " + bedrockGovCloudSources),
+		unverifiedGeoRegions: strings.Fields(bedrockGovCloudSources),
+	},
+	// 2026-12-24 核对两张 AWS 5.6 型号卡。GovCloud 未列出精确地域 ID，禁止推断商业区路由。
+	"anthropic.claude-opus-5-6": {
+		sourceURL: "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-anthropic-claude-opus-5-6.html",
+		geoProfiles: []bedrockInferenceProfile{
+			bedrockProfile("us.anthropic.claude-opus-5-6", bedrockUSSources),
+		},
+		globalProfile:        bedrockProfile("global.anthropic.claude-opus-5-6", bedrockCommercialSources),
+		keepExplicitGlobal:   true,
+		documentedRegions:    strings.Fields(bedrockCommercialSources + " " + bedrockGovCloudSources),
+		unverifiedGeoRegions: strings.Fields(bedrockGovCloudSources),
+	},
+	"anthropic.claude-sonnet-5-6": {
+		sourceURL: "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-anthropic-claude-sonnet-5-6.html",
+		geoProfiles: []bedrockInferenceProfile{
+			bedrockProfile("us.anthropic.claude-sonnet-5-6", bedrockUSSources),
+			bedrockProfile("in.anthropic.claude-sonnet-5-6", "ap-south-1 ap-south-2"),
+		},
+		globalProfile:        bedrockProfile("global.anthropic.claude-sonnet-5-6", bedrockCommercialSources),
+		keepExplicitGlobal:   true,
 		documentedRegions:    strings.Fields(bedrockCommercialSources + " " + bedrockGovCloudSources),
 		unverifiedGeoRegions: strings.Fields(bedrockGovCloudSources),
 	},

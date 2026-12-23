@@ -221,6 +221,8 @@ var DefaultBedrockModelMapping = map[string]string{
 	"claude-fable-5":   "anthropic.claude-fable-5",
 	// Claude Opus
 	// 新版模型使用无版本后缀的 Bedrock ID，不能沿用 Opus 4.6 的 -v1。
+	// 5.6 预设只指定基础型号，地域或全局推理由账号所在区域和显式开关决定。
+	"claude-opus-5-6":          "anthropic.claude-opus-5-6",
 	"claude-opus-5":            "us.anthropic.claude-opus-5",
 	"claude-opus-4-8":          "us.anthropic.claude-opus-4-8",
 	"claude-opus-4-7":          "us.anthropic.claude-opus-4-7",
@@ -231,6 +233,7 @@ var DefaultBedrockModelMapping = map[string]string{
 	"claude-opus-4-1":          "us.anthropic.claude-opus-4-1-20250805-v1:0",
 	"claude-opus-4-20250514":   "us.anthropic.claude-opus-4-20250514-v1:0",
 	// Claude Sonnet
+	"claude-sonnet-5-6":          "anthropic.claude-sonnet-5-6",
 	"claude-sonnet-5":            "us.anthropic.claude-sonnet-5",
 	"claude-sonnet-4-6-thinking": "us.anthropic.claude-sonnet-4-6",
 	"claude-sonnet-4-6":          "us.anthropic.claude-sonnet-4-6",

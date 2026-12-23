@@ -338,6 +338,24 @@ func TestMarshalSchedulerCacheAccountKeepsEncodingJSONWireFormat(t *testing.T) {
 	}
 }
 
+// 缓存投影中的 Bedrock 选路和真实请求一致，敏感签名密钥不进入投影。
+func TestBuildSchedulerMetadataAccount_BedrockClaude56Region(t *testing.T) {
+	for _, global := range []string{"false", "true"} {
+		a := service.Account{Platform: service.PlatformAnthropic, Type: service.AccountTypeBedrock, Credentials: map[string]any{
+			"aws_region": "eu-west-1", "aws_force_global": global, "aws_secret_access_key": "test-secret",
+		}}
+		metadata := buildSchedulerMetadataAccount(a)
+		require.Equal(t, "eu-west-1", metadata.Credentials["aws_region"])
+		require.Equal(t, global, metadata.Credentials["aws_force_global"])
+		require.NotContains(t, metadata.Credentials, "aws_secret_access_key")
+		model, ok := service.ResolveBedrockModelID(&metadata, "claude-sonnet-5-6")
+		require.Equal(t, global == "true", ok)
+		if ok {
+			require.Equal(t, "global.anthropic.claude-sonnet-5-6", model)
+		}
+	}
+}
+
 func TestBuildSchedulerMetadataAccount_KeepsOpenAIAPIKeyProtocolFields(t *testing.T) {
 	account := service.Account{
 		ID:       42,

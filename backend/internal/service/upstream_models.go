@@ -184,7 +184,11 @@ func (s *AccountTestService) fetchUpstreamModelsWithRequest(req *http.Request, a
 		extractModels = extractGrokUpstreamModelIDs
 	} else if catalog != nil {
 		extractModels = func(body []byte) ([]string, error) {
-			return extractUpstreamModelIDsWithSelector(body, catalog.collectInputModalities)
+			collect := catalog.collectInputModalities
+			if account.IsOpenAIOAuthLike() {
+				collect = catalog.collectCodexMetadata
+			}
+			return extractUpstreamModelIDsWithSelector(body, collect)
 		}
 	}
 	models, err := extractModels(body)
@@ -712,15 +716,18 @@ func buildGeminiModelsURL(base string) string {
 }
 
 type upstreamModelEntry struct {
-	ID              string          `json:"id"`
-	Slug            string          `json:"slug"`
-	Model           string          `json:"model"`
-	ModelID         string          `json:"modelId"`
-	ModelIDSnake    string          `json:"model_id"`
-	Name            string          `json:"name"`
-	Meta            json.RawMessage `json:"_meta"`
-	InputModalities json.RawMessage `json:"input_modalities"`
-	Modalities      json.RawMessage `json:"modalities"`
+	ID               string          `json:"id"`
+	Slug             string          `json:"slug"`
+	Model            string          `json:"model"`
+	ModelID          string          `json:"modelId"`
+	ModelIDSnake     string          `json:"model_id"`
+	Name             string          `json:"name"`
+	Meta             json.RawMessage `json:"_meta"`
+	InputModalities  json.RawMessage `json:"input_modalities"`
+	Modalities       json.RawMessage `json:"modalities"`
+	DisplayName      json.RawMessage `json:"display_name"`
+	ContextWindow    json.RawMessage `json:"context_window"`
+	MaxContextWindow json.RawMessage `json:"max_context_window"`
 }
 
 // 可选模态字段不影响旧版型号解析。只保留标准模态名，不落库其它上游字段。

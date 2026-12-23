@@ -56,6 +56,8 @@ type anthropicCompatStreamFailure struct {
 	err     error
 	errType string
 	message string
+	// 心跳后的请求错误保留原状态码，转发途中发生的流错误仍按 502 记录。
+	intendedStatus int
 }
 
 // newAnthropicCompatStream 启动上游行泵；调用方 defer stop()。
@@ -341,7 +343,11 @@ func writeAnthropicCompatResponsesStreamFailure(c *gin.Context, state *apicompat
 }
 
 func commitAnthropicCompatStreamFailure(c *gin.Context, failure *anthropicCompatStreamFailure, frame string) {
-	MarkOpsStreamError(c, failure.errType, failure.message, http.StatusBadGateway)
+	status := failure.intendedStatus
+	if status == 0 {
+		status = http.StatusBadGateway
+	}
+	MarkOpsStreamError(c, failure.errType, failure.message, status)
 	MarkResponseCommitted(c)
 	if _, err := io.WriteString(c.Writer, frame); err != nil {
 		return

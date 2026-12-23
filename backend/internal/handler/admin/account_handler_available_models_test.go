@@ -567,3 +567,28 @@ func TestAccountHandlerSyncUpstreamModelsPreview_ConfigErrorReturnsBadRequest(t 
 	require.Equal(t, http.StatusBadRequest, rec.Code)
 	require.Contains(t, rec.Body.String(), "required")
 }
+
+// 管理员测试列表应补入明确允许的图片别名，不能加入私有目标或通配符。
+func TestAccountHandlerGetAvailableModels_CodexImageAliases(t *testing.T) {
+	admin := &availableModelsAdminService{stubAdminService: newStubAdminService(), account: service.Account{
+		ID: 49, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth, Status: service.StatusActive,
+		Credentials: map[string]any{"model_mapping": map[string]any{"draw": "gpt-image-2", "wild-*": "gpt-image-1", "gpt-image-1.5": "gpt-6.3-astra"}},
+	}}
+	rec := httptest.NewRecorder()
+	setupAvailableModelsRouter(admin).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/admin/accounts/49/models", nil))
+	require.Equal(t, 200, rec.Code)
+	var resp struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	var ids []string
+	for _, m := range resp.Data {
+		ids = append(ids, m.ID)
+	}
+	require.Contains(t, ids, "draw")
+	require.NotContains(t, ids, "gpt-image-2")
+	require.NotContains(t, ids, "gpt-image-1.5")
+	require.NotContains(t, ids, "wild-*")
+}

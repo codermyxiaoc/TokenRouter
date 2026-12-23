@@ -2839,7 +2839,8 @@ func (h *AccountHandler) GetAvailableModels(c *gin.Context) {
 		}
 		requestModels = service.FilterRetiredOpenAIModelIDs([]service.Account{*account}, requestModels)
 
-		// 返回当前账号显式允许请求的模型列表
+		// 只补充账号可用的图片别名和已同步的公开窗口，API Key 账号保持原目录。
+		requestModels, catalog := service.OpenAIAccountTestCatalog(c.Request.Context(), account, requestModels)
 		models := make([]openai.Model, 0, len(requestModels))
 		for _, requestedModel := range requestModels {
 			var found bool
@@ -2858,6 +2859,14 @@ func (h *AccountHandler) GetAvailableModels(c *gin.Context) {
 					DisplayName: requestedModel,
 				})
 			}
+		}
+		for i := range models {
+			info := catalog[models[i].ID]
+			if info.DisplayName != "" {
+				models[i].DisplayName = info.DisplayName
+			}
+			models[i].ContextWindow = info.ContextWindow
+			models[i].MaxContextWindow = info.MaxContextWindow
 		}
 		response.Success(c, models)
 		return

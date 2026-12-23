@@ -18,6 +18,8 @@ func TestClaude56ModelID(t *testing.T) {
 		"global.anthropic.claude-opus-5-6":   "claude-opus-5-6",
 		"global.anthropic.claude-sonnet-5-6": "claude-sonnet-5-6",
 		"us.anthropic.claude-opus-5-6":       "claude-opus-5-6",
+		"in.anthropic.claude-sonnet-5-6":     "claude-sonnet-5-6",
+		"in.anthropic.claude-opus-5-6":       "",
 		"us-gov.anthropic.claude-sonnet-5-6": "claude-sonnet-5-6",
 		"claude-opus-5-5":                    "",
 		"claude-sonnet-5-6-preview":          "",

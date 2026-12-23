@@ -14,6 +14,9 @@ type Model struct {
 	OwnedBy     string `json:"owned_by"`
 	Type        string `json:"type"`
 	DisplayName string `json:"display_name"`
+	// 上下文窗口来自已同步的 Codex 清单，未声明的字段不返回。
+	ContextWindow    int64 `json:"context_window,omitempty"`
+	MaxContextWindow int64 `json:"max_context_window,omitempty"`
 }
 
 // DefaultModels 是默认 OpenAI 模型列表。

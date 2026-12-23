@@ -2111,16 +2111,33 @@ func TestGetModelPricing_KimiK3SeriesFallbackRates(t *testing.T) {
 	require.ErrorIs(t, err, ErrModelPricingUnavailable)
 }
 
-// 仅使用已发布价目覆盖确切版本，不能把自定义公开型号或免费版本套用标准价。
+// 两段和三段数字版本复用正式价，不能把自定义公开型号或免费版本套用标准价。
 func TestGetModelPricing_JevPublishedFallbackRates(t *testing.T) {
 	svc := newTestBillingService()
-	for _, model := range []string{"jev-latest", "jev-1.16.0", "jev-1.14.0", "jev-1.13.0", "jev-preview"} {
+	for _, model := range []string{"jev-latest", "jev-1.13", "jev-1.14", "jev-1.16", "jev-1.16.0", "jev-1.14.0", "jev-1.13.0", "jev-2.1.3", "jev-preview"} {
 		cost, err := svc.CalculateCost(model, UsageTokens{InputTokens: 1000000, OutputTokens: 100}, 1)
 		require.NoError(t, err, model)
 		require.InDelta(t, 0.042, cost.TotalCost, 1e-12, model)
+		require.Zero(t, cost.OutputCost, model)
 	}
-	require.Nil(t, svc.getFallbackPricing("jev-unpublished"))
+	for _, model := range []string{"jev-unpublished", "jev-1.14-free", "jev-1.14-custom", "jev-1.16.0-beta", "jev-1", "jev-1..2", "private/jev-1.14"} {
+		require.Nil(t, svc.getFallbackPricing(model), model)
+	}
 	require.Equal(t, &ModelPricing{}, svc.getFallbackPricing("jev-1.13-free"))
+}
+
+// 已配置的精确价格（包括零价）始终覆盖兜底，不能用带补丁号的价格代替另一公开型号。
+func TestGetModelPricing_JevConfiguredRatesTakePriority(t *testing.T) {
+	catalog := newStubPricingServiceFromJSON(t, `{
+		"jev-1.14.0":{"input_cost_per_token":0.000003,"output_cost_per_token":0.000001},
+		"jev-1.16":{"input_cost_per_token":0,"output_cost_per_token":0}
+	}`)
+	svc := NewBillingService(&config.Config{}, catalog)
+	for id, want := range map[string]float64{"jev-1.14": 0.042, "jev-1.14.0": 4, "jev-1.16": 0} {
+		cost, err := svc.CalculateCost(id, UsageTokens{InputTokens: 1000000, OutputTokens: 1000000}, 1)
+		require.NoError(t, err, id)
+		require.InDelta(t, want, cost.TotalCost, 1e-12, id)
+	}
 }
 
 // 两个系列沿用各自 5.5 的基础与缓存价格。

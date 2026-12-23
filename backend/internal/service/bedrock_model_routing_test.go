@@ -17,6 +17,18 @@ func TestResolveBedrockModelRoute_RegionMatrix(t *testing.T) {
 		failure                   bedrockRoutingFailure
 		globalHint                bool
 	}{
+		{name: "5.6 Opus 北美默认地域", model: "claude-opus-5-6", region: "us-east-1", want: "us.anthropic.claude-opus-5-6"},
+		{name: "5.6 Sonnet 加拿大地域", model: "claude-sonnet-5-6", region: "ca-west-1", want: "us.anthropic.claude-sonnet-5-6"},
+		{name: "5.6 Sonnet 印度地域", model: "claude-sonnet-5-6", region: "ap-south-1", want: "in.anthropic.claude-sonnet-5-6"},
+		{name: "5.6 Opus 不借用印度地域", model: "claude-opus-5-6", region: "ap-south-2", failure: bedrockRoutingUnsupportedRegion, globalHint: true},
+		{name: "5.6 欧洲默认不开全局", model: "claude-sonnet-5-6", region: "eu-west-1", failure: bedrockRoutingUnsupportedRegion, globalHint: true},
+		{name: "5.6 东京开启全局", model: "claude-opus-5-6", region: "ap-northeast-1", global: true, want: "global.anthropic.claude-opus-5-6"},
+		{name: "5.6 欧洲开启全局", model: "claude-sonnet-5-6", region: "eu-west-1", global: true, want: "global.anthropic.claude-sonnet-5-6"},
+		{name: "5.6 显式全局在美国不降为地域", model: "global.anthropic.claude-opus-5-6", region: "us-east-2", want: "global.anthropic.claude-opus-5-6"},
+		{name: "5.6 显式全局在欧洲不拼接地域", model: "global.anthropic.claude-sonnet-5-6", region: "eu-central-1", want: "global.anthropic.claude-sonnet-5-6"},
+		{name: "5.6 GovCloud 不能使用全局", model: "global.anthropic.claude-sonnet-5-6", region: "us-gov-west-1", failure: bedrockRoutingUnsupportedRegion},
+		{name: "5.6 GovCloud 不猜测地域", model: "claude-opus-5-6", region: "us-gov-east-1", failure: bedrockRoutingUnverifiedRegion},
+		{name: "5.6 未知区域不可自动全球", model: "claude-opus-5-6", region: "ap-unknown-7", global: true, failure: bedrockRoutingUnverifiedRegion},
 		{name: "大阪 Opus 4.7", model: "claude-opus-4-7", region: "ap-northeast-3", want: "jp.anthropic.claude-opus-4-7"},
 		{name: "墨尔本 Opus 4.8", model: "claude-opus-4-8", region: "ap-southeast-4", want: "au.anthropic.claude-opus-4-8"},
 		{name: "东京 Sonnet 5 不支持地域", model: "claude-sonnet-5", region: "ap-northeast-1", failure: bedrockRoutingUnsupportedRegion, globalHint: true},
@@ -115,6 +127,28 @@ func TestResolveBedrockModelRoute_OpaqueIDsAndAccountMapping(t *testing.T) {
 	require.Equal(t, defaultBedrockRegion, route.SourceRegion)
 	_, err = resolveBedrockModelRoute(nil, "claude-opus-5")
 	require.Error(t, err)
+}
+
+// 只有明确的 Global 目标或主动开启开关才能在未提供地域推理的账号上选择全球档。
+func TestBedrockClaude56MappedGlobalTarget(t *testing.T) {
+	for _, model := range []string{"claude-opus-5-6", "claude-sonnet-5-6"} {
+		account := &Account{Credentials: map[string]any{
+			"aws_region":    "eu-west-1",
+			"model_mapping": map[string]any{"custom": "global.anthropic." + model, "regional": "anthropic." + model, "another-model": "claude-opus-4-7"},
+		}}
+		target, ok := ResolveBedrockModelID(account, "custom")
+		require.True(t, ok)
+		require.Equal(t, "global.anthropic."+model, target)
+		_, ok = ResolveBedrockModelID(account, "regional")
+		require.False(t, ok)
+		target, ok = ResolveBedrockModelID(account, "another-model")
+		require.True(t, ok)
+		require.Equal(t, "eu.anthropic.claude-opus-4-7", target)
+		account.Credentials["aws_force_global"] = "true"
+		target, ok = ResolveBedrockModelID(account, "regional")
+		require.True(t, ok)
+		require.Equal(t, "global.anthropic."+model, target)
+	}
 }
 
 // 默认模型新增时必须显式补充区域规则或未核实状态，不能悄悄退回字符串前缀推断。

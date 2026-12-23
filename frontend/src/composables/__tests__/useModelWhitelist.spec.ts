@@ -21,13 +21,15 @@ describe('useModelWhitelist', () => {
   it.each([
     ['claude-opus-5-6', 'Opus 5.6'],
     ['claude-sonnet-5-6', 'Sonnet 5.6']
-  ])('原生 Anthropic 新增 %s，不扩展未验证的 Bedrock 地域映射', (model, label) => {
+  ])('原生 Anthropic 和 Bedrock 预设支持 %s，默认不强制 Global', (model, label) => {
     const models = getModelsByPlatform('anthropic')
     expect(buildModelMappingObject('whitelist', models, [])?.[model]).toBe(model)
     expect(getPresetMappingsByPlatform('anthropic')).toContainEqual(
       expect.objectContaining({ label, from: model, to: model })
     )
-    expect(getPresetMappingsByPlatform('bedrock').some(mapping => mapping.from === model)).toBe(false)
+    expect(getPresetMappingsByPlatform('bedrock')).toContainEqual(
+      expect.objectContaining({ label, from: model, to: 'anthropic.' + model })
+    )
   })
 
   it('智谱、Kimi 与 MiniMax 保留公开型号对应的拼写和高速档', () => {

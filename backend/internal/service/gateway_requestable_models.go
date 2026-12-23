@@ -27,6 +27,18 @@ type RequestableModelsResult struct {
 // ResolveRequestableModels 统一解析模型列表中的 R -> C -> U 链路。
 // 只有至少一个平台匹配账号能够处理的客户端模型才会出现在结果中。
 func (s *GatewayService) ResolveRequestableModels(ctx context.Context, groupID *int64, platform string) RequestableModelsResult {
+	return s.resolveGatewayCatalog(ctx, groupID, platform, nil, nil)
+}
+
+// ResolveOpenAIModelCatalog 复用可请求模型路径，在同一次账号读取中附加 Codex 能力。
+func (s *GatewayService) ResolveOpenAIModelCatalog(ctx context.Context, group *Group, catalog CodexModelCatalog) RequestableModelsResult {
+	if group == nil || group.Platform != PlatformOpenAI {
+		return RequestableModelsResult{Restricted: true}
+	}
+	return s.resolveGatewayCatalog(ctx, &group.ID, PlatformOpenAI, group, catalog)
+}
+
+func (s *GatewayService) resolveGatewayCatalog(ctx context.Context, groupID *int64, platform string, group *Group, catalog CodexModelCatalog) RequestableModelsResult {
 	if s == nil || s.accountRepo == nil {
 		return RequestableModelsResult{}
 	}
@@ -39,10 +51,21 @@ func (s *GatewayService) ResolveRequestableModels(ctx context.Context, groupID *
 			"platform", platform,
 			"error", err)
 		fallback := requestableModelsFallback(baseModels, platform)
+		if group != nil {
+			// 账号加载失败时不能用平台默认清单承诺生图能力。
+			visible := fallback.Models[:0]
+			for _, model := range fallback.Models {
+				if !IsGPTImageGenerationModel(model.ID) && !planPreviewImageModelDenied(group, model.ID) {
+					visible = append(visible, model)
+				}
+			}
+			fallback.Models = visible
+		}
 		fallback.HadExplicitAccountModels = len(baseModels) > 0
 		return fallback
 	}
-	return s.resolveRequestableModelsWithAccounts(ctx, groupID, platform, baseModels, accounts)
+	result, _ := s.resolveRequestableModelsFromSnapshot(ctx, groupID, platform, baseModels, accounts, group, catalog.observer())
+	return result
 }
 
 // resolveRequestableModelsWithAccounts 使用已预取账号解析模型，供模型广场避免逐分组重复查询。
@@ -415,7 +438,7 @@ func (s *GatewayService) resolveRequestableModelWithObserver(
 		}
 		for _, upstreamModel := range s.resolveAccountUpstreamModelsForListing(ctx, account, channelMappedModel) {
 			// 同一别名可能在其他账号映射为文本模型，仅排除当前不可用的图片路径。
-			if planPreviewImageModelDenied(previewGroup, upstreamModel) {
+			if planPreviewImageModelDenied(previewGroup, upstreamModel) || codexImageTargetMismatch(account, requestedModel, upstreamModel) {
 				continue
 			}
 			// 渠道和账号映射均完成后过滤，不按客户端别名误伤有效替代型号。

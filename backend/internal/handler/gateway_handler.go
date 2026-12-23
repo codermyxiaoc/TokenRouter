@@ -1173,7 +1173,9 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 func (h *GatewayHandler) Models(c *gin.Context) {
 	apiKey, _ := middleware2.GetAPIKeyFromContext(c)
 	if apiKey != nil && (apiKey.IsComposite || apiKey.SmartRouting) {
-		writeCompositeModelsList(c, h.compositeRequestableModels(c, apiKey, ""))
+		catalog := make(service.CodexModelCatalog)
+		ids := h.compositeModelCatalog(c, apiKey, "", false, catalog)
+		writeCompositeModelsList(c, ids, catalog)
 		return
 	}
 
@@ -1192,6 +1194,19 @@ func (h *GatewayHandler) Models(c *gin.Context) {
 	ctx := c.Request.Context()
 	if apiKey != nil && apiKey.Group != nil {
 		ctx = context.WithValue(ctx, ctxkey.Group, apiKey.Group)
+	}
+	// OpenAI 目录沿用既有账号和渠道授权，元数据仅从本次可达的最终目标读取。
+	if platform == service.PlatformOpenAI && apiKey != nil && apiKey.Group != nil && apiKey.Group.Platform == platform {
+		catalog := make(service.CodexModelCatalog)
+		resolution := h.gatewayService.ResolveOpenAIModelCatalog(ctx, apiKey.Group, catalog)
+		models := service.RequestableModelIDs(resolution.Models)
+		custom := apiKey.Group.CustomModelsListEnabled()
+		if custom {
+			models = filterModelsByCustomList(models, nil, apiKey.Group.ModelsListConfig.Models)
+		}
+		models = service.ProjectGatewayKeyModels(models, apiKey.ModelMapping, platform)
+		writeOpenAIModelCatalog(c, models, apiKey, catalog, resolution.HadExplicitAccountModels && !custom)
+		return
 	}
 	resolution := h.gatewayService.ResolveRequestableModels(ctx, groupID, platform)
 	availableModels := service.RequestableModelIDs(resolution.Models)
@@ -1236,6 +1251,11 @@ func (h *GatewayHandler) Models(c *gin.Context) {
 // compositeRequestableModels 按候选顺序聚合模型，只有复合 Key 添加展示前缀。
 // 严格指定订阅时，列表只能包含套餐覆盖的分组，避免将随后必然拒绝的模型暴露给客户端。
 func (h *GatewayHandler) compositeRequestableModels(c *gin.Context, apiKey *service.APIKey, requiredPlatform string, geminiNativeOnly ...bool) []string {
+	return h.compositeModelCatalog(c, apiKey, requiredPlatform, len(geminiNativeOnly) > 0 && geminiNativeOnly[0], nil)
+}
+
+// 合并时只为已授权分组的可见 ID 附加能力，前缀与一跳别名遵循原先的列表规则。
+func (h *GatewayHandler) compositeModelCatalog(c *gin.Context, apiKey *service.APIKey, requiredPlatform string, geminiNativeOnly bool, catalog service.CodexModelCatalog) []string {
 	if h == nil || h.gatewayService == nil || c == nil || c.Request == nil || apiKey == nil {
 		return nil
 	}
@@ -1253,13 +1273,20 @@ func (h *GatewayHandler) compositeRequestableModels(c *gin.Context, apiKey *serv
 		}
 		groupID := group.ID
 		var available []string
+		var groupCatalog service.CodexModelCatalog
+		if group.Platform == service.PlatformOpenAI && catalog != nil {
+			groupCatalog = make(service.CodexModelCatalog)
+		}
 		if apiKey.SmartRouting {
 			// 智能 Key 的列表和选组共用有限目录，避免价卡或任意透传生成虚假候选。
 			var err error
-			available, err = service.NewSmartRoutingService(h.gatewayService, h.openAIGatewayService).ResolveSmartRoutingModels(ctx, group)
+			available, err = service.NewSmartRoutingService(h.gatewayService, h.openAIGatewayService).ResolveSmartRoutingCatalog(ctx, group, groupCatalog)
 			if err != nil {
 				continue
 			}
+		} else if groupCatalog != nil {
+			resolution := h.gatewayService.ResolveOpenAIModelCatalog(context.WithValue(ctx, ctxkey.Group, group), group, groupCatalog)
+			available = service.RequestableModelIDs(resolution.Models)
 		} else {
 			resolution := h.gatewayService.ResolveRequestableModels(context.WithValue(ctx, ctxkey.Group, group), &groupID, group.Platform)
 			available = service.RequestableModelIDs(resolution.Models)
@@ -1268,7 +1295,7 @@ func (h *GatewayHandler) compositeRequestableModels(c *gin.Context, apiKey *serv
 			available = filterModelsByCustomList(available, nil, group.ModelsListConfig.Models)
 		}
 		// Gemini 目录只展示真实可转为 Gemini 的最终目标，账号或渠道别名仍可保留。
-		if (requiredPlatform == service.PlatformGemini || len(geminiNativeOnly) > 0 && geminiNativeOnly[0]) && group.Platform == service.PlatformAntigravity {
+		if (requiredPlatform == service.PlatformGemini || geminiNativeOnly) && group.Platform == service.PlatformAntigravity {
 			available = h.gatewayService.FilterAntigravityGeminiModels(ctx, &groupID, available)
 		}
 		available = service.ProjectGatewayKeyModels(available, apiKey.ModelMapping, group.Platform)
@@ -1277,6 +1304,9 @@ func (h *GatewayHandler) compositeRequestableModels(c *gin.Context, apiKey *serv
 			// 智能路由公开原始模型并按候选顺序去重，复合 Key 继续保留前缀。
 			if apiKey.IsComposite {
 				prefixed = binding.Prefix + "/" + model
+			}
+			if catalog != nil {
+				catalog.Merge(prefixed, groupCatalog.ForKey(apiKey, model))
 			}
 			if _, exists := seen[prefixed]; exists {
 				continue
@@ -1313,13 +1343,15 @@ func compositeGroupAvailableToUser(apiKey *service.APIKey, preferredSubscription
 }
 
 // writeCompositeModelsList 返回同时兼容 OpenAI 与 Anthropic 常用字段的模型列表。
-func writeCompositeModelsList(c *gin.Context, modelIDs []string) {
+func writeCompositeModelsList(c *gin.Context, modelIDs []string, catalog service.CodexModelCatalog) {
 	models := make([]gin.H, 0, len(modelIDs))
 	for _, modelID := range modelIDs {
-		models = append(models, gin.H{
+		entry := gin.H{
 			"id": modelID, "object": "model", "type": "model", "created": 1704067200,
 			"created_at": "2024-01-01T00:00:00Z", "owned_by": "token-router", "display_name": modelID,
-		})
+		}
+		applyCodexCatalogInfo(entry, catalog[modelID])
+		models = append(models, entry)
 	}
 	writeGatewayModelsResponse(c, models)
 }
@@ -1432,25 +1464,45 @@ func writeDefaultModelsList(c *gin.Context, platform string, modelIDs []string) 
 }
 
 func writeOpenAIModelsList(c *gin.Context, modelIDs []string) {
+	writeOpenAIModelCatalog(c, modelIDs, nil, nil, false)
+}
+
+// 展示字段实行白名单，绝不把原始清单、内部指令或账号信息返回调用方。
+// @project-doc docs/interfaces/model_catalog_and_marketplace.md#codex_catalog_metadata
+func applyCodexCatalogInfo(entry gin.H, info service.CodexModelInfo) {
+	if info.DisplayName != "" {
+		entry["display_name"] = info.DisplayName
+	}
+	if info.ContextWindow > 0 {
+		entry["context_window"] = info.ContextWindow
+	}
+	if info.MaxContextWindow > 0 {
+		entry["max_context_window"] = info.MaxContextWindow
+	}
+	if info.Image {
+		entry["output_modalities"] = []string{"image"}
+	}
+}
+
+// 显式映射账号沿用原有 created_at 结构；默认与自定义列表沿用 OpenAI 字段。
+func writeOpenAIModelCatalog(c *gin.Context, modelIDs []string, key *service.APIKey, catalog service.CodexModelCatalog, legacy bool) {
 	defaultsByID := make(map[string]openai.Model, len(openai.DefaultModels))
 	for _, model := range openai.DefaultModels {
 		defaultsByID[model.ID] = model
 	}
-
-	models := make([]openai.Model, 0, len(modelIDs))
-	for _, modelID := range modelIDs {
-		if model, ok := defaultsByID[modelID]; ok {
-			models = append(models, model)
-			continue
+	models := make([]gin.H, 0, len(modelIDs))
+	for _, id := range modelIDs {
+		entry := gin.H{"id": id, "type": "model", "display_name": id}
+		if legacy {
+			entry["created_at"] = "2024-01-01T00:00:00Z"
+		} else {
+			entry["object"], entry["created"], entry["owned_by"] = "model", 1704067200, "openai"
+			if model, ok := defaultsByID[id]; ok {
+				entry["display_name"], entry["created"], entry["owned_by"] = model.DisplayName, model.Created, model.OwnedBy
+			}
 		}
-		models = append(models, openai.Model{
-			ID:          modelID,
-			Object:      "model",
-			Created:     1704067200,
-			OwnedBy:     "openai",
-			Type:        "model",
-			DisplayName: modelID,
-		})
+		applyCodexCatalogInfo(entry, catalog.ForKey(key, id))
+		models = append(models, entry)
 	}
 	writeGatewayModelsResponse(c, models)
 }
@@ -1625,7 +1677,7 @@ func mergeModelIDs(primary, secondary []string) []string {
 func (h *GatewayHandler) AntigravityModels(c *gin.Context) {
 	apiKey, _ := middleware2.GetAPIKeyFromContext(c)
 	if apiKey != nil && (apiKey.IsComposite || apiKey.SmartRouting) {
-		writeCompositeModelsList(c, h.compositeRequestableModels(c, apiKey, service.PlatformAntigravity))
+		writeCompositeModelsList(c, h.compositeRequestableModels(c, apiKey, service.PlatformAntigravity), nil)
 		return
 	}
 	var groupID *int64

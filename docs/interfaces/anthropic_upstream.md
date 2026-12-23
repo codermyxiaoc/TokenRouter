@@ -63,7 +63,7 @@ Responses 工具参数转换为 Anthropic `input_schema` 时，会把根节点�
 <a id="anthropic_model_policy"></a>
 ## 模型与请求策略
 
-Claude Opus 和 Sonnet 5.6 支持 `low/medium/high/xhigh/max` 五档推理，沿用各自 5.5 的基础价和缓存价。原生请求可省略思考模式或使用 `adaptive`，不能携带 `budget_tokens`、`temperature`、`top_p`、`top_k` 或强制工具选择。Responses 协议桥默认使用 `adaptive/medium`，保留合法历史思考签名。稳定版 computer/browser 工具集移除旧的流式 beta。Bedrock 支持显式供应商模型 ID，不因目录新增型号自动扩大跨区可用范围。
+Claude Opus 和 Sonnet 5.6 支持 `low/medium/high/xhigh/max` 五档推理，沿用各自 5.5 的基础价和缓存价。原生请求可省略思考模式或使用 `adaptive`，不能携带 `budget_tokens`、`temperature`、`top_p`、`top_k` 或强制工具选择。Responses 协议桥默认使用 `adaptive/medium`，保留合法历史思考签名。稳定版 computer/browser 工具集移除旧的流式 beta。Bedrock 的标准别名和显式推理 ID 按[来源区域及账号开关](#bedrock_region_routing)解析。
 
 原生 Messages 和 count_tokens 在选出账号后比较客户端选择的模型与最终目标。Key、渠道或账号映射将模型切换到 Claude Opus、Sonnet 5.6 或 Opus、Sonnet、Haiku 5.5 时，旧式 `thinking.type=enabled` 转为 `adaptive` 并移除 `budget_tokens`，Sonnet 5.5 还将 `disabled` 转为 `between_tools`。多协议账号实际将 Messages 转发至原生 Anthropic 端点时，同样检查最终型号。其余字段继续执行目标模型校验。仅剥离复合 Key 分组前缀、选择智能路由分组或规范化同一模型名时，沿用客户端原参数。Bedrock 继续由其 CC 兼容开关控制转换。每次换账号均按本次目标重新判断。
 
@@ -107,6 +107,10 @@ Claude Code 伪装链路补充中途 output_config 对应 beta；最终过滤后
 Bedrock 的账号模型映射先于区域解析执行。已登记的 Claude 基础模型或完整推理 ID，由统一解析器按该型号自身的精确推理 ID、请求来源区域和 `aws_force_global` 选择最终目标；不能仅凭 `ap-`、`us-` 等区域名拼接前缀，也不能从相邻型号推断支持能力。大阪与墨尔本在支持日本、澳大利亚地域推理的型号上分别使用 `jp.`、`au.`；旧型号仍可能使用有独立来源区域限制的 `apac.`。
 
 未开启强制全局时，默认别名和地域预设只使用当前来源区域已核实的地域推理；显式裸基础 ID 在已确认支持单区域调用的来源区域保留原样。缺少有效目标不会自动切换全球或其它地域。开启后仅选择支持该来源区域的 `global.` ID。HTTP 端点和 SigV4 签名继续使用账号原有 `aws_region`（空值默认 `us-east-1`），不把推理范围当作签名区域。GovCloud 的精确 ID 和来源区域独立核对，不能套用商业区域或推断全局支持。
+
+Claude Opus 5.6、Sonnet 5.6 的 Bedrock 预设保存 `anthropic.claude-opus-5-6` 或 `anthropic.claude-sonnet-5-6`。账号页的“强制使用 Global 跨区域推理”默认关闭。北美支持的来源按地域使用 `us.`，印度的 `ap-south-1` 和 `ap-south-2` 仅为 Sonnet 5.6 使用 `in.`。欧洲等没有适用地域 ID 的来源如需自动选择全球配置，须显式启用该开关。已指定的两款 5.6 完整 `global.` ID 在支持的来源保留原样，开关关闭不会把普通别名自动改到全球。GovCloud 不使用全球推理，也不按商业区域推断地域 ID。调度快照保留账号来源区域和开关，避免预选与转发采用不同地域。
+
+2026-12-24 核对 [AWS Opus 5.6 型号卡](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-anthropic-claude-opus-5-6.html)和 [AWS Sonnet 5.6 型号卡](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-anthropic-claude-sonnet-5-6.html)。使用 Opus 5.6 时，管理员还需核对 AWS 账号的数据保留要求与模型访问资格，网关不自动修改这些设置。
 
 区域规则在 `bedrock_model_routing.go` 集中维护，并逐型号保留来源 URL 和核对日期。已确认不支持、来源区域未收录、文档未给出精确地域 ID 分别保留相应诊断，不将未核实信息表述为官方不支持。未核实组合不自动生成 ID；未知完整供应商 ID、其它平台模型及自定义 ARN 保持显式值透传，由上游验证。解析不会迁移账号数据或兼容历史错误的 `-v1` 写法，也不改变合法版本和日期后缀。
 

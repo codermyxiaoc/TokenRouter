@@ -143,6 +143,8 @@ Gemini 原生及 Messages、Chat、Responses 兼容桥在写前导前检查首�
 
 流式响应有不可逆边界：在调用上游前记录 `ResponseWriter` 已写字节数；如果 attempt 已向客户端写出真实业务输出，就不能再选择账号，否则会把两个上游响应拼接为损坏的单流。旧版 Compact 桥接心跳、Responses 的 `response.created` / `response.in_progress` 前导事件，以及等待终态判定的可重试 `error` 帧不算业务输出，可以留在 attempt 缓冲中为 pre-output failover 保留空间；不可重试错误仍按事件边界及时转发。真实输出开始后，错误只能按当前协议追加允许的流错误事件或结束连接。非流式且尚未写响应时，才可以安全地进入下一次 failover。
 
+Anthropic 兼容桥在等待并发槽位期间可能已经向客户端发送 SSE 心跳。此时若需要向客户端返回最终错误，Chat Completions 写入一个含 `error.type` 和 `error.message` 的 `data` 帧，Responses 写入 `response.failed` 事件。HTTP 状态保持已发送的 200，运维记录保留原本应返回的错误状态码。尚未提交响应时仍按对应 HTTP 状态码返回 JSON。已有业务事件的流继续沿用原响应 ID 和序号，错误回写不会额外触发换号或结算。
+
 Anthropic API Key 透传会检查 HTTP 200 中的 SSE 错误及空流。上游首条有效内容之前的 ping、注释和空行保留换号机会。错误帧按显式状态码或错误类型匹配账号策略，尊重自定义错误码和模型级临时不可调度规则。已向下游提交响应或已收到用量时不重放请求，已观测的用量继续进入原结算流程。
 
 通用 Anthropic 网关的非流式请求已发往上游后，如果客户端断开，`gateway.non_stream_client_disconnect_timeout` 控制继续等待上游返回用量的时间。默认 1,800 秒，可设置为 30 至 3,600 秒，设为 0 关闭。等待期间仍占用对应的用户和账号并发槽，上游响应或超时后释放。原有响应头超时和上游读取限制仍生效。`gateway.nonstream_client_disconnected_billed` 表示结果进入计费流程，`gateway.nonstream_client_disconnected_unbilled` 表示断开后未拿到可结算结果。最终扣账以结算事务为准。

@@ -1402,6 +1402,17 @@ func buildSchedulerMetadataAccount(account service.Account) service.Account {
 		Credentials:             filterSchedulerCredentials(account.Credentials),
 		Extra:                   filterSchedulerExtra(account.Extra),
 	}
+	// Bedrock 预选与实际转发必须使用一致的来源区域和全局开关，不能携带 AWS 签名密钥。
+	if account.IsBedrock() {
+		for _, key := range []string{"aws_region", "aws_force_global"} {
+			if value := account.GetCredential(key); value != "" {
+				if metadata.Credentials == nil {
+					metadata.Credentials = make(map[string]any)
+				}
+				metadata.Credentials[key] = value
+			}
+		}
+	}
 	// 媒体准入先读取调度投影，按实际 JWT 层级优先级保留套餐，不复制凭据。
 	if account.IsGrokOAuth() {
 		tier := xai.SubscriptionTierFromJWT(account.GetCredential("access_token"))

@@ -873,6 +873,7 @@ export interface UpstreamModelMetadata {
   default_reasoning_level?: string
   input_modalities?: string[]
   context_window?: number
+  max_context_window?: number
   max_output_tokens?: number
 }
 

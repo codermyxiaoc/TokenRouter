@@ -237,6 +237,11 @@ func (s *SmartRoutingService) EvaluateSmartRoutingGroup(ctx context.Context, gro
 // ResolveSmartRoutingModels 返回与智能选组相同的有限模型目录，瞬时满载或限流不改变模型身份。
 // 查询或渠道解析失败直接返回错误，调用方不得恢复为默认平台模型列表。
 func (s *SmartRoutingService) ResolveSmartRoutingModels(ctx context.Context, group *Group) ([]string, error) {
+	return s.ResolveSmartRoutingCatalog(ctx, group, nil)
+}
+
+// ResolveSmartRoutingCatalog 按原选组条件收集能力，其他账号的窗口不能扩大当前 Key 的候选集。
+func (s *SmartRoutingService) ResolveSmartRoutingCatalog(ctx context.Context, group *Group, catalog CodexModelCatalog) ([]string, error) {
 	if group == nil || group.ID <= 0 || !group.IsActive() {
 		return []string{}, nil
 	}
@@ -269,6 +274,7 @@ func (s *SmartRoutingService) ResolveSmartRoutingModels(ctx context.Context, gro
 	candidates := mergeRequestableModelCandidates(baseModels, accounts, channel, group.Platform)
 	models := make([]string, 0, len(candidates))
 	var variants []string
+	observe := catalog.observer()
 	for _, listed := range candidates {
 		candidate := listed
 		explicit := false
@@ -305,9 +311,25 @@ func (s *SmartRoutingService) ResolveSmartRoutingModels(ctx context.Context, gro
 				!s.gateway.isRoutingModelSupportedByAccountWithContext(ctx, account, routingModel) {
 				continue
 			}
-			if channel != nil && channel.RestrictModels && billingSource == BillingModelSourceUpstream &&
-				s.gateway.requestableModelRestricted(ctx, &group.ID, resolveAccountUpstreamModel(ctx, account, routingModel)) {
-				continue
+			checkPrice := channel != nil && channel.RestrictModels && billingSource == BillingModelSourceUpstream
+			var target string
+			if checkPrice || group.Platform == PlatformOpenAI {
+				target = resolveAccountUpstreamModel(ctx, account, routingModel)
+				if checkPrice && s.gateway.requestableModelRestricted(ctx, &group.ID, target) {
+					continue
+				}
+			}
+			if group.Platform == PlatformOpenAI {
+				if target == "" || planPreviewImageModelDenied(group, routingModel) || planPreviewImageModelDenied(group, target) ||
+					codexImageTargetMismatch(account, candidate, target) {
+					continue
+				}
+				if observe != nil {
+					// 多条路径必须全部核对，不能只取第一个可用账号的窗口。
+					observe(candidate, account, target)
+					found = true
+					continue
+				}
 			}
 			found = true
 			if len(selected) == 0 {

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -700,7 +701,7 @@ func (s *BillingService) initFallbackPricing() {
 	}
 	s.fallbackPrices["jev-1.13-free"] = &ModelPricing{}
 	// TypeSafe 独立端点仅按输入 Token 计费，保留 Zen 原有 Jev 免费价格。
-	s.fallbackPrices["jev-latest"] = &ModelPricing{InputPricePerToken: 0.042 / 1_000_000}
+	s.fallbackPrices[DefaultTypeSafeModel] = &ModelPricing{InputPricePerToken: 0.042 / 1_000_000}
 
 	// OpenAI GPT-5.6 官方价格（USD/token）。缓存写入为输入价的 1.25 倍。
 	s.fallbackPrices["gpt-5.6-sol"] = &ModelPricing{
@@ -1103,14 +1104,25 @@ func (s *BillingService) initFallbackPricing() {
 	}
 }
 
+// 只识别完整的两段或三段数字版本，免费版、私有别名和带供应商前缀的名称不套用正式版价格。
+var jevReleaseModel = regexp.MustCompile(`^jev-[0-9]+\.[0-9]+(\.[0-9]+)?$`)
+
 // getFallbackPricing 根据模型系列获取回退价格
 func (s *BillingService) getFallbackPricing(model string) *ModelPricing {
-	// 只给上游列明的具体版本应用 Jev 标准价；保留公开自定义模型的缺价告警。
-	switch strings.ToLower(strings.TrimSpace(model)) {
-	case "jev-latest", "jev-1.16.0", "jev-1.14.0", "jev-1.13.0", "jev-preview":
-		return s.fallbackPrices["jev-latest"]
+	modelLower := strings.ToLower(model)
+	// 公开型号的价格兜底不改写模型名，保留 OpenCode Zen 的独立 Jev 1.13 价目。
+	// @project-doc docs/interfaces/aggregator_upstreams.md#provider_protocols
+	if id := strings.TrimSpace(modelLower); strings.HasPrefix(id, "jev-") {
+		switch {
+		case id == "jev-1.13", id == "jev-1.13-free":
+			return s.fallbackPrices[id]
+		case id == DefaultTypeSafeModel, id == "jev-preview", jevReleaseModel.MatchString(id):
+			return s.fallbackPrices[DefaultTypeSafeModel]
+		default:
+			return nil
+		}
 	}
-	modelLower := normalizeAntigravityClaudeTierAlias(strings.ToLower(model))
+	modelLower = normalizeAntigravityClaudeTierAlias(modelLower)
 	// GPT Image 2.6 与 2.5 官方 token 费率相同；动态价格服务不可用时也不能借用旧图片模型价格。
 	if isGPTImage26Model(modelLower) {
 		p := openAIGPTImage25FallbackPricing
@@ -1223,10 +1235,10 @@ func (s *BillingService) getFallbackPricing(model string) *ModelPricing {
 	if strings.Contains(modelLower, "deepseek-v4-pro") {
 		return s.fallbackPrices["deepseek-v4-pro"]
 	}
-	if modelLower == "jev-1.13" || strings.HasSuffix(modelLower, "/jev-1.13") {
+	if strings.HasSuffix(modelLower, "/jev-1.13") {
 		return s.fallbackPrices["jev-1.13"]
 	}
-	if modelLower == "jev-1.13-free" || strings.HasSuffix(modelLower, "/jev-1.13-free") {
+	if strings.HasSuffix(modelLower, "/jev-1.13-free") {
 		return s.fallbackPrices["jev-1.13-free"]
 	}
 	if strings.HasPrefix(modelLower, "deepseek-") {

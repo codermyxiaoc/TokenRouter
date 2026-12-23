@@ -804,8 +804,16 @@ func appendRawJSON(existing json.RawMessage, fragment string) json.RawMessage {
 	return json.RawMessage(string(existing) + fragment)
 }
 
-// writeResponsesError writes an error response in OpenAI Responses API format.
+// 等待心跳后尚无业务事件，从序号零写出唯一的 response.failed 终态。
 func writeResponsesError(c *gin.Context, statusCode int, code, message string) {
+	if gatewaySSEStarted(c) {
+		state := apicompat.NewAnthropicEventToResponsesState()
+		restorer := apicompat.NewResponsesClientToolStreamRestorer(apicompat.ResponsesClientToolMapping{})
+		writeAnthropicCompatResponsesStreamFailure(c, state, restorer, &anthropicCompatStreamFailure{
+			errType: code, message: message, intendedStatus: statusCode,
+		})
+		return
+	}
 	MarkResponseCommitted(c)
 	c.JSON(statusCode, gin.H{
 		"error": gin.H{

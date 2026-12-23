@@ -592,9 +592,14 @@ eventLoop:
 	return resultWithUsage(), nil
 }
 
-// writeGatewayCCError writes an error in OpenAI Chat Completions format for
-// the Anthropic-upstream CC forwarding path.
+// 等待槽位的心跳已经提交 SSE 响应时，客户端只能从 data 帧读取错误。
 func writeGatewayCCError(c *gin.Context, statusCode int, errType, message string) {
+	if gatewaySSEStarted(c) {
+		writeAnthropicCompatCCStreamFailure(c, &anthropicCompatStreamFailure{
+			errType: errType, message: message, intendedStatus: statusCode,
+		})
+		return
+	}
 	MarkResponseCommitted(c)
 	c.JSON(statusCode, gin.H{
 		"error": gin.H{

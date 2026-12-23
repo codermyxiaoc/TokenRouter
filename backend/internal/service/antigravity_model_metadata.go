@@ -16,6 +16,7 @@ type UpstreamModelMetadata struct {
 	DefaultReasoningLevel    string   `json:"default_reasoning_level,omitempty"`
 	InputModalities          []string `json:"input_modalities,omitempty"`
 	ContextWindow            int64    `json:"context_window,omitempty"`
+	MaxContextWindow         int64    `json:"max_context_window,omitempty"`
 	MaxOutputTokens          int64    `json:"max_output_tokens,omitempty"`
 }
 

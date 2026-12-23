@@ -51,15 +51,18 @@ func (r systemOneMarketplaceAccounts) ListModelAvailabilityCandidates(ctx contex
 func TestTypeSafeMarketplacePricesMatchSystemOneForwardAndBilling(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	models := []string{"jev-1.13", "jev-1.14", "gemini-decision-1", "gpt-6-luna-decision"}
+	versions := []string{"jev-1.14", "jev-1.16", "jev-1.16.0"}
 	for _, tc := range []struct {
 		name      string
 		public    []string
 		whitelist []string
 		mapLatest bool
+		fallback  bool
 	}{
-		{"whitelist-only", models, models, false},
-		{"with-legacy-alias", append(append([]string(nil), models...), "jev-latest"), models, true},
-		{"legacy-default", []string{"jev-latest"}, nil, false},
+		{"whitelist-only", models, models, false, false},
+		{"with-legacy-alias", append(append([]string(nil), models...), "jev-latest"), models, true, false},
+		{"legacy-default", []string{"jev-latest"}, nil, false, false},
+		{"numeric-versions-fallback", versions, versions, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			observed := make(chan string, len(tc.public)+1)
@@ -84,10 +87,12 @@ func TestTypeSafeMarketplacePricesMatchSystemOneForwardAndBilling(t *testing.T) 
 			}))
 			t.Cleanup(up.Close)
 			group := service.Group{ID: 31, Name: "决策模型", Platform: service.PlatformTypeSafe, Status: service.StatusActive, Hydrated: true, RateMultiplier: 1, ActiveAccountCount: 1}
-			for i, id := range tc.public {
-				// 每个公开型号有不同的输入和输出测试价；一律套用 jev-latest 价格会使此断言失败。
-				input, output := float64(i+1)*0.00001, float64(i+1)*0.00003
-				group.ModelPricing = append(group.ModelPricing, service.ChannelModelPricing{Models: []string{id}, BillingMode: service.BillingModeToken, InputPrice: &input, OutputPrice: &output})
+			if !tc.fallback {
+				for i, id := range tc.public {
+					// 每个公开型号有不同的输入和输出测试价；一律套用 jev-latest 价格会使此断言失败。
+					input, output := float64(i+1)*0.00001, float64(i+1)*0.00003
+					group.ModelPricing = append(group.ModelPricing, service.ChannelModelPricing{Models: []string{id}, BillingMode: service.BillingModeToken, InputPrice: &input, OutputPrice: &output})
+				}
 			}
 			credential := map[string]any{"api_key": "local-test-key", "base_url": up.URL}
 			if tc.whitelist != nil {
@@ -147,8 +152,14 @@ func TestTypeSafeMarketplacePricesMatchSystemOneForwardAndBilling(t *testing.T) 
 				price, ok := models[model]
 				require.True(t, ok, model)
 				require.Equal(t, "priced", price.PriceStatus)
-				require.InDelta(t, *group.ModelPricing[i].InputPrice, price.InputPricePerToken, 1e-12)
-				require.InDelta(t, *group.ModelPricing[i].OutputPrice, price.OutputPricePerToken, 1e-12)
+				if tc.fallback {
+					// 缺省价格不改变实际出站版本，也不使未配置的型号进入目录。
+					require.InDelta(t, 0.042/1_000_000, price.InputPricePerToken, 1e-15)
+					require.Zero(t, price.OutputPricePerToken)
+				} else {
+					require.InDelta(t, *group.ModelPricing[i].InputPrice, price.InputPricePerToken, 1e-12)
+					require.InDelta(t, *group.ModelPricing[i].OutputPrice, price.OutputPricePerToken, 1e-12)
+				}
 				out := request(model)
 				require.Equal(t, http.StatusOK, out.Code, "%s: %s", model, out.Body.String())
 				require.Len(t, observed, 1)

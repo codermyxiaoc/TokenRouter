@@ -100,6 +100,68 @@ func TestCodexCatalogGroupChannelAndKeyScopes(t *testing.T) {
 	require.Zero(t, catalog["public"].MaxContextWindow)
 }
 
+// 比较普通与智能 Key 的窗口、别名及实际选组。未满足固定条件的账号不能影响合格账号的窗口。
+func TestCodexCatalogIdentityRequirements(t *testing.T) {
+	const model = "gpt-6.3-astra"
+	account := func(id, window int64, privacy bool) Account {
+		a := Account{ID: id, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true,
+			Credentials: map[string]any{"access_token": "fixture", "model_whitelist": []any{model}}}
+		a.Extra = map[string]any{UpstreamModelMetadataExtraKey: UpstreamModelMetadataSnapshot{
+			Source: "upstream", Binding: inputCatalogBinding(&a),
+			Models: map[string]UpstreamModelMetadata{model: {ContextWindow: window, MaxContextWindow: window * 2}},
+		}}
+		if privacy {
+			a.Extra["privacy_mode"] = PrivacyModeTrainingOff
+		}
+		return a
+	}
+	eligible := account(1, 240000, true)
+	unconfirmed := account(2, 64000, false)
+	unconfirmed.Credentials["model_mapping"] = map[string]any{"other-alias": model}
+	apiKey := Account{ID: 3, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Status: StatusActive, Schedulable: true,
+		Credentials: map[string]any{"model_whitelist": []any{model}, "model_mapping": map[string]any{"other-alias": model}}}
+	paused := account(4, 128000, true)
+	paused.Schedulable = false
+	for _, tc := range []struct {
+		name                        string
+		accounts                    []Account
+		privacy, oauth, schedulable bool
+		window                      int64
+	}{
+		{"仅未确认隐私账号", []Account{unconfirmed}, true, false, false, 0},
+		{"混合隐私设置", []Account{unconfirmed, eligible}, true, false, true, 240000},
+		{"仅接受OAuth", []Account{apiKey, eligible}, false, true, true, 240000},
+		{"仅有不合格的APIKey", []Account{apiKey}, false, true, false, 0},
+		{"临时停调保留已声明能力", []Account{paused}, true, true, false, 128000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			group := &Group{ID: 42, Platform: PlatformOpenAI, Status: StatusActive, RequirePrivacySet: tc.privacy, RequireOAuthOnly: tc.oauth}
+			byGroup := map[int64][]Account{group.ID: tc.accounts}
+			ordinary := &GatewayService{accountRepo: &modelsListAccountRepoStub{byGroup: byGroup}}
+			ordinaryMeta := make(CodexModelCatalog)
+			ordinaryIDs := RequestableModelIDs(ordinary.ResolveOpenAIModelCatalog(t.Context(), group, ordinaryMeta).Models)
+			smart := NewSmartRoutingService(&GatewayService{accountRepo: &smartRoutingAccountRepo{accounts: byGroup}}, nil)
+			smartMeta := make(CodexModelCatalog)
+			smartIDs, err := smart.ResolveSmartRoutingCatalog(t.Context(), group, smartMeta)
+			require.NoError(t, err)
+			require.ElementsMatch(t, ordinaryIDs, smartIDs)
+			require.Equal(t, ordinaryMeta, smartMeta)
+			require.NotContains(t, smartIDs, "other-alias")
+			if tc.window == 0 {
+				require.Empty(t, smartIDs)
+			} else {
+				require.Contains(t, smartIDs, model)
+			}
+			require.Equal(t, tc.window, smartMeta[model].ContextWindow)
+			require.Equal(t, tc.window*2, smartMeta[model].MaxContextWindow)
+			availability, err := smart.EvaluateSmartRoutingGroup(t.Context(), group, model, "/v1/responses")
+			require.NoError(t, err)
+			require.True(t, availability.HasModel)
+			require.Equal(t, tc.schedulable, availability.Schedulable)
+		})
+	}
+}
+
 // 未限制的 OAuth 账号从本地可用清单补图，关闭分组生图或限制白名单后不能补回。
 // API Key 列表不得沿用同组历史 OAuth 元数据。
 func TestCodexCatalogImageConditions(t *testing.T) {

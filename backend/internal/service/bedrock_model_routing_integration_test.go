@@ -144,6 +144,54 @@ func TestBedrockRegionRouting_InvalidRouteStopsBeforeUpstream(t *testing.T) {
 	}
 }
 
+// 区域本身支持两款模型时，目录、粘性选号及正式转发仍须执行账号白名单。
+func TestBedrockRegionRouting_WhitelistAtEveryStage(t *testing.T) {
+	const allowed, denied = "claude-sonnet-5-6", "claude-opus-5-6"
+	groupID := int64(5220)
+	restricted := newBedrockRoutingTestAccount(1, "us-east-1", false)
+	restricted.Credentials["model_whitelist"] = []any{allowed}
+	restricted.Credentials["model_mapping"] = map[string]any{"write": allowed, "analyze": denied}
+	restricted.GroupIDs = []int64{groupID}
+	restricted.AccountGroups = []AccountGroup{{AccountID: restricted.ID, GroupID: groupID}}
+	catalog := &GatewayService{accountRepo: &modelsListAccountRepoStub{byGroup: map[int64][]Account{groupID: {restricted}}}}
+	models := catalog.ResolveRequestableModels(t.Context(), &groupID, PlatformAnthropic)
+	require.ElementsMatch(t, []string{allowed, "write"}, RequestableModelIDs(models.Models))
+
+	// 已绑定账号不再允许目标时，应选择同组仍允许该型号的账号。
+	other := newBedrockRoutingTestAccount(2, "us-east-1", false)
+	other.Credentials["model_whitelist"] = []any{denied}
+	other.GroupIDs = []int64{groupID}
+	other.AccountGroups = []AccountGroup{{AccountID: other.ID, GroupID: groupID}}
+	repo := &mockAccountRepoForPlatform{accounts: []Account{restricted, other}, accountsByID: map[int64]*Account{1: &restricted, 2: &other}}
+	group := &Group{ID: groupID, Platform: PlatformAnthropic, Status: StatusActive, Hydrated: true}
+	gateway := &GatewayService{accountRepo: repo, groupRepo: &mockGroupRepoForGateway{groups: map[int64]*Group{groupID: group}},
+		cache: &mockGatewayCacheForPlatform{sessionBindings: map[string]int64{"sticky": 1}},
+		cfg:   testConfig(), concurrencyService: NewConcurrencyService(&mockConcurrencyCache{})}
+	selected, err := gateway.SelectAccountWithLoadAwareness(t.Context(), &groupID, "sticky", denied, nil, "", 0)
+	require.NoError(t, err)
+	require.NotNil(t, selected)
+	if selected.ReleaseFunc != nil {
+		defer selected.ReleaseFunc()
+	}
+	require.Equal(t, other.ID, selected.Account.ID)
+
+	// 正式转发入口复查已获取的账号，拒绝时不发请求，也不记录上游故障。
+	upstream := newBedrockRoutingTestUpstream()
+	gateway.httpUpstream = upstream
+	parsed, err := ParseGatewayRequest(NewRequestBodyRef([]byte(`{"model":"analyze","messages":[{"role":"user","content":"hello"}]}`)), PlatformAnthropic)
+	require.NoError(t, err)
+	_, err = gateway.forwardBedrock(t.Context(), newBedrockRoutingTestContext(), &restricted, parsed, time.Now())
+	var failure *bedrockModelRoutingError
+	require.ErrorAs(t, err, &failure)
+	require.Equal(t, bedrockRoutingModelRestricted, failure.Reason)
+	require.NotContains(t, err.Error(), denied)
+	tester := &AccountTestService{httpUpstream: upstream}
+	err = tester.testBedrockAccountConnection(newBedrockRoutingTestContext(), t.Context(), &restricted, denied, "")
+	require.ErrorContains(t, err, "白名单")
+	require.Empty(t, upstream.requests)
+	require.True(t, restricted.Schedulable)
+}
+
 // 地域不支持的粘性账号必须被跳过，账号筛选和错误诊断应使用相同的区域规则。
 func TestBedrockRegionRouting_SchedulerAndDiagnosisAgree(t *testing.T) {
 	groupID := int64(5200)

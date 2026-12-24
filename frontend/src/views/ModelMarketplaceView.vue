@@ -368,6 +368,7 @@ import ModelPricingPanel from '@/components/marketplace/ModelPricingPanel.vue'
 import ModelVideoEndpoints from '@/components/marketplace/ModelVideoEndpoints.vue'
 import VideoPricingRulesSummary from '@/components/marketplace/VideoPricingRulesSummary.vue'
 import { videoPricingRows as buildVideoPricingRows } from '@/components/marketplace/marketplaceVideoPricing'
+import { requestPricingRows } from '@/components/marketplace/marketplaceRequestPricing'
 import { audioPricingRows as buildAudioPricingRows } from '@/components/marketplace/marketplaceAudioPricing'
 import ModelIcon from '@/components/common/ModelIcon.vue'
 import ProviderIcon from '@/components/common/ProviderIcon.vue'
@@ -384,7 +385,7 @@ import type { MarketplaceGroup, MarketplaceModelPricing, MarketplacePricingInter
 import { useAppStore, useAuthStore } from '@/stores'
 
 type VisibleMarketplaceGroup = MarketplaceGroup
-type PricingFilter = 'all' | 'token' | 'image' | 'video' | 'audio' | 'unpriced'
+type PricingFilter = 'all' | 'token' | 'per_request' | 'image' | 'video' | 'audio' | 'unpriced'
 
 interface PricingRow {
   key: string
@@ -460,6 +461,7 @@ const brandSelectOptions = computed(() => [
 const pricingSelectOptions = computed(() => [
   { value: 'all', label: t('marketplace.allTypes') },
   { value: 'token', label: t('marketplace.tokenPricing') },
+  { value: 'per_request', label: t('marketplace.requestPricing') },
   { value: 'image', label: t('marketplace.imagePricing') },
   { value: 'video', label: t('marketplace.videoPricing') },
   { value: 'audio', label: t('marketplace.audioPricing') },
@@ -559,6 +561,9 @@ function hasImagePricing(pricing: MarketplaceModelPricing): boolean {
 function pricingKind(pricing: MarketplaceModelPricing): Exclude<PricingFilter, 'all'> {
   if (pricing.price_status !== 'priced') {
     return 'unpriced'
+  }
+  if (pricing.pricing_mode === 'per_request') {
+    return requestPricingRows(pricing, t, formatPrice).length ? 'per_request' : 'unpriced'
   }
   if (pricing.pricing_mode === 'image' && hasImagePricing(pricing)) {
     return 'image'
@@ -839,6 +844,9 @@ function compactIntervalTokenPricingRows(pricing: MarketplacePricingInterval): P
 
 function compactPricingRows(pricing: MarketplaceModelPricing): PricingRow[] {
   const kind = pricingKind(pricing)
+  if (kind === 'per_request') {
+    return requestPricingRows(pricing, t, formatPrice)
+  }
   if (kind === 'token' && hasContextIntervalPricing(pricing)) {
     return compactContextIntervalRows(pricing)
   }

@@ -3085,9 +3085,14 @@ func (h *AccountHandler) GetAvailableModels(c *gin.Context) {
 		return
 	}
 
-	// Return request models
-	var models []claude.Model
+	// 账号配置会同时列出映射源和白名单项。Bedrock 测试列表只显示能实际投递的候选。
+	models := make([]claude.Model, 0, len(requestModels))
 	for _, requestedModel := range requestModels {
+		if account.IsBedrock() {
+			if _, allowed := service.ResolveBedrockModelID(account, requestedModel); !allowed {
+				continue
+			}
+		}
 		// Try to find display info from default models
 		var found bool
 		for _, dm := range claude.DefaultModels {

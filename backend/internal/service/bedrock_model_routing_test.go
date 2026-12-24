@@ -151,6 +151,36 @@ func TestBedrockClaude56MappedGlobalTarget(t *testing.T) {
 	}
 }
 
+// 一跳映射的目标和账号白名单使用同一名称空间，再由地域规则决定实际推理 ID。
+func TestBedrockWhitelistAfterOneMapping(t *testing.T) {
+	const sonnet = "claude-sonnet-5-6"
+	const opus = "claude-opus-5-6"
+	const global = "global.anthropic.claude-sonnet-5-6"
+	const arn = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/example"
+	account := Account{Platform: PlatformAnthropic, Type: AccountTypeBedrock, Credentials: map[string]any{"aws_region": "us-east-1"}}
+	account.Credentials["model_mapping"] = map[string]any{
+		"public-*": sonnet, sonnet: opus, "world": global, "profile": arn,
+	}
+	account.Credentials["model_whitelist"] = []any{sonnet, global, arn}
+	for from, want := range map[string]string{"public-alias": "us.anthropic.claude-sonnet-5-6", "world": global, "profile": arn} {
+		actual, ok := ResolveBedrockModelID(&account, from)
+		require.True(t, ok, from)
+		require.Equal(t, want, actual)
+	}
+	for _, name := range []string{sonnet, opus, "global.anthropic.claude-opus-5-6", arn + "-other"} {
+		_, ok := ResolveBedrockModelID(&account, name)
+		require.False(t, ok, name)
+	}
+	// 旧自映射配置与显式清空的兼容行为沿用其他账号类型的规则。
+	account.Credentials["model_mapping"] = map[string]any{sonnet: sonnet}
+	delete(account.Credentials, "model_whitelist")
+	_, ok := ResolveBedrockModelID(&account, opus)
+	require.False(t, ok)
+	account.Credentials["model_whitelist"] = []string{}
+	_, ok = ResolveBedrockModelID(&account, opus)
+	require.True(t, ok)
+}
+
 // 默认模型新增时必须显式补充区域规则或未核实状态，不能悄悄退回字符串前缀推断。
 func TestBedrockModelRegionRules_DefaultCatalogAndSourceConsistency(t *testing.T) {
 	t.Parallel()

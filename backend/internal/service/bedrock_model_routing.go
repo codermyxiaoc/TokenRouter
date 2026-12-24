@@ -19,6 +19,7 @@ type bedrockRoutingFailure string
 
 const (
 	bedrockRoutingInvalidModel      bedrockRoutingFailure = "invalid_model"
+	bedrockRoutingModelRestricted   bedrockRoutingFailure = "model_restricted"
 	bedrockRoutingUnsupportedRegion bedrockRoutingFailure = "unsupported_region"
 	bedrockRoutingUnverifiedRegion  bedrockRoutingFailure = "unverified_region"
 )
@@ -50,6 +51,8 @@ func bedrockRoutingDiagnostic(err error) string {
 	switch failure.Reason {
 	case bedrockRoutingInvalidModel:
 		message = fmt.Sprintf("无法解析 Bedrock 模型 %q", failure.ModelID)
+	case bedrockRoutingModelRestricted:
+		message = fmt.Sprintf("Bedrock 账号最终模型白名单未允许 %q", failure.ModelID)
 	case bedrockRoutingUnsupportedRegion:
 		message = fmt.Sprintf("Bedrock 模型 %q 在来源区域 %q 不支持%s", failure.ModelID, failure.SourceRegion, mode)
 	default:
@@ -69,6 +72,10 @@ func resolveBedrockModelRoute(account *Account, requestedModel string) (bedrockM
 		return route, &bedrockModelRoutingError{Reason: bedrockRoutingInvalidModel, ModelID: requestedModel, SourceRegion: route.SourceRegion}
 	}
 	modelID := strings.TrimSpace(account.GetMappedModel(requestedModel))
+	// 白名单约束一次账号映射后的型号。默认别名、地域前缀与 ARN 都必须先通过该检查。
+	if !account.isFinalModelWhitelisted(modelID) {
+		return route, &bedrockModelRoutingError{Reason: bedrockRoutingModelRestricted, ModelID: modelID}
+	}
 	defaultID, isDefaultAlias := domain.DefaultBedrockModelMapping[modelID]
 	if isDefaultAlias {
 		modelID = defaultID

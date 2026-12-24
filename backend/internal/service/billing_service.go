@@ -2355,6 +2355,8 @@ type ImagePriceConfig struct {
 // ModelDisplayPricing 是面向前端展示的模型价格快照。
 // 所有价格都已经应用了分组倍率，直接表示实际扣费单价。
 type ModelDisplayPricing struct {
+	// 按次单价已计入公开分组倍率，指针保留显式零价。
+	PerRequestPrice *float64
 	// 独立展示档位倍率，基础单价仍沿用既有分组及服务层级口径。
 	ReasoningEffortMultipliers map[string]float64
 	PricingMode                string
@@ -2412,6 +2414,8 @@ type ModelDisplayVideoPrice struct {
 
 // ModelDisplayPricingInterval 是按上下文 token 区间展示的模型价格。
 type ModelDisplayPricingInterval struct {
+	// 按次单价已计入公开分组倍率，指针保留显式零价。
+	PerRequestPrice           *float64
 	MinTokens                 int
 	MaxTokens                 *int
 	InputPricePerToken        float64
@@ -2514,9 +2518,9 @@ func displayPricingFromResolved(model string, rateMultiplier float64, imageRateM
 		if resolved.Source != PricingSourceGroup && resolved.Source != PricingSourceChannel {
 			return ModelDisplayPricing{}, false
 		}
-		// MJ 只借助显式图片/按次价投影，不能落入其它图片模型的默认价格。
+		// 显式按次价卡不能回落到内置 Token 价。图片和 MJ 继续按原尺寸价逻辑展示。
 		if resolved.Mode == BillingModePerRequest && !looksLikeImageModel(model) && !IsMidjourneyImageGenerationModel(model) {
-			return ModelDisplayPricing{}, false
+			return buildPerRequestDisplayPricing(resolved, rateMultiplier), true
 		}
 		price1K, price2K, price4K := resolvedImageTierPrices(resolved)
 		price8K := resolvedRequestTierPrice(resolved.RequestTiers, "8K", 0)
@@ -2851,6 +2855,29 @@ func buildTokenIntervalDisplayPricing(intervals []ModelDisplayPricingInterval) M
 		PriceStatus:      "priced",
 		ContextIntervals: intervals,
 	}
+}
+
+// 解析器已应用价卡倍率，这里只叠加普通分组倍率。与结算共用同一组区间及未命中时的默认价。
+// @project-doc docs/interfaces/model_catalog_and_marketplace.md#marketplace_request_pricing
+func buildPerRequestDisplayPricing(resolved *ResolvedPricing, rateMultiplier float64) ModelDisplayPricing {
+	base := resolved.DefaultPerRequestPrice * rateMultiplier
+	display := ModelDisplayPricing{
+		PricingMode:     string(BillingModePerRequest),
+		PriceStatus:     "priced",
+		PerRequestPrice: &base,
+	}
+	for _, tier := range resolved.RequestTiers {
+		if tier.PerRequestPrice == nil {
+			continue
+		}
+		price := *tier.PerRequestPrice * rateMultiplier
+		display.ContextIntervals = append(display.ContextIntervals, ModelDisplayPricingInterval{
+			MinTokens:       tier.MinTokens,
+			MaxTokens:       tier.MaxTokens,
+			PerRequestPrice: &price,
+		})
+	}
+	return display
 }
 
 func buildImageDisplayPricing(price1K, price2K, price4K, price8K float64) ModelDisplayPricing {

@@ -38,6 +38,25 @@ func (s *GatewayService) ResolveOpenAIModelCatalog(ctx context.Context, group *G
 	return s.resolveGatewayCatalog(ctx, &group.ID, PlatformOpenAI, group, catalog)
 }
 
+// 这里只检查分组对账号身份的固定要求。临时冷却、限流和并发占用不改变已配置的模型身份。
+func accountMeetsGroupIdentityRequirements(account *Account, group *Group) bool {
+	return (!group.RequireOAuthOnly || account.IsOAuth()) && (!group.RequirePrivacySet || account.IsPrivacySet())
+}
+
+// 普通、复合和智能 Key 必须在生成候选与合并窗口前使用同一批合格账号。
+func filterOpenAICatalogAccounts(accounts []Account, group *Group) []Account {
+	if group == nil || group.Platform != PlatformOpenAI || (!group.RequirePrivacySet && !group.RequireOAuthOnly) {
+		return accounts
+	}
+	eligible := make([]Account, 0, len(accounts))
+	for i := range accounts {
+		if accountMeetsGroupIdentityRequirements(&accounts[i], group) {
+			eligible = append(eligible, accounts[i])
+		}
+	}
+	return eligible
+}
+
 func (s *GatewayService) resolveGatewayCatalog(ctx context.Context, groupID *int64, platform string, group *Group, catalog CodexModelCatalog) RequestableModelsResult {
 	if s == nil || s.accountRepo == nil {
 		return RequestableModelsResult{}
@@ -86,7 +105,11 @@ func (s *GatewayService) resolveRequestableModelsFromSnapshot(
 	observe func(string, *Account, string),
 ) (RequestableModelsResult, error) {
 	accounts = filterRequestableModelAccounts(accounts, platform)
-	if previewGroup != nil && previewGroup.RequirePrivacySet {
+	if previewGroup != nil && previewGroup.Platform == PlatformOpenAI && (previewGroup.RequirePrivacySet || previewGroup.RequireOAuthOnly) {
+		accounts = filterOpenAICatalogAccounts(accounts, previewGroup)
+		// 分组缓存未按账号资格拆分，改由本次过滤后的快照生成候选，避免其他账号带入别名。
+		baseModels = nil
+	} else if previewGroup != nil && previewGroup.RequirePrivacySet {
 		// 先筛账号再生成候选，未确认隐私的账号不能把自己的别名或默认型号带入套餐。
 		eligible := make([]Account, 0, len(accounts))
 		for i := range accounts {

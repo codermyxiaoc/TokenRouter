@@ -568,6 +568,29 @@ func TestAccountHandlerSyncUpstreamModelsPreview_ConfigErrorReturnsBadRequest(t 
 	require.Contains(t, rec.Body.String(), "required")
 }
 
+// 测试选择器必须过滤掉指向白名单外型号的别名。
+func TestAccountHandlerGetAvailableModels_BedrockWhitelist(t *testing.T) {
+	admin := &availableModelsAdminService{stubAdminService: newStubAdminService(), account: service.Account{
+		ID: 51, Platform: service.PlatformAnthropic, Type: service.AccountTypeBedrock, Status: service.StatusActive,
+		Credentials: map[string]any{"aws_region": "us-east-1", "model_whitelist": []string{"claude-sonnet-5-6"},
+			"model_mapping": map[string]any{"writer": "claude-sonnet-5-6", "analysis": "claude-opus-5-6"}},
+	}}
+	rec := httptest.NewRecorder()
+	setupAvailableModelsRouter(admin).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/admin/accounts/51/models", nil))
+	require.Equal(t, http.StatusOK, rec.Code)
+	var resp struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	var ids []string
+	for _, m := range resp.Data {
+		ids = append(ids, m.ID)
+	}
+	require.ElementsMatch(t, []string{"writer", "claude-sonnet-5-6"}, ids)
+}
+
 // 管理员测试列表应补入明确允许的图片别名，不能加入私有目标或通配符。
 func TestAccountHandlerGetAvailableModels_CodexImageAliases(t *testing.T) {
 	admin := &availableModelsAdminService{stubAdminService: newStubAdminService(), account: service.Account{

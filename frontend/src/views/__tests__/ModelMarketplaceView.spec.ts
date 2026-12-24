@@ -219,6 +219,55 @@ describe('ModelMarketplaceView', () => {
     copyToClipboard.mockClear()
   })
 
+  it('Jev 按次价格在卡片、详情和筛选中保持一致，含显式零价和上下文分档', async () => {
+    const models = [
+      marketplaceModel('jev-1.14', 'Jev 1.14', { pricing_mode: 'per_request', price_status: 'priced', per_request_price: 0.19 }),
+      marketplaceModel('jev-1.16', 'Jev 1.16', { pricing_mode: 'per_request', price_status: 'priced', per_request_price: 0 }),
+      marketplaceModel('jev-tiered', 'Jev Tiered', {
+        pricing_mode: 'per_request', price_status: 'priced', per_request_price: 0.3,
+        context_intervals: [
+          { min_tokens: 0, max_tokens: 100, per_request_price: 0 },
+          { min_tokens: 100, per_request_price: 0.2 },
+        ],
+      }),
+      marketplaceModel('jev-empty', 'Jev Empty', { pricing_mode: 'per_request', price_status: 'unpriced' }),
+      marketplaceModel('jev-latest', 'Jev Latest', tokenPricing),
+    ]
+    getMarketplaceModels.mockResolvedValue([{ ...marketplaceGroup(1, 'TypeSafe', models), platform: 'typesafe', rate_multiplier: 3 }])
+    const wrapper = await mountMarketplace()
+    await wrapper.get('[data-testid="marketplace-group-pricing-toggle"]').trigger('click')
+    const cards = wrapper.findAll('article')
+    for (const [index, value] of ['0.1900', '0.0000', '0.3000'].entries()) {
+      const card = cards[index]
+      await card.get('[data-testid="model-pricing-toggle"]').trigger('click')
+      const preview = card.get('dl').text()
+      const details = card.get('[data-testid="pricing-rows"]').text()
+      expect(preview).toContain(`${value} 点 marketplace.perRequest`)
+      expect(details).toBe(preview)
+      expect(details).not.toContain('perMillionTokens')
+      expect(card.find('[data-testid="pricing-fast-switch"]').exists()).toBe(false)
+      expect(card.find('[data-testid="pricing-interval-switch"]').exists()).toBe(false)
+    }
+    const tiers = cards[2].get('dl').text()
+    expect(tiers).toContain('1–100 Token')
+    expect(tiers).toContain('> 100 Token')
+    expect(tiers).toContain('0.0000 点 marketplace.perRequest')
+    expect(tiers).toContain('0.2000 点 marketplace.perRequest')
+    expect(tiers).toContain('marketplace.requestFallback')
+    expect(cards[3].text()).toContain('marketplace.pricingUnavailable')
+    const pricingSelect = wrapper.findAllComponents(SelectStub).find(select => (select.props('options') as Array<{ value: string }>).some(option => option.value === 'per_request'))!
+    pricingSelect.vm.$emit('update:modelValue', 'per_request')
+    await nextTick()
+    expect(wrapper.findAll('article')).toHaveLength(3)
+    expect(wrapper.text()).not.toContain('Jev Empty')
+    expect(wrapper.text()).not.toContain('Jev Latest')
+    pricingSelect.vm.$emit('update:modelValue', 'token')
+    await nextTick()
+    expect(wrapper.findAll('article')).toHaveLength(1)
+    expect(wrapper.text()).toContain('Jev Latest')
+    wrapper.unmount()
+  })
+
   it('Grok 音频卡片和详情按显式单位显示含零价，音频筛选不混入未定价或文字模型', async () => {
     const voices = [
       marketplaceModel('grok-tts', 'Grok TTS', { pricing_mode: 'audio', price_status: 'priced', audio_price: { mode: 'tts', price: 15, unit: 'million_characters' } }),

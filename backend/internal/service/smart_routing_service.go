@@ -168,7 +168,7 @@ func (s *SmartRoutingService) EvaluateSmartRoutingGroup(ctx context.Context, gro
 		if !account.IsActive() || !account.Schedulable {
 			continue
 		}
-		if group.RequireOAuthOnly && !account.IsOAuth() || group.RequirePrivacySet && !account.IsPrivacySet() {
+		if !accountMeetsGroupIdentityRequirements(account, group) {
 			continue
 		}
 		if !account.IsSchedulableForModelWithContext(ctx, routingModel) || EvaluateAccountSchedulingThreshold(account, thresholds, now).ShouldPause {
@@ -259,6 +259,7 @@ func (s *SmartRoutingService) ResolveSmartRoutingCatalog(ctx context.Context, gr
 		return nil, fmt.Errorf("load smart routing model catalog: %w", err)
 	}
 	accounts = filterRequestableModelAccounts(accounts, group.Platform)
+	accounts = filterOpenAICatalogAccounts(accounts, group)
 	var channel *Channel
 	if s.gateway.channelService != nil {
 		channel, err = s.gateway.channelService.GetChannelForGroup(ctx, group.ID)

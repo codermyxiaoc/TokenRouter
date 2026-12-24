@@ -101,6 +101,7 @@ import { useI18n } from 'vue-i18n'
 import Icon from '@/components/icons/Icon.vue'
 import VideoPricingRulesSummary from './VideoPricingRulesSummary.vue'
 import { videoPricingRows as buildVideoPricingRows } from './marketplaceVideoPricing'
+import { requestPricingRows } from './marketplaceRequestPricing'
 import { audioPricingRows as buildAudioPricingRows } from './marketplaceAudioPricing'
 import { useBalanceDisplay } from '@/composables/useBalanceDisplay'
 import type { MarketplaceModel, MarketplaceModelPricing, MarketplacePricingInterval } from '@/types'
@@ -297,9 +298,12 @@ function videoPricingRows(pricing: MarketplaceModelPricing): PricingRow[] {
   return buildVideoPricingRows(pricing, t, formatPrice)
 }
 
-function pricingKind(pricing: MarketplaceModelPricing): 'token' | 'image' | 'video' | 'audio' | 'unpriced' {
+function pricingKind(pricing: MarketplaceModelPricing): 'token' | 'per_request' | 'image' | 'video' | 'audio' | 'unpriced' {
   if (pricing.price_status !== 'priced') {
     return 'unpriced'
+  }
+  if (pricing.pricing_mode === 'per_request') {
+    return requestPricingRows(pricing, t, formatPrice).length ? 'per_request' : 'unpriced'
   }
   if (pricing.pricing_mode === 'image' && hasImagePricing(pricing)) {
     return 'image'
@@ -320,7 +324,7 @@ const hasDisplayPricing = computed(() => pricingKind(props.model.pricing) !== 'u
 
 // 只有真正带价的上下文区间才参与切换，避免空区间制造无意义的选项。
 const selectableIntervals = computed(() =>
-  (props.model.pricing.context_intervals ?? [])
+  (props.model.pricing.pricing_mode === 'token' ? props.model.pricing.context_intervals ?? [] : [])
     .map((interval, index) => ({ interval, key: `${interval.min_tokens}-${interval.max_tokens ?? 'up'}-${index}` }))
     .filter((item) => tokenPricingRowsFromValues(item.interval).length > 0 || fastTokenPricingRows(item.interval).length > 0)
 )
@@ -335,6 +339,9 @@ const activeSource = computed<MarketplaceModelPricing | MarketplacePricingInterv
 )
 
 const standardRows = computed<PricingRow[]>(() => {
+  if (pricingKind(props.model.pricing) === 'per_request') {
+    return requestPricingRows(props.model.pricing, t, formatPrice)
+  }
   if (pricingKind(props.model.pricing) === 'audio') {
     return buildAudioPricingRows(props.model.pricing, t, formatPrice)
   }
@@ -358,7 +365,7 @@ const fastRows = computed(() => fastTokenPricingRows(activeSource.value))
 const hasFastPricing = computed(() => pricingKind(props.model.pricing) === 'token' && fastRows.value.length > 0)
 
 const activeRows = computed(() => {
-  if (fastMode.value && fastRows.value.length > 0) {
+  if (fastMode.value && hasFastPricing.value) {
     return fastRows.value
   }
   return standardRows.value

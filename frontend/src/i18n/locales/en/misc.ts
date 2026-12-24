@@ -32,6 +32,8 @@ marketplace: {
     backHome: 'Back Home',
     actualPricingNote: 'Prices are calculated from pricing file base rates multiplied by the group multiplier. When independent image pricing is enabled, image prices use the image multiplier instead. Unit: {unitName}',
     tokenPricing: 'Token Pricing',
+    requestPricing: 'Per Request',
+    requestFallback: 'Outside tiers',
     contextIntervalPricing: 'Context Interval Pricing',
     pricingDetail: 'Full Pricing Details',
     viewPricing: 'View detailed pricing',

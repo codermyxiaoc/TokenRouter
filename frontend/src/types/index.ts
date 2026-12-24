@@ -609,10 +609,11 @@ export type GroupClientProtocol =
   | 'openai_responses'
   | 'openai_chat_completions'
   | 'gemini_generate_content'
-export type MarketplacePricingMode = 'token' | 'image' | 'video' | 'video_token' | 'video_per_request' | 'audio' | 'unknown'
+export type MarketplacePricingMode = 'token' | 'per_request' | 'image' | 'video' | 'video_token' | 'video_per_request' | 'audio' | 'unknown'
 export type MarketplacePriceStatus = 'priced' | 'unpriced'
 
 export interface MarketplacePricingInterval {
+  per_request_price?: number
   min_tokens: number
   max_tokens?: number | null
   input_price_per_token?: number
@@ -635,6 +636,8 @@ export interface MarketplacePricingInterval {
 }
 
 export interface MarketplaceModelPricing {
+  // 按次默认价和上下文档位单价已含分组倍率，显式 0 表示免费。
+  per_request_price?: number
   reasoning_effort_multipliers?: Record<string, number>
   pricing_mode: MarketplacePricingMode
   price_status: MarketplacePriceStatus

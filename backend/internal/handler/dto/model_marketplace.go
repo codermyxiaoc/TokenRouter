@@ -13,6 +13,8 @@ type ModelMarketplaceStats struct {
 }
 
 type ModelMarketplacePricing struct {
+	// 按次模式必须向客户端返回零价，避免被误判成未配置。
+	PerRequestPrice            *float64           `json:"per_request_price,omitempty"`
 	ReasoningEffortMultipliers map[string]float64 `json:"reasoning_effort_multipliers,omitempty"`
 	PricingMode                string             `json:"pricing_mode"`
 	PriceStatus                string             `json:"price_status"`
@@ -66,6 +68,8 @@ type ModelMarketplaceVideoPrice struct {
 
 // ModelMarketplacePricingInterval 是前端模型广场展示用的上下文区间价格。
 type ModelMarketplacePricingInterval struct {
+	// 按次模式必须向客户端返回零价，避免被误判成未配置。
+	PerRequestPrice                *float64 `json:"per_request_price,omitempty"`
 	MinTokens                      int      `json:"min_tokens"`
 	MaxTokens                      *int     `json:"max_tokens,omitempty"`
 	InputPricePerToken             float64  `json:"input_price_per_token,omitempty"`
@@ -257,6 +261,7 @@ func modelMarketplacePricingFromService(pricing service.ModelDisplayPricing) Mod
 	intervals := make([]ModelMarketplacePricingInterval, 0, len(pricing.ContextIntervals))
 	for _, interval := range pricing.ContextIntervals {
 		intervals = append(intervals, ModelMarketplacePricingInterval{
+			PerRequestPrice:                interval.PerRequestPrice,
 			MinTokens:                      interval.MinTokens,
 			MaxTokens:                      interval.MaxTokens,
 			InputPricePerToken:             interval.InputPricePerToken,
@@ -279,6 +284,7 @@ func modelMarketplacePricingFromService(pricing service.ModelDisplayPricing) Mod
 	}
 
 	return ModelMarketplacePricing{
+		PerRequestPrice:                pricing.PerRequestPrice,
 		ReasoningEffortMultipliers:     pricing.ReasoningEffortMultipliers,
 		PricingMode:                    pricing.PricingMode,
 		PriceStatus:                    pricing.PriceStatus,

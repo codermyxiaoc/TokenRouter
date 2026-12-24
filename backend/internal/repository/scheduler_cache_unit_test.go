@@ -343,11 +343,16 @@ func TestBuildSchedulerMetadataAccount_BedrockClaude56Region(t *testing.T) {
 	for _, global := range []string{"false", "true"} {
 		a := service.Account{Platform: service.PlatformAnthropic, Type: service.AccountTypeBedrock, Credentials: map[string]any{
 			"aws_region": "eu-west-1", "aws_force_global": global, "aws_secret_access_key": "test-secret",
+			"model_whitelist": []any{"claude-sonnet-5-6"}, "model_mapping": map[string]any{"blocked": "claude-opus-5-6"},
 		}}
 		metadata := buildSchedulerMetadataAccount(a)
 		require.Equal(t, "eu-west-1", metadata.Credentials["aws_region"])
 		require.Equal(t, global, metadata.Credentials["aws_force_global"])
 		require.NotContains(t, metadata.Credentials, "aws_secret_access_key")
+		_, allowed := service.ResolveBedrockModelID(&metadata, "blocked")
+		require.False(t, allowed)
+		_, allowed = service.ResolveBedrockModelID(&metadata, "claude-opus-5-6")
+		require.False(t, allowed)
 		model, ok := service.ResolveBedrockModelID(&metadata, "claude-sonnet-5-6")
 		require.Equal(t, global == "true", ok)
 		if ok {

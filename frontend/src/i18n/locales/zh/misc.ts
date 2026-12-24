@@ -32,6 +32,8 @@ marketplace: {
     backHome: '返回首页',
     actualPricingNote: '价格已按价格文件记录的基础价乘以分组倍率计算；生图独立倍率开启时，图片价格会改用生图倍率，单位为 {unitName}',
     tokenPricing: 'Token 计费',
+    requestPricing: '按次计费',
+    requestFallback: '未命中区间',
     contextIntervalPricing: '按上下文区间定价',
     pricingDetail: '完整定价信息',
     viewPricing: '查看详细定价',

@@ -11,6 +11,7 @@
 - [新增与同步迁移](#新增与同步迁移)：创建本 fork 迁移或同步上游时读取。
 - [升级与恢复](#升级与恢复)：修改更新、备份或回退流程时读取。
 - [平台额度事务化升级](#transactional_platform_quotas)：切换额度统计权威来源、旧实例及缓存处理时读取。
+- [v3.47 网关兼容与计费修复](#v3_47_upgrade)说明迁移 335、请求缓存全清、账号资格和计费变更。
 - [v3.46 网关同步与安全修复](#v3_46_upgrade)说明迁移 334、可选功能及长连接升级注意事项。
 - [v3.45 TypeSafe 分组模型](#v3_45_upgrade)：从 v3.44 升级并核对公开型号、上游映射和收费时读取。
 - [v3.44 上游适配与模型目录](#v3_44_upgrade)：从 v3.43 升级并刷新已有 Anthropic 账号能力时读取。
@@ -96,7 +97,7 @@
 <a id="dockerhub_deployment"></a>
 ### DockerHub 镜像与宿主机数据库端口
 
-标准、本地目录和 standalone Compose 使用 `SUB2API_IMAGE` 选择应用镜像，默认 `coderxiaoc/tokenrouter:v0.1.278-ct-v3.46`，保留 `pull_policy: always`。发布端从当前源码构建程序，使用根 `Dockerfile` 或预编译程序的最小上下文生成 `linux/amd64` 镜像，再按本次发布范围推送 DockerHub；部署端只拉取已发布并验证的指定镜像，不依赖源码或现场编译。开发版仍保留本地构建，Apple Container 仍使用其独立镜像变量。构建、校验、推送与服务器更新命令见 [Docker 镜像说明](../../deploy/DOCKER.md)。
+标准、本地目录和 standalone Compose 使用 `SUB2API_IMAGE` 选择应用镜像，默认 `coderxiaoc/tokenrouter:v0.1.278-ct-v3.47`，保留 `pull_policy: always`。发布端从当前源码构建程序，使用根 `Dockerfile` 或预编译程序的最小上下文生成 `linux/amd64` 镜像，再按本次发布范围推送 DockerHub；部署端只拉取已发布并验证的指定镜像，不依赖源码或现场编译。开发版仍保留本地构建，Apple Container 仍使用其独立镜像变量。构建、校验、推送与服务器更新命令见 [Docker 镜像说明](../../deploy/DOCKER.md)。
 
 标准和本地目录 Compose 把 PostgreSQL 容器的 `5432` 映射到 `${POSTGRES_BIND_HOST:-127.0.0.1}:${POSTGRES_PORT:-5433}`，默认只允许宿主机本地访问。应用仍经内部网络连接 `postgres:5432`，不能为修改宿主机入口而改变应用的 `DATABASE_PORT`。standalone 不创建 PostgreSQL 容器，其 `DATABASE_PORT` 是既有外置数据库的实际连接端口；开发版和 Apple Container 不使用这两个映射变量。
 
@@ -111,11 +112,11 @@
 <a id="application_update_source"></a>
 ## 应用更新来源
 
-管理员版本检查、在线二进制更新、历史回退和安装脚本使用当前项目的 GitHub Releases：`codermyxiaoc/TokenRouter`。Docker 部署使用 DockerHub `coderxiaoc/tokenrouter` 的完整版本标签（保留 `v` 前缀），当前部署默认版本为 `v0.1.278-ct-v3.46`；不依赖 `latest` 标签存在。发布源不可用时只提示检查失败或使用本来源的有效缓存，不切换到其他 fork 或原版仓库。GitHub 的最新正式 release 与 DockerHub 标签可能不同步，检查结果以 GitHub 发布信息为准，执行容器更新前还须确认目标标签及架构已经发布。
+管理员版本检查、在线二进制更新、历史回退和安装脚本使用当前项目的 GitHub Releases：`codermyxiaoc/TokenRouter`。Docker 部署使用 DockerHub `coderxiaoc/tokenrouter` 的完整版本标签（保留 `v` 前缀），当前部署默认版本为 `v0.1.278-ct-v3.47`；不依赖 `latest` 标签存在。发布源不可用时只提示检查失败或使用本来源的有效缓存，不切换到其他 fork 或原版仓库。GitHub 的最新正式 release 与 DockerHub 标签可能不同步，检查结果以 GitHub 发布信息为准，执行容器更新前还须确认目标标签及架构已经发布。
 
 版本比较将 `0.1.278-ct-v2.5` 的 `2.5` 视为本项目版本，按数字比较，`2.10` 新于 `2.9`；两个 fork 标签产品版本相同才比较上游基线。兼容未来两段或三段独立版本（如 `v2.6`、`v2.6.1`），保留完整原标签用于链接和下载。最新 release 低于当前版本时不提示升级；回退只允许当前来源最近三个较旧正式版本，草稿、预发布和包含其他字符的标签不会进入候选。无法识别的本地开发版本不猜测升级顺序。
 
-下载只接受本仓库对应 release 下、当前系统及架构的准确资产名：手工发布的 `sub2api_v<版本>_<系统>_<架构>.tar.gz` 或 GoReleaser 的 `sub2api_<版本>_<系统>_<架构>.tar.gz`；Windows 对应 `.zip`。校验优先使用同名归档的 `.sha256`，兼容 `checksums.txt`，必须找到当前归档的完整文件名并通过 SHA-256 校验。缺少对应架构、校验文件或校验不符均在替换程序前失败，`.sha256` 和签名文件不能被识别为程序包。当前 v3.46 Docker 镜像发布范围为 `linux/amd64`；Apple Container 的 `linux/arm64` 环境须显式选择实际已发布的兼容镜像，不会自动回退到其他仓库。
+下载只接受本仓库对应 release 下、当前系统及架构的准确资产名：手工发布的 `sub2api_v<版本>_<系统>_<架构>.tar.gz` 或 GoReleaser 的 `sub2api_<版本>_<系统>_<架构>.tar.gz`；Windows 对应 `.zip`。校验优先使用同名归档的 `.sha256`，兼容 `checksums.txt`，必须找到当前归档的完整文件名并通过 SHA-256 校验。缺少对应架构、校验文件或校验不符均在替换程序前失败，`.sha256` 和签名文件不能被识别为程序包。当前 v3.47 Docker 镜像发布范围为 `linux/amd64`；Apple Container 的 `linux/arm64` 环境须显式选择实际已发布的兼容镜像，不会自动回退到其他仓库。
 
 更新 Redis 缓存使用带来源和格式版本的 `update:latest:codermyxiaoc/TokenRouter:v2`，内容再次校验来源及格式。旧 `update:latest` 缓存不会被读取，无须扫描或清空 Redis；旧实例继续写旧键也不污染新来源结果。更新与回退只替换应用程序，数据库兼容性和备份要求仍遵循下文升级约束。
 
@@ -139,6 +140,8 @@ PostgreSQL 连接探测、迁移和首个管理员创建共用连接参数构造
 
 <a id="migration_execution"></a>
 ## 迁移执行
+
+`335_group_image_price_8k.sql` 为 `groups` 增加可空的 `image_price_8k`，单位为美元/张。迁移不回填已有分组，不重算历史账单。升级时避开长事务，给 `ALTER TABLE` 留出取锁时间。
 
 `334_usage_logs_upstream_response_model.sql` 添加可空列，不回填历史记录。即使只改表结构，PostgreSQL 仍需短暂取得独占锁。请尽量避开用量聚合和长事务。迁移器只在该迁移的事务内设置 5 秒锁等待上限，失败后回滚且不登记完成。待占锁任务结束后重新启动迁移，无需修改历史 SQL 或校验和。
 
@@ -215,7 +218,18 @@ Gemini 缓存费用复用本站持久资金合同，使用 `gemini_cache` 报价
 
 ## 升级与恢复
 
-当前源码版本为 `v0.1.278-ct-v3.46`，打包目标为 Ubuntu `linux/amd64` 二进制与 DockerHub 镜像，最高迁移为 `334_usage_logs_upstream_response_model.sql`。
+当前源码版本为 `v0.1.278-ct-v3.47`，打包目标为 Ubuntu `linux/amd64` 二进制与 DockerHub 镜像，最高迁移为 `335_group_image_price_8k.sql`。
+
+<a id="v3_47_upgrade"></a>
+### v3.47 网关兼容与计费修复
+
+本版适配 Sub2API v0.2.30 至 v0.2.32。升级前备份数据库、配置与密钥，排空在途请求和长连接。先启动一个新实例完成[迁移 335](#migration_execution)，确认健康后再更新其余实例和后台工作者。重新连接客户端后按以下顺序核对。
+
+1. **请求缓存**。普通和错误请求共用[全清计划](observability_and_data_lifecycle.md#request_cache_scheduled_clear)。旧版开启全清的配置继续跟随运维计划。旧分类时长不再触发清理，关闭全清后快照会持续占用磁盘。所有实例更新后，在“系统设置 → 数据缓存”核对开关和执行时间。每次全清执行 `TRUNCATE TABLE ops_request_details;`，包括未到期的错误快照，操作不可撤销。
+2. **计费**。确认 [Jev 数字型号](../interfaces/aggregator_upstreams.md#provider_protocols)的公开价目。此前未定价的正式数字版本可能开始按每百万输入 Token 0.042 美元计费，需免费时请显式配置零价。核对按次报价、Gemini 8K 分组价和实际用量。按图计费仅收取实际产出，异常断流保留已观测用量，避免重复结算。
+3. **账号和协议**。核对 [Bedrock](../interfaces/anthropic_upstream.md#bedrock_region_routing) 账号映射后的白名单、来源区域及默认关闭的强制 Global 开关。已有 OpenAI OAuth 账号如需[上下文窗口](../interfaces/model_catalog_and_marketplace.md#codex_catalog_metadata)，请重新同步模型。验证智能 Key 仅展示合格账号的能力，Chat 与 Responses 在心跳后能返回各自的 SSE 错误帧。
+
+回退前先关闭独立定时全清，暂停依赖新入口的请求并核对在途任务和账本。切回 v3.46 镜像或二进制，保留新增列与迁移记录。按升级前备份恢复旧版缓存设置，复核 Jev 价格和账号限制。回退程序无法恢复已清空的快照或撤销已结算的费用。
 
 <a id="v3_46_upgrade"></a>
 ### v3.46 网关同步与安全修复

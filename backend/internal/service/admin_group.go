@@ -68,16 +68,23 @@ func (s *adminServiceImpl) GetGroupModelsListCandidates(ctx context.Context, id 
 		platform = PlatformAnthropic
 	}
 
-	if id <= 0 || s.accountRepo == nil {
+	if s.accountRepo == nil {
 		return defaultModelsListCandidateIDs(platform), nil
 	}
 
-	accounts, err := s.accountRepo.ListSchedulableByGroupID(ctx, id)
+	var accounts []Account
+	var err error
+	if id > 0 {
+		accounts, err = s.accountRepo.ListSchedulableByGroupID(ctx, id)
+	} else {
+		// 创建时尚未绑定账号，仅为管理员提供同平台候选，保存后仍按实际分组过滤。
+		accounts, err = s.accountRepo.ListSchedulableByPlatform(ctx, platform)
+	}
 	if err != nil {
 		return nil, err
 	}
 
-	candidates := configuredModelsListCandidateIDs(accounts, platform)
+	candidates := configuredModelsListCandidateIDs(accounts, platform, id == 0)
 	if existingGroup != nil && existingGroup.Platform == platform && existingGroup.CustomModelsListEnabled() {
 		return filterModelsListCandidates(candidates, existingGroup.ModelsListConfig.Models), nil
 	}

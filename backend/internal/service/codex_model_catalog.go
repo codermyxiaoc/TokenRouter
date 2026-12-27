@@ -14,13 +14,24 @@ func (catalog *UpstreamModelCatalog) collectCodexMetadata(entry upstreamModelEnt
 		return id
 	}
 	meta := catalog.Metadata[id]
+	var tiers []CodexServiceTier
+	if json.Unmarshal(entry.ServiceTiers, &tiers) == nil {
+		seen := make(map[string]bool)
+		for _, tier := range tiers {
+			tier.ID = strings.TrimSpace(tier.ID)
+			if tier.ID != "" && !seen[tier.ID] {
+				seen[tier.ID] = true
+				meta.ServiceTiers = append(meta.ServiceTiers, tier)
+			}
+		}
+	}
 	var display string
 	if json.Unmarshal(entry.DisplayName, &display) == nil {
 		meta.DisplayName = strings.TrimSpace(display)
 	}
 	meta.ContextWindow = positiveCodexWindow(entry.ContextWindow)
 	meta.MaxContextWindow = positiveCodexWindow(entry.MaxContextWindow)
-	if meta.DisplayName != "" || meta.ContextWindow > 0 || meta.MaxContextWindow > 0 {
+	if len(meta.ServiceTiers) > 0 || meta.DisplayName != "" || meta.ContextWindow > 0 || meta.MaxContextWindow > 0 {
 		if catalog.Metadata == nil {
 			catalog.Metadata = make(map[string]UpstreamModelMetadata)
 		}
@@ -37,8 +48,34 @@ func positiveCodexWindow(raw json.RawMessage) int64 {
 	return n
 }
 
+// CodexServiceTier 仅接受公开的档位标识和说明，忽略上游附加字段。
+type CodexServiceTier struct {
+	ID          string `json:"id"`
+	Name        string `json:"name,omitempty"`
+	Description string `json:"description,omitempty"`
+}
+
+// 档位按 ID 求交集，保留第一份清单的顺序。任一账号未声明即不承诺可用。
+func commonCodexServiceTiers(first, next []CodexServiceTier) []CodexServiceTier {
+	if first == nil && next == nil {
+		return nil
+	}
+	ids := make(map[string]bool, len(next))
+	for _, tier := range next {
+		ids[tier.ID] = true
+	}
+	result := make([]CodexServiceTier, 0, len(first))
+	for _, tier := range first {
+		if ids[tier.ID] {
+			result = append(result, tier)
+		}
+	}
+	return result
+}
+
 // CodexModelInfo 只描述已通过目录准入检查的公开型号，不产生新的授权或计价依据。
 type CodexModelInfo struct {
+	ServiceTiers     []CodexServiceTier
 	DisplayName      string
 	ContextWindow    int64
 	MaxContextWindow int64
@@ -57,6 +94,7 @@ func (catalog CodexModelCatalog) Merge(name string, info CodexModelInfo) {
 		info.ContextWindow = min(info.ContextWindow, prior.ContextWindow)
 		info.MaxContextWindow = min(info.MaxContextWindow, prior.MaxContextWindow)
 		info.Image = info.Image && prior.Image
+		info.ServiceTiers = commonCodexServiceTiers(prior.ServiceTiers, info.ServiceTiers)
 	}
 	catalog[name] = info
 }
@@ -76,6 +114,7 @@ func (catalog CodexModelCatalog) observer() func(string, *Account, string) {
 				snapshots[account] = models
 			}
 			meta := models[target]
+			info.ServiceTiers = meta.ServiceTiers
 			if public == target {
 				info.DisplayName = meta.DisplayName
 			}

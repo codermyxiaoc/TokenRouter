@@ -294,13 +294,15 @@ type OpenAIForwardResult struct {
 	Duration              time.Duration
 	FirstTokenMs          *int
 	ClientDisconnect      bool
-	ImageCount            int
-	ImageSize             string
-	ImageInputSize        string
-	ImageOutputSize       string
-	ImageOutputSizes      []string
-	ImageSizeSource       string
-	ImageSizeBreakdown    map[string]int
+	// 原生 Chat 等透传路径没有可用的结构化张数，不能按已确认零张处理。
+	ImageCountUnmeasured bool
+	ImageCount           int
+	ImageSize            string
+	ImageInputSize       string
+	ImageOutputSize      string
+	ImageOutputSizes     []string
+	ImageSizeSource      string
+	ImageSizeBreakdown   map[string]int
 	// UpstreamWarning 仅在上游成功完成传输但 terminal 事件携带风控拒绝时填充。
 	UpstreamWarning *OpenAIUpstreamWarning
 	VideoCount      int

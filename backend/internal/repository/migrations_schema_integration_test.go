@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/TokenFlux/TokenRouter/migrations"
 	"github.com/stretchr/testify/require"
 )
 
@@ -158,6 +159,7 @@ func TestMigrationsRunner_IsIdempotent_AndSchemaIsUpToDate(t *testing.T) {
 		"'1K'",
 		"'2K'",
 		"'4K'",
+		"'8K'",
 		"'mixed'",
 	)
 
@@ -438,4 +440,20 @@ SELECT EXISTS (
 `, table, column).Scan(&exists)
 	require.NoError(t, err, "query information_schema.columns for %s.%s", table, column)
 	require.False(t, exists, "expected %s.%s to be absent", table, column)
+}
+
+// 使用临时表验证升级后的实际写入限制，不生成用户、密钥或真实扣费数据。
+func TestUsageImageSizeMigration336(t *testing.T) {
+	ctx := context.Background()
+	db := isolatedCleanupDB(t, ctx, "pg_temp")
+	_, err := db.ExecContext(ctx, "CREATE TEMP TABLE usage_logs (image_count int, billing_mode text, video_count int, image_size text)")
+	require.NoError(t, err)
+	body, err := migrations.FS.ReadFile("336_allow_8k_image_usage.sql")
+	require.NoError(t, err)
+	_, err = db.ExecContext(ctx, string(body))
+	require.NoError(t, err)
+	_, err = db.ExecContext(ctx, "INSERT INTO usage_logs VALUES (1,'image',0,'8K'),(1,'image',0,'4K'),(2,'image',0,'mixed'),(1,'video',0,'1080p'),(1,'token',1,NULL)")
+	require.NoError(t, err)
+	_, err = db.ExecContext(ctx, "INSERT INTO usage_logs VALUES (1,'image',0,'16K')")
+	require.ErrorContains(t, err, "usage_logs_image_billing_size_check")
 }

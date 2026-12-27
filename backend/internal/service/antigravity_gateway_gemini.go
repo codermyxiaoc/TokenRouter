@@ -149,7 +149,12 @@ func (s *AntigravityGatewayService) ForwardGemini(ctx context.Context, c *gin.Co
 		injectedBody = reconciled
 	}
 
-	injectedBody = ensureGeminiFunctionCallThoughtSignatures(injectedBody)
+	// 部分 Gemini 客户端不回传工具调用标识，发送前补齐配对。
+	baseInjectedBody := ensureGeminiFunctionCallIDs(injectedBody)
+	injectedBody = baseInjectedBody
+	if !isClaudeAnthropicModel(mappedModel) {
+		injectedBody = ensureGeminiFunctionCallThoughtSignatures(baseInjectedBody)
+	}
 
 	// 包装请求
 	wrappedBody, err := s.wrapV1InternalRequest(projectID, mappedModel, injectedBody)
@@ -221,7 +226,11 @@ func (s *AntigravityGatewayService) ForwardGemini(ctx context.Context, c *gin.Co
 			if fallbackModel != "" && fallbackModel != mappedModel {
 				logger.LegacyPrintf("service.antigravity_gateway", "[Antigravity] Model not found (%s), retrying with fallback model %s (account: %s)", mappedModel, fallbackModel, account.Name)
 
-				fallbackWrapped, err := s.wrapV1InternalRequest(projectID, fallbackModel, injectedBody)
+				fallbackBody := baseInjectedBody
+				if !isClaudeAnthropicModel(fallbackModel) {
+					fallbackBody = ensureGeminiFunctionCallThoughtSignatures(baseInjectedBody)
+				}
+				fallbackWrapped, err := s.wrapV1InternalRequest(projectID, fallbackModel, fallbackBody)
 				if err == nil {
 					fallbackReq, err := antigravity.NewAPIRequest(ctx, upstreamAction, accessToken, fallbackWrapped)
 					if err == nil {
@@ -246,6 +255,7 @@ func (s *AntigravityGatewayService) ForwardGemini(ctx context.Context, c *gin.Co
 		if resp.StatusCode == http.StatusBadRequest &&
 			s.settingService != nil &&
 			s.settingService.IsSignatureRectifierEnabled(ctx) &&
+			!isClaudeAnthropicModel(mappedModel) &&
 			isSignatureRelatedError(signatureCheckBody) &&
 			bytes.Contains(injectedBody, []byte(`"thoughtSignature"`)) {
 			upstreamMsg := sanitizeUpstreamErrorMessage(strings.TrimSpace(extractAntigravityErrorMessage(signatureCheckBody)))
@@ -467,7 +477,7 @@ handleSuccess:
 // cleanGeminiRequest 清理 Gemini 请求体中的 Schema
 func cleanGeminiRequest(body []byte) ([]byte, error) {
 	var payload map[string]any
-	if err := json.Unmarshal(body, &payload); err != nil {
+	if err := decodeOpenAIJSONUseNumber(body, &payload); err != nil {
 		return nil, err
 	}
 
@@ -556,7 +566,7 @@ func normalizeGeminiResponseSchema(payload map[string]any) bool {
 // Gemini API 不接受空 parts，需要在请求前过滤
 func filterEmptyPartsFromGeminiRequest(body []byte) ([]byte, error) {
 	var payload map[string]any
-	if err := json.Unmarshal(body, &payload); err != nil {
+	if err := decodeOpenAIJSONUseNumber(body, &payload); err != nil {
 		return nil, err
 	}
 
@@ -602,4 +612,74 @@ func filterEmptyPartsFromGeminiRequest(body []byte) ([]byte, error) {
 
 	payload["contents"] = filtered
 	return json.Marshal(payload)
+}
+
+// 为缺失标识的工具调用及其返回结果补充稳定且成对的标识。
+func ensureGeminiFunctionCallIDs(body []byte) []byte {
+	if !bytes.Contains(body, []byte(`"functionCall"`)) {
+		return body
+	}
+
+	var payload map[string]any
+	if err := decodeOpenAIJSONUseNumber(body, &payload); err != nil {
+		return body
+	}
+	contentsAny, ok := payload["contents"].([]any)
+	if !ok || len(contentsAny) == 0 {
+		return body
+	}
+
+	modified := false
+	pending := map[string][]string{}
+	for ci, c := range contentsAny {
+		cm, ok := c.(map[string]any)
+		if !ok {
+			continue
+		}
+		partsAny, ok := cm["parts"].([]any)
+		if !ok {
+			continue
+		}
+		if role, _ := cm["role"].(string); role == "model" {
+			// 仅最新模型消息中的调用仍可能收到结果。
+			pending = map[string][]string{}
+		}
+		for pi, p := range partsAny {
+			pm, ok := p.(map[string]any)
+			if !ok {
+				continue
+			}
+			if fc, ok := pm["functionCall"].(map[string]any); ok {
+				if id, _ := fc["id"].(string); strings.TrimSpace(id) != "" {
+					continue
+				}
+				name, _ := fc["name"].(string)
+				id := fmt.Sprintf("call_%d_%d", ci, pi)
+				fc["id"] = id
+				pending[name] = append(pending[name], id)
+				modified = true
+				continue
+			}
+			if fr, ok := pm["functionResponse"].(map[string]any); ok {
+				if id, _ := fr["id"].(string); strings.TrimSpace(id) != "" {
+					continue
+				}
+				name, _ := fr["name"].(string)
+				if queue := pending[name]; len(queue) > 0 {
+					fr["id"] = queue[0]
+					pending[name] = queue[1:]
+					modified = true
+				}
+			}
+		}
+	}
+
+	if !modified {
+		return body
+	}
+	out, err := json.Marshal(payload)
+	if err != nil {
+		return body
+	}
+	return out
 }

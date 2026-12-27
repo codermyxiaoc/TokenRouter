@@ -396,7 +396,7 @@ func (s *OpenAIGatewayService) handleResponsesStreamingFromNativeAnthropic(
 	// 客户端断开后不再写出，但继续推进状态机并排水上游；最终 output_tokens
 	// 位于末尾 message_delta，提前退出会漏记上游已经产生的用量。
 	processAnthropicEvent := func(event *apicompat.AnthropicStreamEvent) {
-		if firstChunk {
+		if firstChunk && event.Type != "ping" {
 			firstChunk = false
 			ms := int(time.Since(startTime).Milliseconds())
 			firstTokenMs = &ms

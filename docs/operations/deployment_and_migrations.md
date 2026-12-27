@@ -141,6 +141,8 @@ PostgreSQL 连接探测、迁移和首个管理员创建共用连接参数构造
 <a id="migration_execution"></a>
 ## 迁移执行
 
+`336_allow_8k_image_usage.sql` 对应上游 v0.2.33 的迁移 254。它更新 `usage_logs_image_billing_size_check`，让已配置 8K 价格的分组能记录实际 8K 用量。沿用视频豁免和 `mixed`，不扫描或重算历史账单。升级前备份数据库并避开长事务，先运行一个新实例完成迁移，再更新其他写入实例。
+
 `335_group_image_price_8k.sql` 为 `groups` 增加可空的 `image_price_8k`，单位为美元/张。迁移不回填已有分组，不重算历史账单。升级时避开长事务，给 `ALTER TABLE` 留出取锁时间。
 
 `334_usage_logs_upstream_response_model.sql` 添加可空列，不回填历史记录。即使只改表结构，PostgreSQL 仍需短暂取得独占锁。请尽量避开用量聚合和长事务。迁移器只在该迁移的事务内设置 5 秒锁等待上限，失败后回滚且不登记完成。待占锁任务结束后重新启动迁移，无需修改历史 SQL 或校验和。
@@ -218,7 +220,7 @@ Gemini 缓存费用复用本站持久资金合同，使用 `gemini_cache` 报价
 
 ## 升级与恢复
 
-当前源码版本为 `v0.1.278-ct-v3.47`，打包目标为 Ubuntu `linux/amd64` 二进制与 DockerHub 镜像，最高迁移为 `335_group_image_price_8k.sql`。
+当前源码版本为 `v0.1.278-ct-v3.47`，打包目标为 Ubuntu `linux/amd64` 二进制与 DockerHub 镜像，已发布版本的最高迁移为 `335_group_image_price_8k.sql`。当前源码另含[迁移 336](#migration_execution)。
 
 <a id="v3_47_upgrade"></a>
 ### v3.47 网关兼容与计费修复

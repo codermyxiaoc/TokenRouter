@@ -11,11 +11,6 @@ import (
 	"go.uber.org/zap"
 )
 
-// gatewayTransportErrorTempUnschedDuration is how long an account is temporarily
-// unscheduled after a durable transport failure (matches the OpenAI-side
-// openAITransportErrorTempUnschedDuration).
-const gatewayTransportErrorTempUnschedDuration = 10 * time.Minute
-
 // gatewayTransportFailoverBody is the Anthropic-format error body attached to
 // the failover error for a transport-level failure. Kept identical to the
 // legacy inline 502 body so the client-visible payload is unchanged if
@@ -57,8 +52,8 @@ func (s *GatewayService) handleUpstreamTransportError(ctx context.Context, c *gi
 	// Transport attempt left local validation; count Ollama Cloud activity.
 	scheduleOllamaCloudUsageActivity(s.deferredService, account)
 
-	if classifyUpstreamTransportError(err).Persistent {
-		s.tempUnscheduleTransportError(ctx, account, safeErr)
+	if cooldown := classifyUpstreamTransportError(err).cooldown(); cooldown > 0 {
+		s.tempUnscheduleTransportError(ctx, account, safeErr, cooldown)
 	}
 
 	return &UpstreamFailoverError{
@@ -78,19 +73,19 @@ func (s *GatewayService) handleUpstreamTransportError(ctx context.Context, c *gi
 //   - "gateway.account_temp_unscheduled_transport" — DB write succeeded.
 //   - "gateway.account_temp_unschedule_transport_failed" — DB write attempted
 //     but returned an error (the account remains schedulable).
-func (s *GatewayService) tempUnscheduleTransportError(ctx context.Context, account *Account, safeErr string) {
+func (s *GatewayService) tempUnscheduleTransportError(ctx context.Context, account *Account, safeErr string, cooldown time.Duration) {
 	if s == nil {
 		return
 	}
-	tempUnscheduleAccountForTransportError(ctx, s.accountRepo, account, safeErr)
+	tempUnscheduleAccountForTransportError(ctx, s.accountRepo, account, safeErr, cooldown)
 }
 
 // Gemini 与 Messages 复用同一持久传输故障摘号策略，不改变临时断流的调度资格。
-func tempUnscheduleAccountForTransportError(ctx context.Context, accountRepo AccountRepository, account *Account, safeErr string) {
+func tempUnscheduleAccountForTransportError(ctx context.Context, accountRepo AccountRepository, account *Account, safeErr string, cooldown time.Duration) {
 	if account == nil || accountRepo == nil {
 		return
 	}
-	until := time.Now().Add(gatewayTransportErrorTempUnschedDuration)
+	until := time.Now().Add(cooldown)
 	reason := "upstream transport error (proxy/network): " + safeErr
 
 	bgCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), openAIAccountStateUpdateTimeout)

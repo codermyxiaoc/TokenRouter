@@ -71,7 +71,9 @@ func (s *OpenAIGatewayService) forwardChatCompletionsViaNativeAnthropic(
 	// 2. 按 CC → Responses → Anthropic 做链式转换。
 	responsesReq, err := chatCompletionsToResponses(s.cfg, &ccReq)
 	if err != nil {
-		writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", "Failed to convert request")
+		if !writeChatInputAudioValidationError(c, err) {
+			writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", "Failed to convert request")
+		}
 		return nil, fmt.Errorf("convert chat completions to responses: %w", err)
 	}
 	anthropicReq, err := apicompat.ResponsesToAnthropicRequest(responsesReq, upstreamModel)
@@ -413,7 +415,7 @@ func (s *OpenAIGatewayService) handleCCStreamingFromNativeAnthropic(
 	}
 
 	processAnthropicEvent := func(event *apicompat.AnthropicStreamEvent) bool {
-		if firstChunk {
+		if firstChunk && event.Type != "ping" {
 			firstChunk = false
 			ms := int(time.Since(startTime).Milliseconds())
 			firstTokenMs = &ms

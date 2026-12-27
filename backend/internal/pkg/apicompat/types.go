@@ -343,6 +343,7 @@ type AnthropicDelta struct {
 
 // ResponsesRequest is the request body for POST /v1/responses.
 type ResponsesRequest struct {
+	chatInputAudio     map[int]map[int]string
 	Model              string              `json:"model"`
 	Instructions       string              `json:"instructions,omitempty"`
 	Input              json.RawMessage     `json:"input"` // string or []ResponsesInputItem
@@ -802,6 +803,7 @@ type ResponsesStreamEvent struct {
 
 // ChatCompletionsRequest is the request body for POST /v1/chat/completions.
 type ChatCompletionsRequest struct {
+	ambiguousInputAudio bool
 	Model               string             `json:"model"`
 	Messages            []ChatMessage      `json:"messages"`
 	Instructions        string             `json:"instructions,omitempty"` // OpenAI Responses API compat
@@ -851,6 +853,7 @@ type ChatMessage struct {
 	Refusal          string           `json:"refusal,omitempty"`
 	ReasoningContent string           `json:"reasoning_content,omitempty"`
 	Reasoning        string           `json:"reasoning,omitempty"`
+	ReasoningDetails json.RawMessage  `json:"reasoning_details,omitempty"`
 	Name             string           `json:"name,omitempty"`
 	ToolCalls        []ChatToolCall   `json:"tool_calls,omitempty"`
 	ToolCallID       string           `json:"tool_call_id,omitempty"`
@@ -862,10 +865,11 @@ type ChatMessage struct {
 
 // ChatContentPart is a typed content part in a multi-modal message.
 type ChatContentPart struct {
-	Type     string        `json:"type"` // text、image_url 或 file
-	Text     string        `json:"text,omitempty"`
-	ImageURL *ChatImageURL `json:"image_url,omitempty"`
-	File     *ChatFile     `json:"file,omitempty"`
+	Type       string          `json:"type"` // text、image_url 或 file
+	Text       string          `json:"text,omitempty"`
+	ImageURL   *ChatImageURL   `json:"image_url,omitempty"`
+	File       *ChatFile       `json:"file,omitempty"`
+	InputAudio json.RawMessage `json:"input_audio,omitempty"`
 }
 
 // ChatImageURL contains the URL for an image content part.
@@ -1057,8 +1061,17 @@ type ChatDelta struct {
 	Refusal          *string          `json:"refusal,omitempty"`
 	ReasoningContent *string          `json:"reasoning_content,omitempty"`
 	Reasoning        *string          `json:"reasoning,omitempty"`
+	ReasoningDetails json.RawMessage  `json:"reasoning_details,omitempty"`
 	ToolCalls        []ChatToolCall   `json:"tool_calls,omitempty"`
 	Annotations      []ChatAnnotation `json:"annotations,omitempty"`
+}
+
+// 兼容 OpenRouter 风格的签名思考记录。
+type ChatReasoningDetail struct {
+	Type   string `json:"type"`
+	Data   string `json:"data,omitempty"`
+	Format string `json:"format,omitempty"`
+	Index  int    `json:"index"`
 }
 
 // ReasoningText 返回消息中的推理文本；正式字段有内容时优先于兼容别名。

@@ -523,6 +523,121 @@ func TestVerifyOrderByOutTradeNoRejectsPaidQueryWithZeroAmount(t *testing.T) {
 	require.Empty(t, redeemRepo.useCalls)
 }
 
+func TestReconcilePendingPaymentOrders_OneCentOffsetFulfillsAndMismatchDoesNotCountRecovered(t *testing.T) {
+	ctx := context.Background()
+	client := newPaymentOrderLifecycleTestClient(t)
+
+	user, err := client.User.Create().
+		SetEmail("reconcile-tolerance@example.com").
+		SetPasswordHash("hash").
+		SetUsername("reconcile-tolerance-user").
+		Save(ctx)
+	require.NoError(t, err)
+
+	// 实付恰好超过一分钱，仍在允许的容差内。
+	orderOK, err := client.PaymentOrder.Create().
+		SetUserID(user.ID).
+		SetUserEmail(user.Email).
+		SetUserName(user.Username).
+		SetAmount(20).
+		SetPayAmount(20.00).
+		SetFeeRate(0).
+		SetRechargeCode("WXPAY-2001").
+		SetOutTradeNo("sub2_wxpay_2001").
+		SetPaymentType(payment.TypeWxpay).
+		SetPaymentTradeNo("").
+		SetOrderType(payment.OrderTypeBalance).
+		SetStatus(OrderStatusPending).
+		SetExpiresAt(time.Now().Add(time.Hour)).
+		SetClientIP("127.0.0.1").
+		SetSrcHost("api.example.com").
+		Save(ctx)
+	require.NoError(t, err)
+
+	// 上游确认收款但金额不符，不能计作恢复，也不能取消该订单。
+	orderMismatch, err := client.PaymentOrder.Create().
+		SetUserID(user.ID).
+		SetUserEmail(user.Email).
+		SetUserName(user.Username).
+		SetAmount(20).
+		SetPayAmount(20.00).
+		SetFeeRate(0).
+		SetRechargeCode("ALIPAY-MISMATCH").
+		SetOutTradeNo("sub2_alipay_mismatch").
+		SetPaymentType(payment.TypeAlipay).
+		SetPaymentTradeNo("").
+		SetOrderType(payment.OrderTypeBalance).
+		SetStatus(OrderStatusPending).
+		SetExpiresAt(time.Now().Add(time.Hour)).
+		SetClientIP("127.0.0.1").
+		SetSrcHost("api.example.com").
+		Save(ctx)
+	require.NoError(t, err)
+
+	userRepo := &mockUserRepo{
+		getByIDUser: &User{ID: user.ID, Email: user.Email, Username: user.Username, Balance: 0},
+	}
+	userRepo.updateBalanceFn = func(ctx context.Context, id int64, amount float64) error {
+		userRepo.getByIDUser.Balance += amount
+		return nil
+	}
+	redeemRepo := &paymentOrderLifecycleRedeemRepo{
+		codesByCode: map[string]*RedeemCode{
+			orderOK.RechargeCode:       {ID: 101, Code: orderOK.RechargeCode, Type: RedeemTypeBalance, Value: 20, Status: StatusUnused},
+			orderMismatch.RechargeCode: {ID: 102, Code: orderMismatch.RechargeCode, Type: RedeemTypeBalance, Value: 20, Status: StatusUnused},
+		},
+	}
+	redeemService := NewRedeemService(redeemRepo, userRepo, nil, nil, nil, client, nil, nil)
+
+	registry := payment.NewRegistry()
+	wxProvider := &paymentOrderLifecycleQueryProvider{
+		key: payment.TypeWxpay,
+		resp: &payment.QueryOrderResponse{
+			TradeNo: "wx-trade-2001",
+			Status:  payment.ProviderStatusPaid,
+			Amount:  20.01,
+		},
+	}
+	alipayProvider := &paymentOrderLifecycleQueryProvider{
+		key: payment.TypeAlipay,
+		resp: &payment.QueryOrderResponse{
+			TradeNo: "ali-trade-mismatch",
+			Status:  payment.ProviderStatusPaid,
+			Amount:  15.00,
+		},
+	}
+	registry.Register(wxProvider)
+	registry.Register(alipayProvider)
+
+	svc := &PaymentService{
+		entClient:       client,
+		registry:        registry,
+		redeemService:   redeemService,
+		userRepo:        userRepo,
+		providersLoaded: true,
+	}
+
+	recovered, err := svc.ReconcilePendingPaymentOrders(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 1, recovered, "only fulfilled order should count as recovered")
+
+	reloadedOK, err := client.PaymentOrder.Get(ctx, orderOK.ID)
+	require.NoError(t, err)
+	require.Equal(t, OrderStatusCompleted, reloadedOK.Status)
+	require.Equal(t, 20.0, userRepo.getByIDUser.Balance)
+
+	reloadedMismatch, err := client.PaymentOrder.Get(ctx, orderMismatch.ID)
+	require.NoError(t, err)
+	require.Equal(t, OrderStatusPending, reloadedMismatch.Status)
+
+	cancelOutcome, err := svc.CancelOrder(ctx, orderMismatch.ID, user.ID)
+	require.ErrorContains(t, err, "amount mismatch")
+	require.Equal(t, checkPaidResultAlreadyPaid, cancelOutcome)
+	reloadedAfterCancel, err := client.PaymentOrder.Get(ctx, orderMismatch.ID)
+	require.NoError(t, err)
+	require.Equal(t, OrderStatusPending, reloadedAfterCancel.Status)
+}
+
 func TestVerifyOrderByOutTradeNoUsesOutTradeNoWhenPaymentTradeNoAlreadyExistsForAlipay(t *testing.T) {
 	ctx := context.Background()
 	client := newPaymentOrderLifecycleTestClient(t)

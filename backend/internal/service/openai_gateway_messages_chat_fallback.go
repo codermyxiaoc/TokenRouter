@@ -170,6 +170,7 @@ func (s *OpenAIGatewayService) bufferChatCompletionsAsAnthropic(
 	c.JSON(http.StatusOK, anthropicResp)
 
 	return &OpenAIForwardResult{
+		ImageCountUnmeasured:        true,
 		RequestID:                   requestID,
 		UpstreamHeaders:             resp.Header,
 		Usage:                       usage,
@@ -276,6 +277,7 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsAnthropic(
 		}
 		// 已观测的用量仍供错误路径补记，不能合成 message_stop 掩盖截断。
 		return &OpenAIForwardResult{
+			ImageCountUnmeasured:        true,
 			RequestID:                   requestID,
 			UpstreamHeaders:             resp.Header,
 			Usage:                       usage,
@@ -315,6 +317,7 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsAnthropic(
 	}
 
 	return &OpenAIForwardResult{
+		ImageCountUnmeasured:        true,
 		RequestID:                   requestID,
 		UpstreamHeaders:             resp.Header,
 		Usage:                       usage,

@@ -551,6 +551,7 @@ const baseSettingsResponse = {
   custom_menu_items: [],
   custom_endpoints: [],
   frontend_url: "",
+  frontend_url_allowlist: [],
   smtp_host: "",
   smtp_port: 587,
   smtp_username: "",
@@ -991,6 +992,56 @@ describe("admin SettingsView payment visible method controls", () => {
     ]);
     fetchPublicSettings.mockResolvedValue(undefined);
     adminSettingsFetch.mockResolvedValue(undefined);
+  });
+
+  it("loads, validates, and saves frontend_url_allowlist under password reset settings", async () => {
+    getSettings.mockResolvedValueOnce({
+      ...baseSettingsResponse,
+      email_verify_enabled: true,
+      password_reset_enabled: true,
+      frontend_url: "https://main.example.com",
+      frontend_url_allowlist: [
+        "https://mirror.example.com",
+        "https://alt.example.com/portal",
+      ],
+    });
+    const wrapper = mountView();
+
+    await flushPromises();
+    await openSecurityTab(wrapper);
+
+    const textarea = wrapper.get('[data-testid="frontend-url-allowlist-input"]');
+    expect((textarea.element as HTMLTextAreaElement).value).toBe(
+      "https://mirror.example.com\nhttps://alt.example.com/portal",
+    );
+
+    // 不合法的地址应阻止保存并提示错误。
+    showError.mockClear();
+    updateSettings.mockClear();
+    await textarea.setValue("https://mirror.example.com\nhttps://user:pass@evil.example.com");
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+    expect(showError).toHaveBeenCalledTimes(1);
+    expect(updateSettings).not.toHaveBeenCalled();
+
+    // 合法地址去重，移除空行和末尾斜杠。
+    showError.mockClear();
+    await textarea.setValue(
+      "  https://mirror.example.com/ \n\nhttps://mirror.example.com\nhttps://new.example.com:8443/sub/\n",
+    );
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+
+    expect(showError).not.toHaveBeenCalled();
+    expect(updateSettings).toHaveBeenCalledWith(
+      expect.objectContaining({
+        frontend_url: "https://main.example.com",
+        frontend_url_allowlist: [
+          "https://mirror.example.com",
+          "https://new.example.com:8443/sub",
+        ],
+      }),
+    );
   });
 
   it("renders panel rate limit card and saves settings", async () => {

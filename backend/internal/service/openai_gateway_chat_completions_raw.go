@@ -136,7 +136,7 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletions(
 		bridgedBody, usage, bridged, bridgeErr := s.bridgeGrokComposerImageInputs(ctx, c, account, upstreamBody, token)
 		if bridgeErr != nil {
 			var failoverErr *UpstreamFailoverError
-			if !errors.As(bridgeErr, &failoverErr) && c != nil && c.Writer != nil && !c.Writer.Written() {
+			if !errors.As(bridgeErr, &failoverErr) && c != nil && c.Writer != nil && !openAIStreamClientOutputStarted(c, false) {
 				writeChatCompletionsError(c, http.StatusBadGateway, "upstream_error", bridgeErr.Error())
 			}
 			return nil, bridgeErr
@@ -421,6 +421,7 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 
 	resultWithUsage := func() *OpenAIForwardResult {
 		return &OpenAIForwardResult{
+			ImageCountUnmeasured:        true,
 			RequestID:                   requestID,
 			UpstreamHeaders:             resp.Header,
 			Usage:                       usage,
@@ -608,6 +609,7 @@ func (s *OpenAIGatewayService) bufferRawChatCompletions(
 	_, _ = c.Writer.Write(respBody)
 
 	return &OpenAIForwardResult{
+		ImageCountUnmeasured:        true,
 		RequestID:                   requestID,
 		UpstreamHeaders:             resp.Header,
 		Usage:                       usage,

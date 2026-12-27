@@ -24,11 +24,12 @@ func ResponsesToAnthropic(resp *ResponsesResponse, model string) *AnthropicRespo
 	}
 
 	var blocks []AnthropicContentBlock
+	var refused bool
 
 	for _, item := range resp.Output {
 		switch item.Type {
 		case "reasoning":
-			reasoningText := responsesReasoningText(item)
+			reasoningText := responsesReasoningText(&ReasoningJoiner{}, 0, item)
 			// 始终将 encrypted_content 暴露为 thinking.signature，让 Claude Code
 			// 等多轮客户端可以回传。模型未生成可见摘要时，仅含签名的 thinking 块也有效。
 			if reasoningText != "" || strings.TrimSpace(item.EncryptedContent) != "" {
@@ -40,11 +41,9 @@ func ResponsesToAnthropic(resp *ResponsesResponse, model string) *AnthropicRespo
 			}
 		case "message":
 			for _, part := range item.Content {
-				if part.Type == "output_text" && part.Text != "" {
-					blocks = append(blocks, AnthropicContentBlock{
-						Type: "text",
-						Text: part.Text,
-					})
+				refused = refused || part.Type == "refusal"
+				if text := anthropicMessageText(part); text != "" {
+					blocks = append(blocks, AnthropicContentBlock{Type: "text", Text: text})
 				}
 			}
 		case "function_call":
@@ -95,7 +94,7 @@ func ResponsesToAnthropic(resp *ResponsesResponse, model string) *AnthropicRespo
 	}
 	out.Content = blocks
 
-	out.StopReason = AnthropicStopReasonPtr(responsesStatusToAnthropicStopReason(resp.Status, resp.IncompleteDetails, blocks))
+	out.StopReason = AnthropicStopReasonPtr(responsesStatusToAnthropicStopReason(resp, containsAnthropicToolUseBlock(blocks), refused))
 
 	if resp.Usage != nil {
 		out.Usage = anthropicUsageFromResponsesUsage(resp.Usage)
@@ -129,21 +128,33 @@ func anthropicUsageFromResponsesUsage(usage *ResponsesUsage) AnthropicUsage {
 	}
 }
 
-func responsesStatusToAnthropicStopReason(status string, details *ResponsesIncompleteDetails, blocks []AnthropicContentBlock) string {
-	switch status {
-	case "incomplete":
-		if details != nil && details.Reason == "max_output_tokens" {
-			return "max_tokens"
-		}
-		return "end_turn"
-	case "completed":
-		if containsAnthropicToolUseBlock(blocks) {
-			return "tool_use"
-		}
-		return "end_turn"
-	default:
-		return "end_turn"
+// Messages 无独立拒答内容块，用文本承载解释并保留拒答原因。
+func anthropicMessageText(part ResponsesContentPart) string {
+	switch part.Type {
+	case "output_text":
+		return part.Text
+	case "refusal":
+		return part.Refusal
 	}
+	return ""
+}
+
+func responsesStatusToAnthropicStopReason(resp *ResponsesResponse, hasToolCall, refused bool) string {
+	if resp != nil && resp.Status == "incomplete" && resp.IncompleteDetails != nil {
+		switch resp.IncompleteDetails.Reason {
+		case "max_output_tokens":
+			return "max_tokens"
+		case "content_filter":
+			return "refusal"
+		}
+	}
+	if refused {
+		return "refusal"
+	}
+	if resp != nil && resp.Status == "completed" && hasToolCall {
+		return "tool_use"
+	}
+	return "end_turn"
 }
 
 func containsAnthropicToolUseBlock(blocks []AnthropicContentBlock) bool {
@@ -197,6 +208,7 @@ func sanitizeAnthropicToolUseInput(name string, raw string) json.RawMessage {
 
 // responsesTextPart 同时以输出项和内容索引标识正文片段。
 type responsesTextPart struct {
+	Refusal      bool
 	OutputIndex  int
 	ContentIndex int
 }
@@ -229,6 +241,10 @@ type ResponsesEventToAnthropicState struct {
 	textByPart map[responsesTextPart]*strings.Builder
 	// textDelivered 表示已经生成过客户端正文事件。
 	textDelivered bool
+	// 拒答和正文分开记录，避免前言挡住仅在终态返回的拒答原因。
+	refusalDelivered bool
+	refused          bool
+	thinkingJoiners  map[int]ReasoningJoiner
 
 	InputTokens              int
 	OutputTokens             int
@@ -245,6 +261,7 @@ func NewResponsesEventToAnthropicState() *ResponsesEventToAnthropicState {
 	return &ResponsesEventToAnthropicState{
 		OutputIndexToBlockIdx: make(map[int]int),
 		textByPart:            make(map[responsesTextPart]*strings.Builder),
+		thinkingJoiners:       make(map[int]ReasoningJoiner),
 		Created:               time.Now().Unix(),
 	}
 }
@@ -261,9 +278,9 @@ func ResponsesEventToAnthropicEvents(
 		return resToAnthHandleCreated(evt, state)
 	case "response.output_item.added":
 		return resToAnthHandleOutputItemAdded(evt, state)
-	case "response.output_text.delta":
+	case "response.output_text.delta", "response.refusal.delta":
 		return resToAnthHandleTextDelta(evt, state)
-	case "response.output_text.done":
+	case "response.output_text.done", "response.refusal.done":
 		return resToAnthHandleTextDone(evt, state)
 	case "response.function_call_arguments.delta",
 		// custom/freeform 工具的输入增量与 function_call 参数增量同形。
@@ -302,7 +319,9 @@ func FinalizeResponsesAnthropicStream(state *ResponsesEventToAnthropicState) []A
 	events = append(events, closeCurrentBlock(state)...)
 
 	stopReason := "end_turn"
-	if state.HasToolCall {
+	if state.refused {
+		stopReason = "refusal"
+	} else if state.HasToolCall {
 		stopReason = "tool_use"
 	}
 
@@ -442,11 +461,15 @@ func resToAnthHandleTextDelta(evt *ResponsesStreamEvent, state *ResponsesEventTo
 }
 
 func resToAnthTextPartOf(evt *ResponsesStreamEvent) responsesTextPart {
-	return responsesTextPart{OutputIndex: evt.OutputIndex, ContentIndex: evt.ContentIndex}
+	return responsesTextPart{OutputIndex: evt.OutputIndex, ContentIndex: evt.ContentIndex, Refusal: evt.Type == "response.refusal.delta" || evt.Type == "response.refusal.done"}
 }
 
 // resToAnthEmitText 按需开启文本块，并登记已交付片段以供 done 对账。
 func resToAnthEmitText(text string, part responsesTextPart, state *ResponsesEventToAnthropicState) []AnthropicStreamEvent {
+	if state.MessageStopSent {
+		return nil
+	}
+	state.refused = state.refused || part.Refusal
 	if text == "" {
 		return nil
 	}
@@ -476,7 +499,11 @@ func resToAnthEmitText(text string, part responsesTextPart, state *ResponsesEven
 		state.textByPart[part] = delivered
 	}
 	_, _ = delivered.WriteString(text)
-	state.textDelivered = true
+	if part.Refusal {
+		state.refusalDelivered = true
+	} else {
+		state.textDelivered = true
+	}
 
 	idx := state.ContentBlockIndex
 	events = append(events, AnthropicStreamEvent{
@@ -493,7 +520,11 @@ func resToAnthEmitText(text string, part responsesTextPart, state *ResponsesEven
 // resToAnthRecoverText 只补已输出前缀之后的尾文；不匹配时不重发正文。
 func resToAnthRecoverText(text string, part responsesTextPart, state *ResponsesEventToAnthropicState) []AnthropicStreamEvent {
 	builder, known := state.textByPart[part]
-	if !known && state.textDelivered {
+	alreadyDelivered := state.textDelivered
+	if part.Refusal {
+		alreadyDelivered = state.refusalDelivered
+	}
+	if !known && alreadyDelivered {
 		// 已输出正文但无法匹配片段身份时保守跳过，避免重复回答。
 		return nil
 	}
@@ -515,7 +546,13 @@ func resToAnthHandleTextDone(evt *ResponsesStreamEvent, state *ResponsesEventToA
 		return resToAnthHandleBlockDone(state)
 	}
 
-	events := resToAnthRecoverText(evt.Text, resToAnthTextPartOf(evt), state)
+	part := resToAnthTextPartOf(evt)
+	text := evt.Text
+	if part.Refusal {
+		state.refused = true
+		text = evt.Refusal
+	}
+	events := resToAnthRecoverText(text, part, state)
 	return append(events, resToAnthHandleBlockDone(state)...)
 }
 
@@ -624,12 +661,16 @@ func resToAnthHandleReasoningDelta(evt *ResponsesStreamEvent, state *ResponsesEv
 		return nil
 	}
 
+	joiner := state.thinkingJoiners[blockIdx]
+	thinking := joiner.Join(evt.OutputIndex, evt.SummaryIndex, evt.Delta)
+	state.thinkingJoiners[blockIdx] = joiner
+
 	return []AnthropicStreamEvent{{
 		Type:  "content_block_delta",
 		Index: &blockIdx,
 		Delta: &AnthropicDelta{
 			Type:     "thinking_delta",
-			Thinking: evt.Delta,
+			Thinking: thinking,
 		},
 	}}
 }
@@ -724,21 +765,23 @@ func resToAnthHandleWebSearchDone(evt *ResponsesStreamEvent, state *ResponsesEve
 // resToAnthRecoverTerminalText 恢复仅在终态 output 中提供的正文。
 // 只有此前未交付正文时才恢复，因为终态数组索引与增量索引不保证一致。
 func resToAnthRecoverTerminalText(evt *ResponsesStreamEvent, state *ResponsesEventToAnthropicState) []AnthropicStreamEvent {
-	if state.textDelivered || evt.Response == nil {
+	if evt.Response == nil {
 		return nil
 	}
 
+	textDelivered, refusalDelivered := state.textDelivered, state.refusalDelivered
 	var events []AnthropicStreamEvent
 	for outputIndex, item := range evt.Response.Output {
 		if item.Type != "message" {
 			continue
 		}
 		for contentIndex, content := range item.Content {
-			if content.Type != "output_text" {
+			refusal := content.Type == "refusal"
+			if (refusal && refusalDelivered) || (!refusal && textDelivered) {
 				continue
 			}
-			part := responsesTextPart{OutputIndex: outputIndex, ContentIndex: contentIndex}
-			events = append(events, resToAnthEmitText(content.Text, part, state)...)
+			part := responsesTextPart{OutputIndex: outputIndex, ContentIndex: contentIndex, Refusal: refusal}
+			events = append(events, resToAnthEmitText(anthropicMessageText(content), part, state)...)
 		}
 	}
 	if len(events) > 0 {
@@ -756,7 +799,7 @@ func resToAnthHandleCompleted(evt *ResponsesStreamEvent, state *ResponsesEventTo
 	events = append(events, closeCurrentBlock(state)...)
 	events = append(events, resToAnthRecoverTerminalText(evt, state)...)
 
-	stopReason := "end_turn"
+	stopReason := responsesStatusToAnthropicStopReason(evt.Response, state.HasToolCall, state.refused)
 	if evt.Usage != nil {
 		usage := anthropicUsageFromResponsesUsage(evt.Usage)
 		state.InputTokens = usage.InputTokens
@@ -764,24 +807,12 @@ func resToAnthHandleCompleted(evt *ResponsesStreamEvent, state *ResponsesEventTo
 		state.CacheReadInputTokens = usage.CacheReadInputTokens
 		state.CacheCreationInputTokens = usage.CacheCreationInputTokens
 	}
-	if evt.Response != nil {
-		if evt.Response.Usage != nil {
-			usage := anthropicUsageFromResponsesUsage(evt.Response.Usage)
-			state.InputTokens = usage.InputTokens
-			state.OutputTokens = usage.OutputTokens
-			state.CacheReadInputTokens = usage.CacheReadInputTokens
-			state.CacheCreationInputTokens = usage.CacheCreationInputTokens
-		}
-		switch evt.Response.Status {
-		case "incomplete":
-			if evt.Response.IncompleteDetails != nil && evt.Response.IncompleteDetails.Reason == "max_output_tokens" {
-				stopReason = "max_tokens"
-			}
-		case "completed":
-			if state.HasToolCall {
-				stopReason = "tool_use"
-			}
-		}
+	if evt.Response != nil && evt.Response.Usage != nil {
+		usage := anthropicUsageFromResponsesUsage(evt.Response.Usage)
+		state.InputTokens = usage.InputTokens
+		state.OutputTokens = usage.OutputTokens
+		state.CacheReadInputTokens = usage.CacheReadInputTokens
+		state.CacheCreationInputTokens = usage.CacheCreationInputTokens
 	}
 
 	events = append(events,

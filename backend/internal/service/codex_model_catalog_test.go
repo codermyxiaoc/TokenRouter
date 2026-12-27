@@ -14,7 +14,7 @@ import (
 func TestCodexCatalogSyncAndAccountBinding(t *testing.T) {
 	const manifest = `{"models":[
       {"slug":"gpt-6.3-astra","display_name":" GPT 6.3 ","context_window":260000,"max_context_window":1050000,
-       "input_modalities":["text","image"],"instructions":"private-instructions","model_messages":"hidden"},
+       "input_modalities":["text/plain","image/png","image/jpeg"],"service_tiers":[{"id":"priority","name":"Fast","private_key":"not-public"},{"id":"priority"}],"instructions":"private-instructions","model_messages":"hidden"},
       {"slug":"test-model","context_window":"800","max_context_window":-1,"display_name":false},
       {"slug":"only-max","context_window":1.5,"max_context_window":32000}]}`
 	upstream := &httpUpstreamRecorder{resp: &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(manifest))}}
@@ -27,6 +27,7 @@ func TestCodexCatalogSyncAndAccountBinding(t *testing.T) {
 	require.ElementsMatch(t, []string{"gpt-6.3-astra", "test-model", "only-max"}, result.Models)
 	meta := result.Metadata["gpt-6.3-astra"]
 	require.Equal(t, "GPT 6.3", meta.DisplayName)
+	require.Equal(t, []CodexServiceTier{{ID: "priority", Name: "Fast"}}, meta.ServiceTiers)
 	require.EqualValues(t, 260000, meta.ContextWindow)
 	require.EqualValues(t, 1050000, meta.MaxContextWindow)
 	require.ElementsMatch(t, []string{"text", "image"}, meta.InputModalities)
@@ -43,6 +44,7 @@ func TestCodexCatalogSyncAndAccountBinding(t *testing.T) {
 	require.True(t, info["draw"].Image)
 	require.Equal(t, "GPT 6.3", info["gpt-6.3-astra"].DisplayName)
 	require.Empty(t, info["assistant"].DisplayName)
+	require.Equal(t, meta.ServiceTiers, info["assistant"].ServiceTiers)
 	require.EqualValues(t, 260000, info["assistant"].ContextWindow)
 	account.Credentials["chatgpt_account_id"] = "workspace-b"
 	_, stale := OpenAIAccountTestCatalog(t.Context(), &account, ids)
@@ -193,4 +195,15 @@ func TestCodexCatalogImageConditions(t *testing.T) {
 			require.Equal(t, tc.wantImage, catalog["gpt-image-2"].Image)
 		})
 	}
+}
+
+func TestCodexCatalogCommonServiceTiers(t *testing.T) {
+	catalog := make(CodexModelCatalog)
+	catalog.Merge("model", CodexModelInfo{ServiceTiers: []CodexServiceTier{{ID: "priority", Name: "Fast"}, {ID: "ultrafast"}}})
+	catalog.Merge("model", CodexModelInfo{ServiceTiers: []CodexServiceTier{{ID: "priority", Name: "Priority"}}})
+	require.Equal(t, []CodexServiceTier{{ID: "priority", Name: "Fast"}}, catalog["model"].ServiceTiers)
+	// 未知账号不能继承其他账号声明的优先档。
+	catalog.Merge("model", CodexModelInfo{})
+	require.NotNil(t, catalog["model"].ServiceTiers)
+	require.Empty(t, catalog["model"].ServiceTiers)
 }

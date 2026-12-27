@@ -426,7 +426,7 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 		ReasoningEffort:   result.ReasoningEffort,
 		RequestedReasoningEffort: coalesceRequestedReasoningEffort(
 			result.RequestedReasoningEffort,
-			CanonicalRequestedReasoningEffort(input.RequestBody, input.OriginalModel, input.ChannelMappedModel),
+			ResolveRequestedReasoningEffort(input.RequestBody, input.OriginalModel, firstNonEmpty(result.UpstreamModel, input.ChannelMappedModel, result.Model)),
 		),
 		InboundEndpoint:        optionalTrimmedStringPtr(input.InboundEndpoint),
 		UpstreamEndpoint:       optionalTrimmedStringPtr(input.UpstreamEndpoint),
@@ -719,7 +719,7 @@ func (s *OpenAIGatewayService) calculateOpenAIRecordUsageCostAt(
 			if candidate == "" {
 				continue
 			}
-			cost, err := s.calculateOpenAIRecordUsageTokenCostAt(
+			cost, err := s.calculateOpenAIRecordUsageTokenCostWithImages(
 				ctx,
 				apiKey,
 				candidate,
@@ -728,6 +728,7 @@ func (s *OpenAIGatewayService) calculateOpenAIRecordUsageCostAt(
 				tokens,
 				serviceTier,
 				forwardResultReasoningEffort(result),
+				result,
 			)
 			if err == nil {
 				tokenCost = cost
@@ -821,9 +822,29 @@ func (s *OpenAIGatewayService) calculateOpenAIRecordUsageTokenCostAt(
 	serviceTier string,
 	reasoningEffort string,
 ) (*CostBreakdown, error) {
+	return s.calculateOpenAIRecordUsageTokenCostWithImages(ctx, apiKey, billingModel, multiplier, pricingAt, tokens, serviceTier, reasoningEffort, nil)
+}
+
+func (s *OpenAIGatewayService) calculateOpenAIRecordUsageTokenCostWithImages(
+	ctx context.Context,
+	apiKey *APIKey,
+	billingModel string,
+	multiplier float64,
+	pricingAt time.Time,
+	tokens UsageTokens,
+	serviceTier string,
+	reasoningEffort string,
+	result *OpenAIForwardResult,
+) (*CostBreakdown, error) {
 	if s.resolver != nil && apiKey.Group != nil {
 		gid := apiKey.Group.ID
+		resolved := s.resolver.Resolve(ctx, PricingInput{Model: billingModel, GroupID: &gid, Group: apiKey.Group})
+		// 已确认没有出图时不收按图费用，搜索、令牌与按请求结算保持原逻辑。
+		if result != nil && result.ImageCount == 0 && !result.ImageCountUnmeasured && tokens.ImageOutputTokens == 0 && resolved != nil && resolved.Mode == BillingModeImage {
+			return &CostBreakdown{BillingMode: string(BillingModeImage)}, nil
+		}
 		return s.billingService.CalculateCostUnified(CostInput{
+			Resolved:        resolved,
 			Ctx:             ctx,
 			Model:           billingModel,
 			GroupID:         &gid,

@@ -64,6 +64,17 @@ func classifyOpenAITransportError(err error) openAITransportErrorClass {
 	return openAITransportErrorClass{}
 }
 
+// 代理认证错误需人工介入，网络不可达只短暂避让；偶发断流不冷却账号。
+func (class openAITransportErrorClass) cooldown() time.Duration {
+	if !class.Persistent {
+		return 0
+	}
+	if class.ProxyAuth {
+		return openAITransportErrorTempUnschedDuration
+	}
+	return openAITransportReachabilityCooldown
+}
+
 // classifyUpstreamTransportError 兼容网关通用传输错误处理，复用 OpenAI 的持久故障判定。
 func classifyUpstreamTransportError(err error) openAITransportErrorClass {
 	return classifyOpenAITransportError(err)
@@ -116,8 +127,8 @@ func (s *OpenAIGatewayService) handleOpenAIUpstreamTransportError(ctx context.Co
 	class := classifyOpenAITransportError(err)
 	if class.Persistent && account != nil && (!account.IsPoolMode() || (account.IsOpenAI() && class.ProxyAuth)) {
 		duration := openAITransportErrorTempUnschedDuration
-		if account.IsOpenAI() && !class.ProxyAuth {
-			duration = openAITransportReachabilityCooldown
+		if account.IsOpenAI() {
+			duration = class.cooldown()
 		}
 		s.tempUnscheduleOpenAITransportError(ctx, account, safeErr, duration)
 	}

@@ -63,7 +63,7 @@ func (s *GatewayService) resolveGatewayCatalog(ctx context.Context, groupID *int
 	}
 
 	baseModels := s.GetAvailableModels(ctx, groupID, platform)
-	accounts, err := s.listRequestableModelAccounts(ctx, groupID)
+	accounts, err := s.modelCatalogAccounts(ctx, groupID, platform, s.useSharedModelCatalog(ctx, platform))
 	if err != nil {
 		slog.Warn("failed to load accounts for requestable model resolution",
 			"group_id", derefGroupID(groupID),

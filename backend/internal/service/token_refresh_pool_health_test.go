@@ -916,6 +916,7 @@ func TestTokenRefreshService_ParentCancellationStopsRetryWithoutAccountMutation(
 
 func TestTokenRefreshService_LateSuccessPastAttemptDeadlineIsRejected(t *testing.T) {
 	repo := &poolHealthAccountRepo{}
+	// 等待请求取消后再返回成功凭证，避免依赖固定延迟。
 	refresher := &poolHealthRefresher{
 		delay:         30 * time.Millisecond,
 		ignoreContext: true,

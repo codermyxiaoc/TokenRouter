@@ -200,6 +200,7 @@ func (s *OpenAIGatewayService) bufferChatCompletionsAsResponses(
 	c.JSON(http.StatusOK, responsesResp)
 
 	return &OpenAIForwardResult{
+		ImageCountUnmeasured:        true,
 		RequestID:                   requestID,
 		UpstreamHeaders:             resp.Header,
 		Usage:                       usage,
@@ -323,6 +324,7 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 			return nil, streamErr
 		}
 		return &OpenAIForwardResult{
+			ImageCountUnmeasured:        true,
 			RequestID:                   requestID,
 			UpstreamHeaders:             resp.Header,
 			Usage:                       scan.Usage,
@@ -357,6 +359,7 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 	}
 
 	return &OpenAIForwardResult{
+		ImageCountUnmeasured:        true,
 		RequestID:                   requestID,
 		UpstreamHeaders:             resp.Header,
 		Usage:                       scan.Usage,

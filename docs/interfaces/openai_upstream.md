@@ -177,7 +177,13 @@ Chat 转 Responses 保留 `developer` 角色；指定函数的 `tool_choice` 转
 
 OpenAI OAuth 重放包含 `web_search_call` 的历史且没有声明搜索工具时，仅补充 `external_web_access=false` 的历史工具声明。普通 Responses 放在顶层 `tools`，Responses Lite 放入输入的 `additional_tools`，并保持末尾压缩触发项位置。原请求没有工具且选择为缺省、auto 或 none 时固定 `tool_choice=none`，保留调用方的禁用工具意图；已存在工具或强制选择不被覆盖。API Key、其它平台和旧 `/responses/compact` 报文不执行该修复。
 
+发往官方 OpenAI 或 ChatGPT OAuth 的历史消息会预先移除 `reasoning.content`。自建兼容端点保留这个字段，只有上游明确拒绝该字段才按已有规则清理重试。API Key 能力探测只对兼容站点补充 Codex 身份，官方站点使用普通 API 身份。
+
+第三方 Responses 端点返回明确的账号绑定历史错误时，可在原账号做一次无加密历史的重试。请求仍需 `previous_response_id`、会话、文件、容器或其他账号引用时不重试。仅因账号不同而被拒的密文不纳入失效摘要。
+
 ### 远程压缩协议
+
+WS→HTTP 桥接完成一轮后消费 `compaction_trigger`，重试期间保留原命令。收到压缩结果时，两条历史回放路径均从压缩窗口恢复，保留紧随其后的配置更新。没有结果时保留原上下文，不把命令带到下一轮。
 
 TokenRouter 同时兼容原生 Remote Compaction V2 和旧版 Compact 端点。两者共享 compaction 输出语义，但请求路径、传输方式、账号能力设置和模型改写边界不同：
 
@@ -266,7 +272,9 @@ WebSocket 首轮按建连时的身份和计费资格准入。标准模式下每�
 
 启用抢占的 OAuth WS 模式中，同作用域新连接取代旧连接时，先尝试发送 1013 关闭帧，再在有界时间内取消旧上下文；旧请求清理不得删除新 owner。不同线程、任务类型、API Key 或分组不互相抢占。明确配置为 HTTP bridge（包括全局默认模式）或 passthrough 时不登记该抢占；HTTP bridge 不继承或发布原生 WS socket/turn-state。`ctx_pool` 根据最终归一化报文大小自动转 HTTP bridge 时，外层抢占登记仍沿用原条件，不使用原始帧大小提前猜测最终传输方式。
 
-turn-state、会话连接和失效密文 lineage 的读写/清理统一使用本轮执行作用域；response ID 对应账号、连接、HTTP 所有者及跨分组归属仍保持原维度。纯 HTTP 的签发账号来源追踪也优先使用原始作用域，防止同 session 不同任务互相覆盖来源；无作用域时保留旧显式会话回退。该追踪仍只剥离已知来自其它账号的客户端回带值，不主动注入 WS 状态。
+上游返回 `invalid_encrypted_content` 时，优先按错误中可定位的密文摘要清理。精准定位的失效记录只在同一组、API Key 和上游账号下跨线程复用。未定位时记录限定于当前执行作用域和上游账号。账号切换后不剥离在另一个账号上仍可用的密文。
+
+turn-state 和会话连接的读写及清理使用本轮执行作用域。response ID 对应账号、连接、HTTP 所有者及跨分组归属仍保持原维度。纯 HTTP 的签发账号来源追踪也优先使用原始作用域，防止同 session 不同任务互相覆盖来源；无作用域时保留旧显式会话回退。该追踪仍只剥离已知来自其它账号的客户端回带值，不主动注入 WS 状态。
 
 会话状态主要在有容量和 TTL 限制的进程内存中，Redis 只共享必要的抢占 owner 等原有记录；不需要数据库迁移或全库清理。新旧版本的抢占键不同，多实例应统一更新并让旧 WS 连接排空后重连，不能依赖混合版本实现一致抢占。已输出内容或观测用量后禁止重放、错误事实留痕与幂等结算规则仍适用。
 
@@ -304,7 +312,7 @@ Astra 的 Ultrafast 为独立服务档，对最终普通 token 价按模型专�
 
 GPT-6.2 Sol/Astra（同步上游 v0.2.23）：Sol 与 6.1 Sol 同价，Astra 为输入 8、输出 40、缓存写 10、缓存读 0.4 美元/百万 Token，Fast 2 倍，272K 长上下文门槛；推理档位只接受 low 到 max，none/minimal 返回 400；订阅账号的上游成本与 6.1 Sol 一样豁免长上下文费用。
 
-OpenAI 流式空闲超时以最后一次读取时间为准重新计时（不再按 Ticker 周期多等）。模型尚未向客户端输出、也没有可计费结果时空闲超时，换一个账号重试，并计入首字换号预算（最多换号一次）；已有输出时仍返回 `stream_timeout`（同步上游 v0.2.23）。上游权威声明降为 Fast/priority/default/Flex 时按更低档计费；OAuth/Codex 的 default 回显仍遵守现有非权威规则，不因此误降档。
+OpenAI 流式空闲超时以最后一次读取时间为准重新计时（不再按 Ticker 周期多等）。模型尚未向客户端输出、也没有可计费结果时空闲超时，允许更换账号重试，HTTP Responses 使用 `gateway.openai_first_output_timeout_max_switches` 指定的首字换号预算（默认 1 次，可设 1 至 3 次）；已有输出时仍返回 `stream_timeout`（同步上游 v0.2.23）。上游权威声明降为 Fast/priority/default/Flex 时按更低档计费；OAuth/Codex 的 default 回显仍遵守现有非权威规则，不因此误降档。
 
 `gpt-6-sol`、`gpt-6-luna` 使用独立模型身份，支持 `none/low/medium/high/xhigh/max`，官方默认 `medium`。原生 Responses 请求中的显式 `none` 在自定义 API Key 上游地址也保持原值；Messages 转换到 Responses 时，两款模型仅在有效档位为 `none` 时保留采样参数。目录和客户端配置扩展不改变旧默认模型，也不改变管理员选择的上游协议。官方要求带工具的 Chat Completions 使用 `reasoning_effort=none`；其余推理档位的工具调用应走 Responses，网关不静默降低推理强度以强行适配 Chat。依据：[Sol 模型说明](https://developers.openai.com/api/docs/models/gpt-6-sol)、[Luna 模型说明](https://developers.openai.com/api/docs/models/gpt-6-luna)。
 
@@ -319,6 +327,12 @@ API Key 的普通调度能力只表达 `text_generation` 与 `embeddings` 工作
 Images API 的流式与非流式上游请求都脱离客户端请求取消信号继续执行，并由上游响应超时控制最终回收。生图属于长耗时且上游可能已经产生实际成本的媒体任务；客户端中途断开不能取消上游并丢失已完成图片的计费结果。下游写失败不改变图片产出和结算事实。
 
 ## 额度与调度
+
+`/alpha/search` 的 `gateway.alpha_search.max_concurrent_per_user` 默认值为 3，设为 0 关闭。每个进程按用户合并全部 API Key 计数，最多再排队两倍的请求。等待上限由 `gateway.alpha_search.wait_timeout_seconds` 设置，默认 15 秒。队满或超时返回 429，等待期间不占通用并发名额。
+
+会话绑定的账号仅因临时切换模型而不支持本次请求时，基础调度和高级调度允许临时使用同组其他合格账号，排队准入后也不改写原绑定。绑定仍受分组、隐私、端点、传输能力和运行状态校验。
+
+流内结构化错误码或类型 `usage_limit_reached` 视为额度耗尽。没有重置时间时按现有限流兜底冷却，不缩短已明确的更长恢复时间。OpenAI OAuth 直接使用普通换号预算，跳过同账号短时重试。
 
 Codex 额度评分先读取规范化的 5h/7d 窗口；只有规范字段缺失时，才按上游窗口长度把 primary/secondary 映射到对应窗口。用量和 reset 来自同一窗口，相对 reset 必须以已记录的采样时间为基准，不能每次查询都从当前时刻重新顺延。额度评分及诊断使用规范窗口及原始兜底；自动暂停保留既有规范窗口用量读取，双方复用相对 reset 的采样锚定规则。调度优先采用未来的规范 5h reset，再回退已有 SessionWindowEnd，其它平台窗口不受影响。
 
@@ -374,6 +388,10 @@ Chat、Messages 使用 Responses 上游时，流式与聚合响应都遵守相�
 
 <a id="openai_stream_failover_observation"></a>
 ### 流式首输出与恢复观测
+
+在已经输出内容后收到裸错误并断流时，网关向客户端合成带 `event: response.failed` 的终态。JSON 中仍携带事件类型、原始序号和可用的响应标识。命中管理员错误规则时仅修改对外消息。运维侧按观测到的流读取、HTTP/2 中断及流截断错误归因上游，不能把合成的语义状态当作上游返回的 HTTP 状态。
+
+Chat、Responses 排队时使用 SSE 注释心跳。桥接 Chat 或 Messages 的读流失败仅在没有业务输出、没有可计费用量且客户端仍在线时允许换号。传输失败耗尽后返回稳定的错误分类，Ops 归因上游。已提交 SSE 时，错误透传规则只能改写终止帧的文案，保留原始错误码、类型与序号。纯心跳后命中规则时也按原协议补发流内错误。Messages 只发送一次完整的 `event: error`。
 
 已知 `queued`、metadata 和无语义的完成标记可作为安全前导；工具 delta 必须同时缺少有效调用身份、名称、参数及未知字段才视为空，重复 JSON 字段和未知结构仍阻止重放。短暂 `server_is_overloaded` 的 `Retry-After`/`Retry-After-Ms` 重试提示最多等待八秒；有限正数字在转为整数时长前裁剪，避免极大值溢出后立即重试，`NaN`、无穷大及非正数字忽略并继续查找其它有效提示，不因前导事件提前消耗重试资格；已有语义输出或实际用量的请求继续禁止重放。
 

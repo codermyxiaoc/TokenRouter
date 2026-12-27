@@ -15,6 +15,17 @@ import (
 
 // ResponsesToChatCompletions 将文本、拒绝内容和函数调用分别写入 Chat 对应字段。
 func ResponsesToChatCompletions(resp *ResponsesResponse, model string) *ChatCompletionsResponse {
+	return ResponsesToChatCompletionsWithOptions(resp, model, ResponsesToChatCompletionsOptions{})
+}
+
+// 根据调用方协议决定如何输出思考内容。
+type ResponsesToChatCompletionsOptions struct {
+	// 同步输出 Claude 签名思考。
+	AnthropicReasoningDetails bool
+}
+
+// 按指定选项生成 Chat 响应。
+func ResponsesToChatCompletionsWithOptions(resp *ResponsesResponse, model string, opts ResponsesToChatCompletionsOptions) *ChatCompletionsResponse {
 	id := resp.ID
 	if id == "" {
 		id = generateChatCmplID()
@@ -31,11 +42,13 @@ func ResponsesToChatCompletions(resp *ResponsesResponse, model string) *ChatComp
 	var contentText string
 	var refusalText string
 	var reasoningText string
+	var reasoningJoiner ReasoningJoiner
+	var reasoningDetails []ChatReasoningDetail
 	var toolCalls []ChatToolCall
 	var annotations []ChatAnnotation
 	textRuneOffset := 0
 
-	for _, item := range resp.Output {
+	for index, item := range resp.Output {
 		switch item.Type {
 		case "message":
 			for _, part := range item.Content {
@@ -78,7 +91,12 @@ func ResponsesToChatCompletions(resp *ResponsesResponse, model string) *ChatComp
 				},
 			})
 		case "reasoning":
-			reasoningText += responsesReasoningText(item)
+			reasoningText += responsesReasoningText(&reasoningJoiner, index, item)
+			if opts.AnthropicReasoningDetails {
+				if detail, ok := anthropicThinkingReasoningDetail(item.EncryptedContent, len(reasoningDetails)); ok {
+					reasoningDetails = append(reasoningDetails, detail)
+				}
+			}
 		case "web_search_call":
 			// silently consumed — results already incorporated into text output
 		}
@@ -98,6 +116,9 @@ func ResponsesToChatCompletions(resp *ResponsesResponse, model string) *ChatComp
 	if reasoningText != "" {
 		msg.ReasoningContent = reasoningText
 	}
+	if len(reasoningDetails) > 0 {
+		msg.ReasoningDetails, _ = json.Marshal(reasoningDetails)
+	}
 
 	finishReason := responsesStatusToChatFinishReason(resp.Status, resp.IncompleteDetails, toolCalls)
 
@@ -110,6 +131,19 @@ func ResponsesToChatCompletions(resp *ResponsesResponse, model string) *ChatComp
 	out.Usage = chatUsageFromResponsesUsage(resp.Usage)
 
 	return out
+}
+
+const anthropicReasoningDetailFormat = "anthropic-claude-v1"
+
+// 将内部封装恢复为可由兼容客户端原样回传的思考记录。
+func anthropicThinkingReasoningDetail(encrypted string, index int) (ChatReasoningDetail, bool) {
+	if !strings.HasPrefix(encrypted, anthropicThinkingEnvelopePrefix) {
+		return ChatReasoningDetail{}, false
+	}
+	if _, err := decodeAnthropicThinking(encrypted); err != nil {
+		return ChatReasoningDetail{}, false
+	}
+	return ChatReasoningDetail{Type: "reasoning.encrypted", Data: encrypted, Format: anthropicReasoningDetailFormat, Index: index}, true
 }
 
 func responsesStatusToChatFinishReason(status string, details *ResponsesIncompleteDetails, toolCalls []ChatToolCall) string {
@@ -151,12 +185,16 @@ type ResponsesEventToChatState struct {
 	Finalized              bool        // true after finish chunk has been emitted
 	NextToolCallIndex      int         // next sequential tool_call index to assign
 	OutputIndexToToolIndex map[int]int // Responses output_index → Chat tool_calls index
+	reasoningJoiner        ReasoningJoiner
 	IncludeUsage           bool
 	Usage                  *ChatUsage
 
 	// XAIServerSideSearch 由上游为 xAI 的调用方设置：IsServerSideSearchCall 命中的
 	// custom_tool_call 由 xAI 自行执行，不转换为客户端工具调用。
 	XAIServerSideSearch bool
+	// 输出带签名的 Claude 思考块。
+	AnthropicReasoningDetails bool
+	NextReasoningIndex        int // 下一条签名思考记录的索引
 }
 
 // NewResponsesEventToChatState returns an initialised stream state.
@@ -181,7 +219,12 @@ func ResponsesEventToChatChunks(evt *ResponsesStreamEvent, state *ResponsesEvent
 	case "response.refusal.delta":
 		return resToChatHandleRefusalDelta(evt, state)
 	case "response.output_item.added":
+		if evt.OutputIndex == state.reasoningJoiner.item {
+			state.reasoningJoiner.item = -1 // 同一索引已用于其他输出项
+		}
 		return resToChatHandleOutputItemAdded(evt, state)
+	case "response.output_item.done":
+		return resToChatHandleOutputItemDone(evt, state)
 	case "response.function_call_arguments.delta",
 		// custom/freeform 工具（如新版 apply_patch）的输入增量与 function_call 参数增量同形，
 		// 均按 OutputIndex 累加到对应工具调用。
@@ -346,6 +389,23 @@ func resToChatHandleOutputItemAdded(evt *ResponsesStreamEvent, state *ResponsesE
 	})}
 }
 
+// 等待输出项完成才发送完整签名。
+func resToChatHandleOutputItemDone(evt *ResponsesStreamEvent, state *ResponsesEventToChatState) []ChatCompletionsChunk {
+	if !state.AnthropicReasoningDetails || evt.Item == nil || evt.Item.Type != "reasoning" {
+		return nil
+	}
+	detail, ok := anthropicThinkingReasoningDetail(evt.Item.EncryptedContent, state.NextReasoningIndex)
+	if !ok {
+		return nil
+	}
+	state.NextReasoningIndex++
+	raw, err := json.Marshal([]ChatReasoningDetail{detail})
+	if err != nil {
+		return nil
+	}
+	return []ChatCompletionsChunk{makeChatDeltaChunk(state, ChatDelta{ReasoningDetails: raw})}
+}
+
 func resToChatHandleFuncArgsDelta(evt *ResponsesStreamEvent, state *ResponsesEventToChatState) []ChatCompletionsChunk {
 	if evt.Delta == "" {
 		return nil
@@ -370,7 +430,7 @@ func resToChatHandleReasoningDelta(evt *ResponsesStreamEvent, state *ResponsesEv
 	if evt.Delta == "" {
 		return nil
 	}
-	reasoning := evt.Delta
+	reasoning := state.reasoningJoiner.Join(evt.OutputIndex, evt.SummaryIndex, evt.Delta)
 	return []ChatCompletionsChunk{makeChatDeltaChunk(state, ChatDelta{ReasoningContent: &reasoning})}
 }
 

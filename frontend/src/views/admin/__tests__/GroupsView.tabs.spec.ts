@@ -320,6 +320,20 @@ describe.each(['create', 'edit'] as const)('GroupsView %s tabs', mode => {
       [`${media === 'image' ? 'video' : 'image'}_subscription_rate_priority`]: false })
   })
 
+  it('Gemini 分组显示并保存搜索价，不展示 Grok 语音控件', async () => {
+    const wrapper = await open(mode, 'gemini', { search_price_per_1k: 6 })
+    await tab(wrapper, 'pricing')
+    const price = wrapper.get('[data-testid="' + mode + '-search-price"]')
+    expect(price.isVisible()).toBe(true)
+    expect((price.element as HTMLInputElement).value).toBe(mode === 'create' ? '' : '6')
+    expect(wrapper.find('[data-testid="' + mode + '-audio-realtime-price"]').exists()).toBe(false)
+    await price.setValue('14')
+    await wrapper.get('#' + mode + '-group-form').trigger('submit')
+    await flushPromises()
+    const payload = mode === 'create' ? groups.create.mock.calls[0]?.[0] : groups.update.mock.calls[0]?.[1]
+    expect(payload.search_price_per_1k).toBe(14)
+  })
+
   it('新建和旧配置保存时订阅倍率优先默认关闭', async () => {
     const wrapper = await open(mode, 'grok')
     await wrapper.get(`#${mode}-group-form`).trigger('submit')

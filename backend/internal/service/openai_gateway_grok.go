@@ -73,7 +73,10 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 	}
 	setGrokResponsesClientToolMapping(c, clientToolMapping)
 	// xAI 没有原生 /responses/compact；改成普通 Responses 摘要轮次，响应阶段再封装为 compaction 条目。
-	if isOpenAIResponsesCompactPath(c) {
+	isCompact := isGrokCompactRequest(c, body)
+	clientStream := reqStream
+	upstreamStream := reqStream && !isCompact
+	if isCompact {
 		patchedBody, err = buildGrokCompactRequestBody(patchedBody)
 		if err != nil {
 			return nil, err
@@ -82,11 +85,14 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 	// 从 xAI 实际接收的请求派生身份，使 Codex Responses Lite 的 additional_tools
 	// 成为稳定工具前缀的一部分。若 Claude Code session 只存在于 metadata.user_id，
 	// 则在 metadata 被剥离前使用原始请求保留该身份。
-	cacheIdentityBody := patchedBody
-	if extractClaudeCodeSessionIDFromPayload(body) != "" {
-		cacheIdentityBody = body
+	cacheIdentity := ""
+	if !isCompact {
+		cacheIdentityBody := patchedBody
+		if extractClaudeCodeSessionIDFromPayload(body) != "" {
+			cacheIdentityBody = body
+		}
+		cacheIdentity = resolveGrokCacheIdentity(c, cacheIdentityBody, "", upstreamModel)
 	}
-	cacheIdentity := resolveGrokCacheIdentity(c, cacheIdentityBody, "", upstreamModel)
 	mixedCacheIntentBody := append([]byte(nil), patchedBody...)
 	patchedBody, err = applyGrokResponsesCacheIdentity(patchedBody, body, cacheIdentity, account.IsGrokOAuth())
 	if err != nil {
@@ -106,6 +112,12 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 
 	upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
 	defer releaseUpstreamCtx()
+
+	stopCompactKeepalive := func() {}
+	if isCompact && clientStream && !openAICompactClientWantsStream(c) && s.cfg != nil && s.cfg.Gateway.StreamKeepaliveInterval > 0 {
+		stopCompactKeepalive = startOpenAISSEKeepalive(c, time.Duration(s.cfg.Gateway.StreamKeepaliveInterval)*time.Second)
+	}
+	defer stopCompactKeepalive()
 
 	proxyURL := ""
 	if account.ProxyID != nil && account.Proxy != nil {
@@ -219,7 +231,7 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 	searchCount := 0
 	imageCount := 0
 	var imageOutputSizes []string
-	if reqStream {
+	if upstreamStream {
 		maxLineSize := defaultMaxLineSize
 		if s.cfg != nil && s.cfg.Gateway.MaxLineSize > 0 {
 			maxLineSize = s.cfg.Gateway.MaxLineSize
@@ -239,7 +251,10 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 		imageCount = streamResult.imageCount
 		imageOutputSizes = streamResult.imageOutputSizes
 	} else {
-		nonStreamResult, err := s.handleNonStreamingResponse(ctx, resp, c, account, originalModel, upstreamModel)
+		nonStreamResult, err := s.handleNonStreamingResponseWithOptions(ctx, resp, c, account, originalModel, upstreamModel, openAINonStreamingOptions{
+			convertGrokCompact: isCompact,
+			bridgeSSE:          isCompact && clientStream,
+		})
 		if err != nil {
 			return nil, err
 		}
@@ -264,7 +279,7 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 		UpstreamModel:         upstreamModel,
 		UpstreamResponseModel: observedUpstreamResponseModel(c),
 		ReasoningEffort:       reasoningEffort,
-		Stream:                reqStream,
+		Stream:                clientStream,
 		OpenAIWSMode:          false,
 		ResponseHeaders:       resp.Header.Clone(),
 		Duration:              time.Since(startTime),

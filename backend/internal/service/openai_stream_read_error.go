@@ -1,10 +1,13 @@
 package service
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
 	"strings"
+
+	"github.com/gin-gonic/gin"
 )
 
 const (
@@ -52,6 +55,32 @@ func shouldClassifyOpenAIUpstreamStreamReadError(err error, contexts ...context.
 		}
 	}
 	return true
+}
+
+// 本地行长度上限不属于可切换账号恢复的上游传输错误。
+func isOpenAIUpstreamStreamReadFailure(err error, contexts ...context.Context) bool {
+	return !errors.Is(err, bufio.ErrTooLong) && shouldClassifyOpenAIUpstreamStreamReadError(err, contexts...)
+}
+
+// 已有输出后只记录上游读取失败，避免重复向客户端写错误。
+func (s *OpenAIGatewayService) recordOpenAIStreamReadErrorAfterOutput(
+	c *gin.Context,
+	account *Account,
+	passthrough bool,
+	upstreamRequestID string,
+	err error,
+) {
+	var requestContext context.Context
+	if c != nil && c.Request != nil {
+		requestContext = c.Request.Context()
+	}
+	if !isOpenAIUpstreamStreamReadFailure(err, requestContext) {
+		return
+	}
+	s.recordOpenAIStreamUpstreamError(
+		c, account, passthrough, upstreamRequestID, openAIStreamFailedAfterOutputKind, nil,
+		"OpenAI stream disconnected before completion: "+err.Error(),
+	)
 }
 
 // OpenAIUpstreamStreamReadErrorDetails 返回上游流读取失败对应的稳定、安全对客分类。

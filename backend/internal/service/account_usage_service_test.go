@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -1251,6 +1253,154 @@ func TestShouldRefreshOpenAICodexSnapshot_SparkShadowIgnoresWSv2(t *testing.T) {
 	}
 	if shouldRefreshOpenAICodexSnapshot(normalNoWS, usage, now) {
 		t.Fatal("expected non-WSv2 normal account to skip codex probe refresh")
+	}
+}
+
+func TestShouldProbeOpenAICodexSnapshot_CooldownAndForceIsolation(t *testing.T) {
+	t.Parallel()
+
+	svc := &AccountUsageService{cache: NewUsageCache()}
+	base := time.Date(2026, 12, 24, 1, 0, 0, 0, time.UTC)
+
+	// 普通探测得到十分钟缓存。
+	if !svc.shouldProbeOpenAICodexSnapshot(101, base, false) {
+		t.Fatal("expected initial non-forced probe to be allowed")
+	}
+	if svc.shouldProbeOpenAICodexSnapshot(101, base.Add(openAIProbeCacheTTL-time.Second), false) {
+		t.Fatal("expected non-forced probe within openAIProbeCacheTTL to be throttled")
+	}
+
+	// 手动刷新不受普通探测缓存影响。
+	forceAt := base.Add(5 * time.Second)
+	if !svc.shouldProbeOpenAICodexSnapshot(101, forceAt, true) {
+		t.Fatal("expected manual force probe after non-forced probe to be allowed")
+	}
+
+	// 短时间重复手动刷新不会触发第二次上游探测。
+	if svc.shouldProbeOpenAICodexSnapshot(101, forceAt.Add(openAIForceProbeCooldown-time.Second), true) {
+		t.Fatal("expected repeated force probe within cooldown to be throttled")
+	}
+
+	// 普通探测应遵循最新一次成功刷新的时间。
+	if svc.shouldProbeOpenAICodexSnapshot(101, forceAt.Add(openAIProbeCacheTTL-time.Second), false) {
+		t.Fatal("expected non-forced probe within TTL after force probe to be throttled")
+	}
+
+	// 手动冷却期结束后允许再次刷新。
+	if !svc.shouldProbeOpenAICodexSnapshot(101, forceAt.Add(openAIForceProbeCooldown), true) {
+		t.Fatal("expected force probe after cooldown to be allowed")
+	}
+
+	// 普通缓存到期后重新探测。
+	if !svc.shouldProbeOpenAICodexSnapshot(101, forceAt.Add(openAIForceProbeCooldown+openAIProbeCacheTTL), false) {
+		t.Fatal("expected non-forced probe after TTL to be allowed")
+	}
+}
+
+func TestAccountUsageService_GetOpenAIUsage_FailedForceProbeDoesNotEnterCooldown(t *testing.T) {
+	t.Parallel()
+
+	observedAt := time.Now().Add(-2 * time.Hour).UTC().Truncate(time.Second)
+	svc := &AccountUsageService{cache: NewUsageCache()}
+	account := &Account{
+		ID:       4041,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeOAuth,
+		Extra: map[string]any{
+			"codex_7d_used_percent":  88.0,
+			"codex_usage_updated_at": observedAt.Format(time.RFC3339),
+		},
+	}
+
+	// 缺少令牌导致的失败必须允许立即重试，不能直接清除失败提示。
+	first, err := svc.getOpenAIUsage(context.Background(), account, true)
+	if err != nil {
+		t.Fatalf("first getOpenAIUsage() error = %v", err)
+	}
+	if first.ErrorCode != "quota_refresh_failed" {
+		t.Fatalf("first attempt ErrorCode = %q, want %q", first.ErrorCode, "quota_refresh_failed")
+	}
+
+	second, err := svc.getOpenAIUsage(context.Background(), account, true)
+	if err != nil {
+		t.Fatalf("second getOpenAIUsage() error = %v", err)
+	}
+	if second.ErrorCode != "quota_refresh_failed" {
+		t.Fatalf("immediate retry after failure must not be silenced by force cooldown: got ErrorCode = %q, want %q", second.ErrorCode, "quota_refresh_failed")
+	}
+}
+
+func TestAccountUsageService_GetOpenAIUsage_SuccessfulForceProbeEnforcesCooldown(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	parentID := int64(5001)
+	shadow := &Account{
+		ID:              5002,
+		ParentAccountID: &parentID,
+		Platform:        PlatformOpenAI,
+		Type:            AccountTypeOAuth,
+		Status:          StatusActive,
+		QuotaDimension:  QuotaDimensionSpark,
+	}
+	parent := &Account{
+		ID:       parentID,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeOAuth,
+		Status:   StatusActive,
+		Credentials: map[string]any{
+			"chatgpt_account_id": "org-force-cooldown",
+		},
+	}
+	repo := &sparkShadowUsageTestRepo{
+		accounts:      map[int64]*Account{parentID: parent, shadow.ID: shadow},
+		updateExtraCh: make(chan map[string]any, 4),
+	}
+	tokens := &stubQuotaTokenCache{tokens: map[string]string{
+		OpenAITokenCacheKey(parent): "fake-access-token",
+	}}
+	tokenProvider := NewOpenAITokenProvider(repo, tokens, nil)
+
+	var upstreamHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		upstreamHits.Add(1)
+		w.Header().Set("content-type", "application/json")
+		_, _ = w.Write([]byte(`{"additional_rate_limits":[{"metered_feature":"codex_bengalfox","rate_limit":{"primary_window":{"used_percent":25,"reset_after_seconds":3600,"limit_window_seconds":18000},"secondary_window":{"used_percent":12,"reset_after_seconds":86400,"limit_window_seconds":604800}}}]}`))
+	}))
+	defer srv.Close()
+	target, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	svc := &AccountUsageService{
+		accountRepo:        repo,
+		openAIQuotaService: NewOpenAIQuotaService(stubQuotaAdminService{repo: repo}, &stubQuotaHTTPUpstream{redirectTarget: target}, tokenProvider, nil, nil),
+		cache:              NewUsageCache(),
+	}
+
+	first, err := svc.getOpenAIUsage(ctx, shadow, true)
+	if err != nil {
+		t.Fatalf("first getOpenAIUsage() error = %v", err)
+	}
+	if first.Source != "active" || first.ErrorCode != "" {
+		t.Fatalf("first forced probe should succeed actively, got %#v", first)
+	}
+	hitsAfterFirst := upstreamHits.Load()
+	if hitsAfterFirst == 0 {
+		t.Fatal("expected first force probe to hit upstream")
+	}
+
+	// 重复刷新应使用上一次成功读取的快照。
+	second, err := svc.getOpenAIUsage(ctx, shadow, true)
+	if err != nil {
+		t.Fatalf("second getOpenAIUsage() error = %v", err)
+	}
+	if second.Source != "passive" || second.ErrorCode != "" {
+		t.Fatalf("throttled follow-up should return passive snapshot cleanly, got %#v", second)
+	}
+	if got := upstreamHits.Load(); got != hitsAfterFirst {
+		t.Fatalf("expected cooldown to skip second upstream probe, got upstreamHits = %d (was %d)", got, hitsAfterFirst)
 	}
 }
 

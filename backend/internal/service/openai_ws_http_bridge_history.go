@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"slices"
 	"sync/atomic"
 
 	coderws "github.com/coder/websocket"
@@ -142,6 +143,27 @@ func CloneResponsesWSBridgeReplayItems(items []json.RawMessage) []json.RawMessag
 		out[i] = bytes.Clone(item)
 	}
 	return out
+}
+
+// 压缩命令只在本轮执行，完成转发才消费，重试时保留。
+// 两条回放路径采用相同的压缩窗口，保留压缩项之后的配置更新。
+func openAIWSBridgeNextHistory(platform string, input, failover []json.RawMessage, result *OpenAIForwardResult) ([]json.RawMessage, []json.RawMessage) {
+	output := result.wsAccountFailoverReplayInput
+	if n := len(input); platform == PlatformOpenAI && n > 0 && gjson.GetBytes(input[n-1], "type").Str == openAICompactionTriggerItemType {
+		for i := len(output) - 1; i >= 0; i-- {
+			item := gjson.Parse(openAIWSPayloadStringView(output[i]))
+			if isResponsesCompactionItemType(item.Get("type").Str) && item.Get("encrypted_content").Str != "" {
+				window := slices.Clone(output[i:])
+				return window, window
+			}
+		}
+		// 无压缩结果时保留原上下文。
+		input = input[:n-1]
+		if m := len(failover); m > 0 && gjson.GetBytes(failover[m-1], "type").Str == openAICompactionTriggerItemType {
+			failover = failover[:m-1]
+		}
+	}
+	return combineOpenAIWSReplayItems(input, result.wsReplayInput), combineOpenAIWSReplayItems(failover, output)
 }
 
 const openAIWSLegacyBridgeHistoryPath = "openai_grok"

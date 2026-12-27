@@ -191,10 +191,19 @@ func openAIThresholdCandidates(account *Account, now time.Time) []*accountSchedu
 	if !openAICodexSnapshotIdentityTrusted(account) {
 		return nil
 	}
-	return []*accountSchedulingThresholdCandidate{
-		openAIThresholdCandidate(account.Extra, "5h", now),
-		openAIThresholdCandidate(account.Extra, "7d", now),
+	// 平台调度阈值与配额自动暂停共用账号级开关，已禁用的窗口不参与判断。
+	candidates := make([]*accountSchedulingThresholdCandidate, 0, 2)
+	if !resolveAccountExtraBool(account.Extra, "auto_pause_5h_disabled") {
+		if candidate := openAIThresholdCandidate(account.Extra, "5h", now); candidate != nil {
+			candidates = append(candidates, candidate)
+		}
 	}
+	if !resolveAccountExtraBool(account.Extra, "auto_pause_7d_disabled") {
+		if candidate := openAIThresholdCandidate(account.Extra, "7d", now); candidate != nil {
+			candidates = append(candidates, candidate)
+		}
+	}
+	return candidates
 }
 
 func openAICodexSnapshotIdentityTrusted(account *Account) bool {

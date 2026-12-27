@@ -95,9 +95,10 @@ const conflictLinearScanLimit = 32
 var conflictHashSeed = maphash.MakeSeed()
 
 type scanFrame struct {
-	object  bool
-	fold    bool // 是否按大小写折叠比较本对象的成员名
-	wantKey bool // object：下一个字符串是成员名
+	topLevelMetadata bool
+	object           bool
+	fold             bool // 是否按大小写折叠比较本对象的成员名
+	wantKey          bool // object：下一个字符串是成员名
 	// 当前成员名在请求体中的原始范围（不含引号），用于路径与自由键判定。
 	keyStart, keyEnd int
 	keyEscaped       bool
@@ -171,23 +172,29 @@ func scanDuplicateMember(body []byte, freeBatchMetadata bool) (string, bool) {
 
 func (s *duplicateScanner) push(object bool) {
 	fold := true
+	topLevelMetadata := false
 	if n := len(s.stack); n > 0 {
 		parent := &s.stack[n-1]
 		fold = parent.fold
 		if fold && parent.object {
 			s.names = appendMemberName(s.names[:0], s.body[parent.keyStart:parent.keyEnd], parent.keyEscaped, false)
 			// 批量图片接口顶层 metadata 是字符串映射；其他协议的 metadata 可能绑定到结构体。
-			batchMetadata := s.freeBatchMetadata && n == 1 && bytes.EqualFold(s.names, []byte("metadata"))
+			topLevelMetadata = n == 1 && object && bytes.EqualFold(s.names, []byte("metadata"))
+			batchMetadata := s.freeBatchMetadata && topLevelMetadata
 			fold = !batchMetadata && !isFreeformMember(s.names, n > 1)
 		}
 	}
-	s.stack = append(s.stack, scanFrame{object: object, fold: fold, wantKey: object, hashStart: len(s.hashes)})
+	s.stack = append(s.stack, scanFrame{object: object, fold: fold, topLevelMetadata: topLevelMetadata && !s.freeBatchMetadata, wantKey: object, hashStart: len(s.hashes)})
 }
 
 // repeated 登记 top 的当前成员名，返回它是否与本对象中更早的成员重名。
 func (s *duplicateScanner) repeated(top *scanFrame) bool {
 	s.hash.Reset()
-	s.runes = appendMemberName(s.runes[:0], s.body[top.keyStart:top.keyEnd], top.keyEscaped, top.fold)
+	s.runes = appendMemberName(s.runes[:0], s.body[top.keyStart:top.keyEnd], top.keyEscaped, top.fold && !top.topLevelMetadata)
+	// 普通请求的 user_id 参与结构体绑定和粘性路由，其他自定义键区分大小写。
+	if top.topLevelMetadata && bytes.EqualFold(s.runes, []byte("user_id")) {
+		s.runes = append(s.runes[:0], "user_id"...)
+	}
 	_, _ = s.hash.Write(s.runes)
 	sum := s.hash.Sum64()
 
@@ -387,22 +394,30 @@ func foldRune(r rune) rune {
 // name=，同一 part 会被读成两个不同的字段。filename* 是非 ASCII 文件名的合法写法，
 // 不在此列。
 func hasExtendedNameParam(disposition string) bool {
-	lower := strings.ToLower(disposition)
-	for i := 0; ; {
-		idx := strings.Index(lower[i:], "name*")
-		if idx < 0 {
-			return false
+	inQuotes := false
+	for i := 0; i < len(disposition); i++ {
+		switch disposition[i] {
+		case '\\':
+			if inQuotes {
+				i++
+			}
+		case '"':
+			inQuotes = !inQuotes
+		default:
+			if inQuotes || i+len("name*") > len(disposition) {
+				continue
+			}
+			if !strings.EqualFold(disposition[i:i+len("name*")], "name*") {
+				continue
+			}
+			// 与 mime.ParseMediaType 使用相同的空白规则。
+			prefix := strings.TrimRightFunc(disposition[:i], unicode.IsSpace)
+			if prefix == "" || prefix[len(prefix)-1] == ';' {
+				return true
+			}
 		}
-		idx += i
-		start := idx
-		for start > 0 && (lower[start-1] == ' ' || lower[start-1] == '\t') {
-			start--
-		}
-		if start == 0 || lower[start-1] == ';' {
-			return true
-		}
-		i = idx + len("name*")
 	}
+	return false
 }
 
 // isRepeatableMultipartField 报告表单字段是否按列表语义合法重复：以 [] 结尾的

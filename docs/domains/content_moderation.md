@@ -90,8 +90,8 @@ WS handler 的 `AfterTurn` 依赖该标记执行现有风控、用量与会话�
 
 | 日志动作 | 识别依据 |
 | --- | --- |
-| `claude_safeguard` | Anthropic 协议的明确策略错误、Bedrock 内容过滤错误，以及结构化 `stop_reason=refusal`。账号停用、余额和普通参数校验错误排除。 |
-| `openai_safety` | OpenAI 兼容端点的明确内容过滤或安全错误、因 `content_filter` 或 `moderation` 未完成的 Responses、Chat 的 `finish_reason=content_filter`。`cyber_policy` 沿用独立的 Cyber 流程。 |
+| `claude_safeguard` | Anthropic 协议的明确策略错误、Bedrock 内容过滤错误，以及结构化 `refusal`、`guardrail_intervened`、`content_filtered` 终态。账号停用、地区、网络、余额和普通参数校验错误排除。 |
+| `openai_safety` | OpenAI 兼容端点的明确内容过滤或安全错误、因 `content_filter` 或 `moderation` 未完成的 Responses、Responses 拒答事件、Chat 结构化拒答和内容过滤终态。普通正文中的相同词语和空拒答字段不会触发记录。`cyber_policy` 沿用独立的 Cyber 流程。 |
 
 两类记录均使用 `risk_control_log_only` 模式，区分团队实际行为用户与付款人，记录请求、Key、分组、模型、上游状态码和预定义类别。用户原文、模型正文、上游原始错误和 `stop_details` 中的令牌不写入这两类记录。留证通过现有有界队列异步处理，不触发封禁计数、邮件、会话阻断或哈希黑名单，不改变客户端响应、故障转移和用量结算。图像安全拒绝继续沿用 `image_safety` 逻辑。
 

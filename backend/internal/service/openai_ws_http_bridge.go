@@ -700,11 +700,17 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, openAIWSHTTPBridgeErrorBodyLimitBytes))
 		_ = resp.Body.Close()
 		markOpenAICyberPolicyEvent(c, respBody, resp.StatusCode, nil)
-		if resp.StatusCode == http.StatusBadRequest &&
-			extractUpstreamErrorCode(respBody) == openAIWSFallbackReasonInvalidEncryptedContent {
-			s.markOpenAIWSInvalidEncryptedContentLineageFromPayload(
-				c, body, "ingress_ws_http_bridge_invalid_encrypted_lineage_mark", account.ID, turn,
-			)
+		if resp.StatusCode == http.StatusBadRequest {
+			errMsg := extractUpstreamErrorMessage(respBody)
+			if reason, _ := classifyOpenAIWSErrorEventFromRaw(
+				extractUpstreamErrorCode(respBody),
+				gjson.GetBytes(respBody, "error.type").String(),
+				errMsg,
+			); reason == openAIWSFallbackReasonInvalidEncryptedContent {
+				s.markOpenAIWSInvalidEncryptedContentLineageFromPayload(
+					c, body, errMsg, "ingress_ws_http_bridge_invalid_encrypted_lineage_mark", account.ID, turn,
+				)
+			}
 		}
 		retryBody, retryReason, changed, retryErr := normalizeOpenAIResponsesRejectedFieldRetryBody(resp.StatusCode, body, respBody)
 		if retryErr != nil {
@@ -851,6 +857,17 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 	defer putSSEScannerBuf64K(scanBuf)
 
 	pendingSSEEventType := ""
+	invalidEncryptedTracker := &openAIWSInvalidEncryptedTurnTracker{
+		svc:         s,
+		groupID:     getOpenAIGroupIDFromContext(c),
+		sessionHash: s.openAIWSLineageSessionHashFromContext(c, body),
+		apiKeyID:    getAPIKeyIDFromContext(c),
+		accountID:   account.ID,
+		turn:        turn,
+		logKey:      "ingress_ws_http_bridge_invalid_encrypted_lineage_mark",
+		payload:     body,
+	}
+	defer invalidEncryptedTracker.flush()
 	finalizeBareError := func() error {
 		if !bareErrorPending {
 			return nil
@@ -956,8 +973,15 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 			bareErrorPending = false
 			bareErrorPayload = nil
 			bareErrorMessage = ""
+			invalidEncryptedTracker.clearPending()
 		}
 		suppressClientMessage := bareErrorPending && eventType != "response.failed"
+		if eventType == "response.failed" && !invalidEncryptedTracker.markedTargeted {
+			code, typ, msg := parseOpenAIWSResponseFailedErrorFields(upstreamMessage)
+			if reason, _ := classifyOpenAIWSErrorEventFromRaw(code, typ, msg); reason == openAIWSFallbackReasonInvalidEncryptedContent {
+				invalidEncryptedTracker.record(msg)
+			}
+		}
 		requestScopedCapacity := account.Platform == PlatformOpenAI &&
 			(eventType == "error" || eventType == "response.failed") &&
 			isOpenAIUpstreamCapacityShedEvent(upstreamMessage)
@@ -1013,9 +1037,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		if eventType == "error" {
 			errCodeRaw, errTypeRaw, _ := parseOpenAIWSErrorEventFields(upstreamMessage)
 			if reason, _ := classifyOpenAIWSErrorEventFromRaw(errCodeRaw, errTypeRaw, extractOpenAISSEErrorMessage(upstreamMessage)); reason == openAIWSFallbackReasonInvalidEncryptedContent {
-				s.markOpenAIWSInvalidEncryptedContentLineageFromPayload(
-					c, body, "ingress_ws_http_bridge_invalid_encrypted_lineage_mark", account.ID, turn,
-				)
+				invalidEncryptedTracker.record(extractOpenAISSEErrorMessage(upstreamMessage))
 			}
 			_, _, errMsgRaw := parseOpenAIWSErrorEventFields(upstreamMessage)
 			errMessage := strings.TrimSpace(errMsgRaw)

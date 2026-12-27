@@ -37,7 +37,7 @@ func ResponsesToAnthropicRequest(req *ResponsesRequest, upstreamModel ...string)
 			return nil, err
 		}
 	}
-	system, messages, err := convertResponsesInputToAnthropic(req.Instructions, req.Input, claude.IsClaude55SignedThinkingModel(thinkingModel))
+	system, messages, err := convertResponsesInputToAnthropicWithAudio(req.Instructions, req.Input, claude.IsClaude55SignedThinkingModel(thinkingModel), req.chatInputAudio)
 	if err != nil {
 		return nil, err
 	}
@@ -180,6 +180,10 @@ func mapResponsesEffortToAnthropic(effort string) string {
 // convertResponsesInputToAnthropic 从 Responses API 的 instructions 与 input 数组中
 // 提取系统提示和消息，并以原始 JSON 返回 Anthropic 多态 system 字段。
 func convertResponsesInputToAnthropic(instructions string, inputRaw json.RawMessage, preserveThinking ...bool) (json.RawMessage, []AnthropicMessage, error) {
+	return convertResponsesInputToAnthropicWithAudio(instructions, inputRaw, len(preserveThinking) > 0 && preserveThinking[0], nil)
+}
+
+func convertResponsesInputToAnthropicWithAudio(instructions string, inputRaw json.RawMessage, preserveThinking bool, audioInputs map[int]map[int]string) (json.RawMessage, []AnthropicMessage, error) {
 	var systemParts []string
 	if strings.TrimSpace(instructions) != "" {
 		systemParts = append(systemParts, strings.TrimSpace(instructions))
@@ -206,7 +210,8 @@ func convertResponsesInputToAnthropic(instructions string, inputRaw json.RawMess
 	// 保持顶层系统提示与历史前缀稳定，便于后续轮次复用提示缓存。
 	seenModelOutput := false
 
-	for _, item := range items {
+	for itemIndex, item := range items {
+		audioParts := audioInputs[itemIndex]
 		if item.Role == "assistant" || item.Type == "function_call" || item.Type == "reasoning" {
 			seenModelOutput = true
 		}
@@ -260,7 +265,7 @@ func convertResponsesInputToAnthropic(instructions string, inputRaw json.RawMess
 
 		case item.Type == "reasoning":
 			// 只有签名思考型号才还原本站封装；其它来源的不透明 reasoning 继续丢弃。
-			if len(preserveThinking) > 0 && preserveThinking[0] {
+			if preserveThinking {
 				block, err := decodeAnthropicThinking(item.EncryptedContent)
 				if err != nil {
 					return nil, nil, err
@@ -278,7 +283,7 @@ func convertResponsesInputToAnthropic(instructions string, inputRaw json.RawMess
 			// 原样塞进 Anthropic 请求体，上游直接回 400。
 
 		case item.Role == "user":
-			content, err := convertResponsesUserToAnthropicContent(item.Content)
+			content, err := convertResponsesUserToAnthropicContent(item.Content, audioParts)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -544,7 +549,7 @@ func anthropicContentIsOnlyBlankText(content json.RawMessage) bool {
 
 // convertResponsesUserToAnthropicContent 把 Responses 用户消息转换为 Anthropic
 // content block JSON，并过滤无法映射或只有空白字符的文本分片。
-func convertResponsesUserToAnthropicContent(raw json.RawMessage) (json.RawMessage, error) {
+func convertResponsesUserToAnthropicContent(raw json.RawMessage, audioParts ...map[int]string) (json.RawMessage, error) {
 	if len(raw) == 0 {
 		return json.Marshal("") // empty string content
 	}
@@ -563,7 +568,7 @@ func convertResponsesUserToAnthropicContent(raw json.RawMessage) (json.RawMessag
 	}
 
 	var blocks []AnthropicContentBlock
-	for _, p := range parts {
+	for partIndex, p := range parts {
 		switch p.Type {
 		case "input_text", "text":
 			if strings.TrimSpace(p.Text) != "" {
@@ -571,6 +576,15 @@ func convertResponsesUserToAnthropicContent(raw json.RawMessage) (json.RawMessag
 					Type: "text",
 					Text: p.Text,
 				})
+			}
+		case "input_file":
+			// 普通文件保持文档语义。仅被转换器标记、内容仍匹配的音频送入 Gemini 多媒体块。
+			if src := dataURIToAnthropicImageSource(p.FileData); src != nil {
+				blockType := "document"
+				if len(audioParts) > 0 && audioParts[0][partIndex] != "" && audioParts[0][partIndex] == p.FileData {
+					blockType = "image"
+				}
+				blocks = append(blocks, AnthropicContentBlock{Type: blockType, Source: src})
 			}
 		case "input_image":
 			src := responsesImageSource(p.ImageURL)

@@ -420,7 +420,21 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 		if pendingCommitEvent == "" {
 			pendingCommitEvent = "response.failed"
 		}
-		if _, err := writePendingString(buildOpenAIResponseFailedSSE(responseID, originalModel, createdAtStamper.Value(), bareErrorPayload, failedMessage)); err != nil {
+		// 裸 error 被抑制后由本函数合成 response.failed：合成帧同样代表客户端最终看到
+		// 的错误，命中规则时用自定义文案，但 code/type 仍取上游原值。ops 记录与账号
+		// 状态副作用已在上方用原始 payload 完成。cyber policy 帧与写路径保持一致，
+		// 不套用管理员文案。
+		failedSource := bareErrorPayload
+		if account != nil {
+			if hit, _, _ := detectOpenAICyberPolicy(bareErrorPayload); !hit {
+				if message, ok := openAIStreamFailedErrorPassthroughMessage(c, account.Platform, bareErrorPayload, "error"); ok {
+					if rewritten, changed := rewriteOpenAIStreamFailedErrorMessage(bareErrorPayload, message); changed {
+						failedSource = rewritten
+					}
+				}
+			}
+		}
+		if _, err := writePendingString(buildOpenAIResponseFailedSSE(responseID, originalModel, createdAtStamper.Value(), failedSource, failedMessage)); err != nil {
 			handlePendingWriteError(err)
 			return false
 		}
@@ -523,6 +537,9 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			return resultWithUsage(), fmt.Errorf("stream usage incomplete after disconnect: %w", scanErr), true
 		}
 		s.recordOpenAIProxyStreamDisconnect(account, scanErr, upstreamRequestID)
+		if !failureDelivered {
+			s.recordOpenAIStreamReadErrorAfterOutput(c, account, false, upstreamRequestID, scanErr)
+		}
 		code, message := classifyOpenAIUpstreamStreamReadError(scanErr)
 		sendErrorEvent(code, message)
 		return resultWithUsage(), fmt.Errorf("stream read error: %w", scanErr), true
@@ -566,7 +583,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			dataBytes := []byte(data)
 			eventType := effectiveOpenAISSEEventType(dataBytes, pendingSSEEventType)
 			switch eventType {
-			case "response.failed", "error", "response.incomplete":
+			case "response.failed", "error", "response.incomplete", "response.completed", "response.done", "response.refusal.done", "response.output_item.done", "response.content_part.done":
 				observeOpenAISafety(c, http.StatusOK, dataBytes)
 			}
 			// 覆盖 event: keepalive + data 与仅 data 两种 keepalive 形态。
@@ -682,13 +699,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 							// antigravity 先例），否则透传命中的 failed 在监控中不可见。
 							s.recordOpenAIStreamUpstreamError(c, account, false, upstreamRequestID, "http_error", dataBytes, failedMessage)
 							MarkResponseCommitted(c)
-							c.Writer.Header().Set("Content-Type", "application/json; charset=utf-8")
-							c.JSON(status, gin.H{
-								"error": gin.H{
-									"type":    errType,
-									"message": errMsg,
-								},
-							})
+							writeOpenAIJSONOrCommittedSSEError(c, status, errType, errMsg)
 							streamEarlyErr = fmt.Errorf("upstream response failed: passthrough rule matched message=%s", errMsg)
 							return
 						}
@@ -748,6 +759,13 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				line = "data: " + data
 				eventType = effectiveOpenAISSEEventType(dataBytes, eventType)
 			}
+			// 规则匹配必须用 sanitize 前的 payload：sanitize 会把容量降载码改写为客户端
+			// 可重试码、改写上下文超限 type/code；在改写后匹配会让按错误码配置的规则出现
+			// “流前命中、已提交后不命中”的不一致。
+			ruleMatchPayload := dataBytes
+			if eventType != "error" && eventType != "response.failed" {
+				ruleMatchPayload = nil
+			}
 			if sanitizedData, sanitized := sanitizeOpenAIResponseFailedEventForClient(
 				dataBytes,
 				eventType,
@@ -756,6 +774,18 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				dataBytes = sanitizedData
 				data = string(sanitizedData)
 				line = "data: " + data
+			}
+			if !cyberHit && account != nil && ruleMatchPayload != nil && openAIStreamClientOutputStarted(c, clientOutputStarted) {
+				// 已向客户端输出内容后无法再改 HTTP 状态码；命中错误透传规则时只替换
+				// 终止帧的文案（事件类型/错误码/sequence_number 保持不变），避免把上游
+				// 内部路由与 request_id 直接暴露给客户端。
+				if message, ok := openAIStreamFailedErrorPassthroughMessage(c, account.Platform, ruleMatchPayload, eventType); ok {
+					if rewritten, changed := rewriteOpenAIStreamFailedErrorMessage(dataBytes, message); changed {
+						dataBytes = rewritten
+						data = string(rewritten)
+						line = "data: " + data
+					}
+				}
 			}
 			// 缺失时间戳时按当前响应流补齐，已有上游字段保持原样。
 			if stampedData, stamped := createdAtStamper.Stamp(dataBytes, eventType); stamped {
@@ -1702,7 +1732,18 @@ func openAICacheCreationTokensFromUsage(value gjson.Result) int {
 	)
 }
 
+type openAINonStreamingOptions struct {
+	convertGrokCompact bool
+	bridgeSSE          bool
+}
+
 func (s *OpenAIGatewayService) handleNonStreamingResponse(ctx context.Context, resp *http.Response, c *gin.Context, account *Account, originalModel, mappedModel string) (*openaiNonStreamingResult, error) {
+	return s.handleNonStreamingResponseWithOptions(ctx, resp, c, account, originalModel, mappedModel, openAINonStreamingOptions{
+		convertGrokCompact: account != nil && account.IsGrok() && isOpenAIResponsesCompactPath(c),
+	})
+}
+
+func (s *OpenAIGatewayService) handleNonStreamingResponseWithOptions(ctx context.Context, resp *http.Response, c *gin.Context, account *Account, originalModel, mappedModel string, opts openAINonStreamingOptions) (*openaiNonStreamingResult, error) {
 	body, err := ReadUpstreamResponseBody(resp.Body, s.cfg, c, openAITooLargeError)
 	if err != nil {
 		return nil, err
@@ -1712,10 +1753,10 @@ func (s *OpenAIGatewayService) handleNonStreamingResponse(ctx context.Context, r
 	// 兼容上游可能将完整 JSON 误标为 SSE，仅有明确事件行或无法提取 JSON 用量时走桥接。
 	bodyLooksLikeSSE := bodyHasSSEFraming(body)
 	declaredSSE := isEventStreamResponse(resp.Header)
-	if bodyLooksLikeSSE && (declaredSSE || account != nil && account.Type == AccountTypeOAuth) {
-		return s.handleSSEToJSON(ctx, resp, c, account, body, originalModel, mappedModel)
+	if bodyLooksLikeSSE && (declaredSSE || opts.convertGrokCompact || account != nil && account.Type == AccountTypeOAuth) {
+		return s.handleSSEToJSONWithOptions(ctx, resp, c, account, body, originalModel, mappedModel, opts)
 	}
-	if account != nil && account.IsGrok() && isOpenAIResponsesCompactPath(c) {
+	if opts.convertGrokCompact && !bodyLooksLikeSSE {
 		body, err = convertGrokResponseToOpenAICompact(body)
 		if err != nil {
 			return nil, fmt.Errorf("convert Grok compact response: %w", err)
@@ -1730,7 +1771,7 @@ func (s *OpenAIGatewayService) handleNonStreamingResponse(ctx context.Context, r
 	}
 	if !usageOK && imageFailure == nil {
 		if declaredSSE || bodyLooksLikeSSE {
-			return s.handleSSEToJSON(ctx, resp, c, account, body, originalModel, mappedModel)
+			return s.handleSSEToJSONWithOptions(ctx, resp, c, account, body, originalModel, mappedModel, opts)
 		}
 		return nil, fmt.Errorf("parse response: invalid json response")
 	}
@@ -1765,7 +1806,7 @@ func (s *OpenAIGatewayService) handleNonStreamingResponse(ctx context.Context, r
 	}
 
 	if imageFailure == nil || imageCount > 0 {
-		if !writeOpenAICompactSSEBridge(c, resp.StatusCode, body) {
+		if !writeOpenAICompactSSEBridgeWithStream(c, resp.StatusCode, body, opts.bridgeSSE) {
 			if declaredSSE {
 				// Gin 保留已复制的上游类型，需显式覆盖错误的事件流声明。
 				contentType = "application/json"
@@ -1839,8 +1880,11 @@ func (s *OpenAIGatewayService) handleNonStreamingTerminalError(c *gin.Context, r
 	}
 	partial := s.nonStreamingSSEPartialResult(body)
 	if partial == nil {
-		if compactErr := newOpenAICompactFallbackSignal(c, payload, msg); compactErr != nil {
-			return nil, compactErr
+		// Grok 以普通摘要请求模拟压缩，不进入 OpenAI 专属的压缩模型回退。
+		if account == nil || !account.IsGrok() {
+			if compactErr := newOpenAICompactFallbackSignal(c, payload, msg); compactErr != nil {
+				return nil, compactErr
+			}
 		}
 		if failoverErr := s.nonStreamingTerminalFailureFailover(c, resp, account, passthrough, terminalType, payload, msg, mappedModel); failoverErr != nil {
 			return nil, failoverErr
@@ -1856,6 +1900,13 @@ func (s *OpenAIGatewayService) handleNonStreamingTerminalError(c *gin.Context, r
 }
 
 func (s *OpenAIGatewayService) handleSSEToJSON(ctx context.Context, resp *http.Response, c *gin.Context, account *Account, body []byte, originalModel, mappedModel string) (*openaiNonStreamingResult, error) {
+	return s.handleSSEToJSONWithOptions(ctx, resp, c, account, body, originalModel, mappedModel, openAINonStreamingOptions{
+		convertGrokCompact: account != nil && account.IsGrok() && isOpenAIResponsesCompactPath(c),
+	})
+}
+
+// 单独保留客户端期望的流式语义，上游即使误回 SSE 也先完成压缩结果转换。
+func (s *OpenAIGatewayService) handleSSEToJSONWithOptions(ctx context.Context, resp *http.Response, c *gin.Context, account *Account, body []byte, originalModel, mappedModel string, opts openAINonStreamingOptions) (*openaiNonStreamingResult, error) {
 	bodyText := string(body)
 	observeOpenAISSEBody(c, bodyText)
 	terminalType, terminalPayload, terminalOK := extractOpenAISSETerminalEvent(bodyText)
@@ -1866,7 +1917,9 @@ func (s *OpenAIGatewayService) handleSSEToJSON(ctx context.Context, resp *http.R
 	nonCompletedTerminal := false
 	if !ok && terminalOK {
 		// incomplete/cancelled 终止事件同样返回单个 JSON，保留 status/incomplete_details。
-		finalResponse, ok = extractOpenAINonCompletedTerminalResponse(terminalType, terminalPayload)
+		if !opts.convertGrokCompact {
+			finalResponse, ok = extractOpenAINonCompletedTerminalResponse(terminalType, terminalPayload)
+		}
 		nonCompletedTerminal = ok
 	}
 
@@ -1887,6 +1940,13 @@ func (s *OpenAIGatewayService) handleSSEToJSON(ctx context.Context, resp *http.R
 					finalResponse = patched
 				}
 			}
+		}
+		if opts.convertGrokCompact {
+			converted, convertErr := convertGrokResponseToOpenAICompact(finalResponse)
+			if convertErr != nil {
+				return nil, fmt.Errorf("convert Grok compact response: %w", convertErr)
+			}
+			finalResponse = converted
 		}
 		finalResponse = supplementCompactionItemFromSSE(c, finalResponse, bodyText)
 		body = finalResponse
@@ -1916,7 +1976,7 @@ func (s *OpenAIGatewayService) handleSSEToJSON(ctx context.Context, resp *http.R
 				msg = "Upstream compact response failed"
 			}
 			partial := s.nonStreamingSSEPartialResult(bodyText)
-			if partial == nil {
+			if partial == nil && !opts.convertGrokCompact {
 				if compactErr := newOpenAICompactFallbackSignal(c, terminalPayload, msg); compactErr != nil {
 					return nil, compactErr
 				}
@@ -1941,6 +2001,12 @@ func (s *OpenAIGatewayService) handleSSEToJSON(ctx context.Context, resp *http.R
 			return partial, wrapOpenAIUpstreamWarningIfCyber(resp.StatusCode, terminalPayload, msg, err)
 		}
 		usage = s.parseSSEUsageFromBody(bodyText)
+		if opts.convertGrokCompact {
+			if terminalOK && terminalType != "" {
+				return nil, fmt.Errorf("convert Grok compact response: terminal event %s", terminalType)
+			}
+			return nil, fmt.Errorf("convert Grok compact response: missing terminal response")
+		}
 		if originalModel != mappedModel {
 			bodyText = s.replaceModelInSSEBody(bodyText, mappedModel, originalModel)
 		}
@@ -1958,7 +2024,7 @@ func (s *OpenAIGatewayService) handleSSEToJSON(ctx context.Context, resp *http.R
 		}
 	}
 
-	if !writeOpenAICompactSSEBridge(c, resp.StatusCode, body) {
+	if !writeOpenAICompactSSEBridgeWithStream(c, resp.StatusCode, body, opts.bridgeSSE) {
 		// 上游的 Content-Type（text/event-stream）已复制到响应头，而 c.Data 不会覆盖已存在的
 		// Content-Type，这里需显式设置为聚合后的类型。
 		c.Writer.Header().Set("Content-Type", contentType)
@@ -2137,7 +2203,8 @@ func (s *OpenAIGatewayService) writeOpenAINonStreamingProtocolError(resp *http.R
 		errType, code, param, clientMsg := openAINonStreamingClientErrorPayload(account, payload, message)
 		MarkOpsRequestScopedError(c, errType)
 		setOpsUpstreamError(c, http.StatusBadRequest, clientMsg, "")
-		if openAICompactClientWantsStream(c) && StopOpenAICompactSSEKeepaliveCommitted(c) {
+		if isOpenAISSEStreamCommitted(c) {
+			MarkResponseCommitted(c)
 			sseCode := code
 			if sseCode == "" {
 				sseCode = errType
@@ -2171,7 +2238,7 @@ func (s *OpenAIGatewayService) writeOpenAINonStreamingProtocolError(resp *http.R
 	setOpsUpstreamError(c, http.StatusBadGateway, message, "")
 	// body-signal compact 心跳可能已把响应头提交为 200，此时只能以
 	// response.failed 终止事件回传错误，不能再写 JSON+状态码。
-	if openAICompactClientWantsStream(c) && StopOpenAICompactSSEKeepaliveCommitted(c) {
+	if isOpenAISSEStreamCommitted(c) {
 		writeOpenAICompactSSEFailureMessage(c, http.StatusBadGateway, "upstream_error", message)
 		return fmt.Errorf("non-streaming openai protocol error: %s", message)
 	}

@@ -816,6 +816,26 @@ func gjsonArrayHasElements(value gjson.Result) bool {
 //
 // 保留 reasoning 项及其可移植字段（summary、encrypted_content、id 和不透明扩展字段）。
 // 调用方仅对 OpenAI 目标启用此归一化，兼容供应商仍可消费自身的 content。
+func shouldNormalizeOpenAIResponsesReasoningContentReplay(account *Account) bool {
+	if account == nil || !account.IsOpenAI() {
+		return false
+	}
+	if account.IsOpenAIOAuthLike() {
+		return true
+	}
+	if !account.IsOpenAIApiKey() {
+		return false
+	}
+	if account.IsMultiProtocolAPIKey() || (account.UsesNativeCNResponses() && account.IsAdaptiveAPIProtocol()) {
+		return false
+	}
+	baseURL := strings.TrimSpace(account.GetOpenAIBaseURL())
+	if baseURL == "" {
+		return true
+	}
+	return isOfficialOpenAIModelsBaseURL(baseURL)
+}
+
 func normalizeOpenAIResponsesReasoningContentReplay(body []byte) ([]byte, bool, error) {
 	return normalizeOpenAIResponsesReasoningContentReplayWithInput(body, parseRawJSONView(body).Get("input"))
 }
@@ -1135,33 +1155,6 @@ func (s *OpenAIGatewayService) replaceModelInResponseBody(body []byte, fromModel
 	return body
 }
 
-// getOpenAIReasoningEffortFromReqBody 只提取请求中显式给出的档位。
-// 显式值代表客户端真实请求，记录时不应再按模型名称推测上游能力；模型后缀
-// 推导由 deriveOpenAIReasoningEffortFromModel 单独处理并继续保留能力门槛。
-func getOpenAIReasoningEffortFromReqBody(reqBody map[string]any) (value string, present bool) {
-	if reqBody == nil {
-		return "", false
-	}
-
-	if latest := latestResponsesInputEffortFromMap(reqBody); latest != "" {
-		return normalizeOpenAIReasoningEffort(latest), true
-	}
-
-	// Primary: reasoning.effort
-	if reasoning, ok := reqBody["reasoning"].(map[string]any); ok {
-		if effort, ok := reasoning["effort"].(string); ok {
-			return normalizeOpenAIReasoningEffort(effort), true
-		}
-	}
-
-	// Fallback: some clients may use a flat field.
-	if effort, ok := reqBody["reasoning_effort"].(string); ok {
-		return normalizeOpenAIReasoningEffort(effort), true
-	}
-
-	return "", false
-}
-
 func deriveOpenAIReasoningEffortFromModel(model string) string {
 	if strings.TrimSpace(model) == "" {
 		return ""
@@ -1205,31 +1198,32 @@ func deriveOpenAIReasoningEffortFromModelCandidates(models []string) string {
 
 // 每次正文改写后重建视图。只有当前同步转发可读取引用原包的 input 和输出上限字段。
 type openAIRequestView struct {
-	body                    []byte
-	Model                   string
-	Stream                  bool
-	PromptCacheKey          string
-	PreviousResponseID      string
-	HasPreviousResponseID   bool
-	ServiceTier             string
-	HasServiceTier          bool
-	ReasoningEffort         string
-	ReasoningEffortTop      string
-	MetadataUserID          string
-	ResponseCreate          bool
-	InstructionsEmpty       bool
-	HasTextVerbosity        bool
-	TextFormatType          string
-	ResponseFormatType      string
-	MaxOutputTokens         gjson.Result
-	MaxTokens               gjson.Result
-	HasMaxCompletionTokens  bool
-	HasPromptCacheRetention bool
-	HasSafetyIdentifier     bool
-	HasPromptCacheOptions   bool
-	Input                   gjson.Result
-	patches                 []openAIRequestPatch
-	patchesDisabled         bool
+	body                      []byte
+	Model                     string
+	Stream                    bool
+	PromptCacheKey            string
+	PreviousResponseID        string
+	HasPreviousResponseID     bool
+	ServiceTier               string
+	HasServiceTier            bool
+	ReasoningEffort           string
+	ReasoningEffortTop        string
+	HasExperimentalPersistent bool
+	MetadataUserID            string
+	ResponseCreate            bool
+	InstructionsEmpty         bool
+	HasTextVerbosity          bool
+	TextFormatType            string
+	ResponseFormatType        string
+	MaxOutputTokens           gjson.Result
+	MaxTokens                 gjson.Result
+	HasMaxCompletionTokens    bool
+	HasPromptCacheRetention   bool
+	HasSafetyIdentifier       bool
+	HasPromptCacheOptions     bool
+	Input                     gjson.Result
+	patches                   []openAIRequestPatch
+	patchesDisabled           bool
 }
 
 type openAIRequestPatch struct {
@@ -1313,6 +1307,7 @@ func newOpenAIRequestView(body []byte) openAIRequestView {
 				seen |= serviceTierField
 			}
 		case "reasoning":
+			view.HasExperimentalPersistent = value.Get("experimental.persistent").IsObject()
 			if seen&reasoningField == 0 {
 				if effort := value.Get("effort"); effort.Exists() {
 					view.ReasoningEffort = field(effort)
@@ -1834,11 +1829,13 @@ func normalizeOpenAIResponsesCompatibilityBodyWithOptions(body []byte, account *
 		normalized = next
 		changed = true
 	}
-	if next, normalizedReasoningContent, err := normalizeOpenAIResponsesReasoningContentReplay(normalized); err != nil {
-		return body, false, err
-	} else if normalizedReasoningContent {
-		normalized = next
-		changed = true
+	if shouldNormalizeOpenAIResponsesReasoningContentReplay(account) {
+		if next, normalizedReasoningContent, err := normalizeOpenAIResponsesReasoningContentReplay(normalized); err != nil {
+			return body, false, err
+		} else if normalizedReasoningContent {
+			normalized = next
+			changed = true
+		}
 	}
 	if account.IsOpenAIApiKey() {
 		if next, normalizedParallel, err := normalizeOpenAIParallelToolCallsWithoutTools(normalized, responsesLite); err != nil {
@@ -2112,25 +2109,22 @@ func isOpenAICodexModel(model string) bool {
 // effort 时才从模型后缀推导并执行模型能力判断。OAuth 的 normalizeCodexModel 会
 // 剥掉 upstreamModel 的 effort 后缀，因此推导时必须保留原始模型候选。
 func extractOpenAIReasoningEffortFromBody(body []byte, modelCandidates ...string) *string {
-	reasoningEffort := strings.TrimSpace(gjson.GetBytes(body, "reasoning.effort").String())
-	if reasoningEffort == "" {
-		reasoningEffort = strings.TrimSpace(gjson.GetBytes(body, "reasoning_effort").String())
+	fields := usageEffortFromBody(body, false)
+	model := firstNonEmpty(modelCandidates...)
+	if fields.persistent && model == "" {
+		model = strings.TrimSpace(gjson.GetBytes(body, "model").String())
 	}
-	if latest, _ := latestResponsesInputEffort(body); latest != "" {
-		reasoningEffort = latest
-	}
-	return resolveOpenAIReasoningEffort(reasoningEffort, modelCandidates)
+	return fields.forwarded(model, modelCandidates)
 }
 
 // 复用当前请求视图读取实际转发档位，历史中的有效配置更新仍优先于顶层声明。
 func extractOpenAIReasoningEffortFromView(view *openAIRequestView, modelCandidates ...string) *string {
-	effort := firstNonEmpty(view.ReasoningEffort, view.ReasoningEffortTop)
+	var latest string
 	if view.Input.IsArray() && (strings.Contains(view.Input.Raw, responsesConfigurationUpdate) || JSONMayEscapePlainASCII(view.body)) {
-		if latest, _ := latestResponsesInputEffortFromInput(view.Input); latest != "" {
-			effort = latest
-		}
+		latest, _ = latestResponsesInputEffortFromInput(view.Input, true)
 	}
-	return resolveOpenAIReasoningEffort(effort, modelCandidates)
+	fields := usageEffortFields(latest, view.ReasoningEffort, view.ReasoningEffortTop, "", view.HasExperimentalPersistent)
+	return fields.forwarded(firstNonEmpty(firstNonEmpty(modelCandidates...), view.Model), modelCandidates)
 }
 
 // 实际转发档位按原值规范化，只有缺省时才从模型后缀推导。
@@ -2153,11 +2147,11 @@ func resolveOpenAIReasoningEffort(reasoningEffort string, modelCandidates []stri
 const responsesConfigurationUpdate = "configuration_update"
 
 // 客户端可固定顶层档位以命中缓存，请求日志优先采用本轮最后一次有效配置更新。
-func latestResponsesInputEffort(body []byte) (string, int) {
+func latestResponsesInputEffort(body []byte, usage ...bool) (string, int) {
 	if !bytes.Contains(body, []byte(responsesConfigurationUpdate)) && !JSONMayEscapePlainASCII(body) {
 		return "", -1
 	}
-	return latestResponsesInputEffortFromInput(parseRawJSONView(body).Get("input"))
+	return latestResponsesInputEffortFromInput(parseRawJSONView(body).Get("input"), usage...)
 }
 
 // disabled 是持久推理，ultra 必须交给参数校验拒绝。其它未知字符串不能覆盖仍生效的档位。
@@ -2167,7 +2161,7 @@ func recognizedResponsesInputEffort(effort string) bool {
 }
 
 // 只把最后一条能识别的配置交给分组策略。若仅有未知值，保留原值供审计，避免误记顶层档位。
-func latestResponsesInputEffortFromInput(input gjson.Result) (string, int) {
+func latestResponsesInputEffortFromInput(input gjson.Result, usage ...bool) (string, int) {
 	if !input.IsArray() {
 		return "", -1
 	}
@@ -2175,6 +2169,11 @@ func latestResponsesInputEffortFromInput(input gjson.Result) (string, int) {
 	index := -1
 	input.ForEach(func(key, item gjson.Result) bool {
 		if item.Get("type").Str == responsesConfigurationUpdate {
+			// 仅在读取用量时识别对象标记，策略层仍按原始字段路径独立裁决。
+			if len(usage) > 0 && usage[0] && item.Get("reasoning.experimental.persistent").IsObject() {
+				latest, index = "disabled", int(key.Int())
+				return true
+			}
 			if effort := strings.TrimSpace(item.Get("reasoning.effort").Str); effort != "" {
 				if recognizedResponsesInputEffort(effort) {
 					latest, index = effort, int(key.Int())
@@ -2189,7 +2188,7 @@ func latestResponsesInputEffortFromInput(input gjson.Result) (string, int) {
 }
 
 // 解码后的请求遵循与原始 JSON 相同的配置更新优先级。
-func latestResponsesInputEffortFromMap(reqBody map[string]any) string {
+func latestResponsesInputEffortFromMap(reqBody map[string]any, usage ...bool) string {
 	items, _ := reqBody["input"].([]any)
 	var unknown string
 	for i := len(items) - 1; i >= 0; i-- {
@@ -2198,6 +2197,12 @@ func latestResponsesInputEffortFromMap(reqBody map[string]any) string {
 			continue
 		}
 		reasoning, _ := item["reasoning"].(map[string]any)
+		if len(usage) > 0 && usage[0] {
+			experimental, _ := reasoning["experimental"].(map[string]any)
+			if persistent, _ := experimental["persistent"].(map[string]any); persistent != nil {
+				return "disabled"
+			}
+		}
 		effort, _ := reasoning["effort"].(string)
 		effort = strings.TrimSpace(effort)
 		if effort == "" {
@@ -2216,46 +2221,20 @@ func latestResponsesInputEffortFromMap(reqBody map[string]any) string {
 // CanonicalRequestedReasoningEffort 提取策略改写前客户端请求的推理档位。
 // 显式字段优先（包括 none）；缺失显式字段时再从模型名末尾的档位后缀推导。
 func CanonicalRequestedReasoningEffort(body []byte, modelCandidates ...string) *string {
-	raw := strings.TrimSpace(gjson.GetBytes(body, "reasoning.effort").String())
-	if raw == "" {
-		raw = strings.TrimSpace(gjson.GetBytes(body, "reasoning_effort").String())
-	}
-	if raw == "" {
-		raw = strings.TrimSpace(gjson.GetBytes(body, "output_config.effort").String())
-	}
-	return canonicalRequestedEffort(body, raw, modelCandidates, true)
+	fields := usageEffortFromBody(body, true)
+	model := strings.TrimSpace(gjson.GetBytes(body, "model").String())
+	return fields.requested(firstNonEmpty(firstNonEmpty(modelCandidates...), model), append(modelCandidates, model)...)
 }
 
 // CanonicalRequestedReasoningEffortWithFields 复用入口读到的请求档位与模型名，保留配置更新优先级。
 // modelCandidates 已包含入站模型时，无需在无后缀请求上再次扫描正文。
 func CanonicalRequestedReasoningEffortWithFields(body []byte, reasoningEffort, reasoningEffortTop, outputConfigEffort string, modelCandidates ...string) *string {
-	raw := firstNonEmpty(reasoningEffort, reasoningEffortTop, outputConfigEffort)
-	return canonicalRequestedEffort(body, raw, modelCandidates, len(modelCandidates) == 0)
-}
-
-func canonicalRequestedEffort(body []byte, raw string, modelCandidates []string, readBodyModel bool) *string {
-	if latest, _ := latestResponsesInputEffort(body); latest != "" {
-		raw = latest
+	latest, _ := latestResponsesInputEffort(body, true)
+	fields := usageEffortFields(latest, reasoningEffort, reasoningEffortTop, outputConfigEffort, gjson.GetBytes(body, "reasoning.experimental.persistent").IsObject())
+	if len(modelCandidates) == 0 {
+		modelCandidates = []string{strings.TrimSpace(gjson.GetBytes(body, "model").String())}
 	}
-	if raw != "" {
-		canonical := normalizeRequestedOpenAIReasoningEffort(raw)
-		if canonical == "" {
-			return nil
-		}
-		return &canonical
-	}
-	for _, model := range modelCandidates {
-		if effort := canonicalReasoningEffortFromModelSuffix(model); effort != "" {
-			return &effort
-		}
-	}
-	if readBodyModel {
-		model := strings.TrimSpace(gjson.GetBytes(body, "model").String())
-		if effort := canonicalReasoningEffortFromModelSuffix(model); effort != "" {
-			return &effort
-		}
-	}
-	return nil
+	return fields.requested(firstNonEmpty(modelCandidates...), modelCandidates...)
 }
 
 func canonicalReasoningEffortFromModelSuffix(model string) string {
@@ -3165,54 +3144,18 @@ func getOpenAIRequestBodyMap(_ *gin.Context, body []byte) (map[string]any, error
 
 // extractOpenAIReasoningEffort 的模型候选语义同 extractOpenAIReasoningEffortFromBody。
 func extractOpenAIReasoningEffort(reqBody map[string]any, modelCandidates ...string) *string {
-	if value, present := getOpenAIReasoningEffortFromReqBody(reqBody); present {
-		if value == "" {
-			return nil
-		}
-		return &value
-	}
-
-	value := deriveOpenAIReasoningEffortFromModelCandidates(modelCandidates)
-	if value == "" {
-		return nil
-	}
-	return &value
+	model, _ := reqBody["model"].(string)
+	return usageEffortFromMap(reqBody, false).forwarded(firstNonEmpty(firstNonEmpty(modelCandidates...), model), modelCandidates)
 }
 
 // CanonicalRequestedReasoningEffortFromReqBody 是 map 形态请求体的同等入口。
 func CanonicalRequestedReasoningEffortFromReqBody(reqBody map[string]any, modelCandidates ...string) *string {
-	if reqBody == nil {
-		return CanonicalRequestedReasoningEffort(nil, modelCandidates...)
+	model, _ := reqBody["model"].(string)
+	if len(modelCandidates) == 0 {
+		modelCandidates = []string{model}
 	}
-	raw := ""
-	if reasoning, ok := reqBody["reasoning"].(map[string]any); ok {
-		if effort, ok := reasoning["effort"].(string); ok {
-			raw = strings.TrimSpace(effort)
-		}
-	}
-	if raw == "" {
-		if effort, ok := reqBody["reasoning_effort"].(string); ok {
-			raw = strings.TrimSpace(effort)
-		}
-	}
-	if raw == "" {
-		if outputConfig, ok := reqBody["output_config"].(map[string]any); ok {
-			if effort, ok := outputConfig["effort"].(string); ok {
-				raw = strings.TrimSpace(effort)
-			}
-		}
-	}
-	if latest := latestResponsesInputEffortFromMap(reqBody); latest != "" {
-		raw = latest
-	}
-	if raw != "" {
-		canonical := normalizeRequestedOpenAIReasoningEffort(raw)
-		if canonical == "" {
-			return nil
-		}
-		return &canonical
-	}
-	return CanonicalRequestedReasoningEffort(nil, modelCandidates...)
+	target := firstNonEmpty(modelCandidates[len(modelCandidates)-1], model)
+	return usageEffortFromMap(reqBody, true).requested(target, modelCandidates[0])
 }
 
 func normalizeOpenAIReasoningEffort(raw string) string {

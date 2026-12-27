@@ -121,6 +121,7 @@ import {
 } from '@/components/payment/paymentFlow'
 import { usePaymentStore } from '@/stores/payment'
 import { useAuthStore } from '@/stores/auth'
+import { useSubscriptionStore } from '@/stores/subscriptions'
 import { paymentAPI } from '@/api/payment'
 import type { PublicOrderVerifyResult } from '@/api/payment'
 import type { OrderStatus, PaymentOrder, PublicPaymentOrder } from '@/types/payment'
@@ -134,6 +135,7 @@ const route = useRoute()
 const router = useRouter()
 const paymentStore = usePaymentStore()
 const authStore = useAuthStore()
+const subscriptionStore = useSubscriptionStore()
 
 type PaymentResultOrder = PaymentOrder | PublicPaymentOrder | PublicOrderVerifyResult
 
@@ -156,7 +158,9 @@ const PROCESSING_REFRESH_INTERVAL_MS = 15000
 const STATUS_REFRESH_MAX_ATTEMPTS = 15
 
 let statusRefreshTimer: ReturnType<typeof setTimeout> | null = null
-let userBalanceRefreshStarted = false
+let disposed = false
+let fulfillmentRefreshStarted = false
+let restoredOrderId: number | undefined
 const refreshAttempts = ref(0)
 
 /** 基础金额优先使用订单原始金额；旧订单缺少拆分字段时按历史费率兜底。 */
@@ -217,18 +221,27 @@ function setResolvedOrder(nextOrder: PaymentResultOrder | null): void {
   if (nextOrder && 'currency' in nextOrder && nextOrder.currency) {
     currency.value = normalizePaymentCurrency(nextOrder.currency)
   }
-  refreshUserBalanceForSuccessfulOrder(nextOrder)
+  refreshAfterFulfillment(nextOrder)
 }
 
-function refreshUserBalanceForSuccessfulOrder(nextOrder: PaymentResultOrder | null): void {
-  if (!nextOrder || userBalanceRefreshStarted || normalizeOrderStatus(nextOrder.status) !== 'COMPLETED') {
+function refreshAfterFulfillment(nextOrder: PaymentResultOrder | null): void {
+  if (!nextOrder || fulfillmentRefreshStarted || normalizeOrderStatus(nextOrder.status) !== 'COMPLETED') {
+    return
+  }
+  if ('order_type' in nextOrder && nextOrder.order_type === 'subscription') {
+    fulfillmentRefreshStarted = true
+    if (authStore.isAuthenticated) {
+      void subscriptionStore.fetchActiveSubscriptions(true).catch(() => {
+        // 订阅刷新失败不改变已确认的订单状态。
+      })
+    }
     return
   }
   if ('order_type' in nextOrder && nextOrder.order_type !== 'balance') {
     return
   }
 
-  userBalanceRefreshStarted = true
+  fulfillmentRefreshStarted = true
   void authStore.refreshUser().catch(() => {
     // 即使用户资料刷新失败，订单结果仍是当前页面的权威状态。
   })
@@ -260,6 +273,12 @@ function isSuccessStatus(status: string | null | undefined): boolean {
 
 function isPendingStatus(status: string | null | undefined): boolean {
   return PENDING_STATUSES.has(normalizeOrderStatus(status))
+}
+
+// 已收款的订单仍可能在充值或发放订阅，需要继续查询到履约完成。
+function needsStatusRefresh(status: string | null | undefined): boolean {
+  const normalized = normalizeOrderStatus(status)
+  return PENDING_STATUSES.has(normalized) || normalized === 'PAID' || normalized === 'RECHARGING'
 }
 
 function readRouteQueryString(key: string): string {
@@ -324,6 +343,7 @@ async function resolveOrderFromOutTradeNo(outTradeNo: string): Promise<PaymentRe
     const result = await paymentAPI.verifyOrder(outTradeNo)
     return result.data
   } catch (_err: unknown) {
+    if (disposed) return null
     try {
       const result = await paymentAPI.verifyOrderPublic(outTradeNo)
       return result.data
@@ -341,7 +361,9 @@ function clearStatusRefreshTimer(): void {
 }
 
 function clearRecoverySnapshot(): void {
-  if (typeof window === 'undefined') return
+  if (typeof window === 'undefined' || !restoredOrderId) return
+  const current = readPaymentRecoverySnapshot(window.localStorage.getItem(PAYMENT_RECOVERY_STORAGE_KEY))
+  if (current?.orderId !== restoredOrderId) return
   clearPaymentRecoverySnapshot(window.localStorage, PAYMENT_RECOVERY_STORAGE_KEY)
 }
 
@@ -355,21 +377,20 @@ function clearRecoverySnapshotForTerminalStatus(status: string | null | undefine
 function scheduleStatusRefresh(refreshOrder: (() => Promise<PaymentResultOrder | null>) | null): void {
   clearStatusRefreshTimer()
   const processing = normalizeOrderStatus(order.value?.status) === 'PROCESSING'
-  if (!refreshOrder || !isPending.value || (!processing && refreshAttempts.value >= STATUS_REFRESH_MAX_ATTEMPTS)) {
+  if (disposed || !refreshOrder || !needsStatusRefresh(order.value?.status) || (!processing && refreshAttempts.value >= STATUS_REFRESH_MAX_ATTEMPTS)) {
     return
   }
 
   statusRefreshTimer = setTimeout(async () => {
     refreshAttempts.value += 1
     const refreshedOrder = await refreshOrder()
+    if (disposed) return
     if (refreshedOrder) {
       setResolvedOrder(refreshedOrder)
       clearRecoverySnapshotForTerminalStatus(refreshedOrder.status)
     }
 
-    if (isPendingStatus(order.value?.status)) {
-      scheduleStatusRefresh(refreshOrder)
-    }
+    scheduleStatusRefresh(refreshOrder)
   }, processing ? PROCESSING_REFRESH_INTERVAL_MS : STATUS_REFRESH_INTERVAL_MS)
 }
 
@@ -391,6 +412,7 @@ onMounted(async () => {
   })
   if (restored?.orderId) {
     orderId = restored.orderId
+    restoredOrderId = restored.orderId
   }
   if (restored?.currency) {
     currency.value = normalizePaymentCurrency(restored.currency)
@@ -401,6 +423,7 @@ onMounted(async () => {
 
   if (resumeToken) {
     const resolvedOrder = await resolveOrderFromResumeToken(resumeToken)
+    if (disposed) return
     if (resolvedOrder) {
       setResolvedOrder(resolvedOrder)
       if (!orderId) {
@@ -421,14 +444,18 @@ onMounted(async () => {
 
   if (!order.value && orderId && (!resumeToken || routeOrderId > 0)) {
     try {
-      setResolvedOrder(await paymentStore.pollOrderStatus(orderId))
+      const result = await paymentStore.pollOrderStatus(orderId)
+      if (disposed) return
+      setResolvedOrder(result)
     } catch (_err: unknown) {
+      if (disposed) return
       // 登录查单失败时，后续会在允许的兼容场景尝试匿名查单。
     }
   }
 
   if (!order.value && shouldUsePublicOutTradeNo && (!resumeToken || resumeTokenLookupFailed)) {
     const legacyOrder = await resolveOrderFromOutTradeNo(outTradeNo)
+    if (disposed) return
     if (legacyOrder) {
       setResolvedOrder(legacyOrder)
       if (!orderId) {
@@ -449,6 +476,7 @@ onMounted(async () => {
   const refreshOrder = async (): Promise<PaymentResultOrder | null> => {
     if (resumeToken) {
       const resolvedOrder = await resolveOrderFromResumeToken(resumeToken)
+      if (disposed) return null
       if (resolvedOrder) {
         return resolvedOrder
       }
@@ -458,6 +486,7 @@ onMounted(async () => {
       try {
         return await paymentStore.pollOrderStatus(orderId)
       } catch (_err: unknown) {
+        if (disposed) return null
         // 登录轮询不可用时继续尝试兼容的匿名查单。
       }
     }
@@ -469,10 +498,9 @@ onMounted(async () => {
     return null
   }
 
-  if (isPendingStatus(order.value?.status)) {
-    scheduleStatusRefresh(refreshOrder)
-  } else if (order.value) {
+  if (order.value) {
     clearRecoverySnapshotForTerminalStatus(order.value.status)
+    scheduleStatusRefresh(refreshOrder)
   } else if (returnInfo.value) {
     clearRecoverySnapshot()
   }
@@ -480,6 +508,7 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
+  disposed = true
   clearStatusRefreshTimer()
 })
 </script>

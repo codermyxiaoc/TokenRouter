@@ -1733,38 +1733,6 @@
         :platform="account.platform"
       />
 
-      <div
-        v-if="supportsAccountSchedulingThresholdOverride"
-        class="border-t border-gray-200 pt-4 dark:border-dark-600"
-        data-testid="account-scheduling-threshold-section"
-      >
-        <div class="mb-3 flex items-center justify-between">
-          <div>
-            <label class="input-label mb-0">{{ t('admin.accounts.accountSchedulingThresholdOverride') }}</label>
-            <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
-              {{ t('admin.accounts.accountSchedulingThresholdOverrideHint') }}
-            </p>
-          </div>
-          <Toggle
-            v-model="accountSchedulingThresholdOverrideEnabled"
-            data-testid="account-scheduling-threshold-override-enabled"
-            :aria-label="t('admin.accounts.accountSchedulingThresholdOverride')"
-          />
-        </div>
-        <div v-if="accountSchedulingThresholdOverrideEnabled">
-          <label class="input-label">{{ t('admin.accounts.accountSchedulingThresholdOverrideValue') }}</label>
-          <input
-            v-model.number="accountSchedulingThresholdOverrideValue"
-            data-testid="account-scheduling-threshold-override-value"
-            type="number"
-            min="1"
-            max="100"
-            class="input"
-          />
-          <p class="input-hint">{{ t('admin.accounts.accountSchedulingThresholdOverrideDisabledHint') }}</p>
-        </div>
-      </div>
-
       <!-- Intercept Warmup Requests (Anthropic/Antigravity) -->
       <div
         v-if="account?.platform === 'anthropic' || account?.platform === 'antigravity'"
@@ -1810,7 +1778,7 @@
         :type="account.type"
       />
 
-      <div class="grid grid-cols-2 gap-4 lg:grid-cols-4">
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 lg:grid-cols-4">
         <div>
           <label class="input-label">{{ t('admin.accounts.concurrency') }}</label>
           <!-- 输入过程中允许先清空再录入新值，提交时由后端继续校验。 -->
@@ -1820,6 +1788,10 @@
             min="1"
             class="input"
             data-testid="edit-account-concurrency"
+            inputmode="numeric"
+            step="1"
+            placeholder="1"
+            @blur="form.concurrency = normalizePositiveIntOnBlur(form.concurrency)"
           />
         </div>
         <div>
@@ -1829,8 +1801,11 @@
             type="number"
             min="1"
             class="input"
-            :placeholder="String(form.concurrency || 1)"
+            :placeholder="String(resolvePositiveIntInput(form.concurrency, 1))"
             data-testid="edit-account-load-factor"
+            inputmode="numeric"
+            step="1"
+            @blur="form.load_factor = resolveOptionalPositiveIntInput(form.load_factor)"
           />
           <p class="input-hint">{{ t('admin.accounts.loadFactorHint') }}</p>
         </div>
@@ -1839,15 +1814,30 @@
           <input
             v-model.number="form.priority"
             type="number"
+            inputmode="numeric"
             min="1"
+            step="1"
+            placeholder="1"
             class="input"
             data-tour="account-form-priority"
+            @blur="form.priority = normalizePositiveIntOnBlur(form.priority)"
           />
           <p class="input-hint">{{ t('admin.accounts.priorityHint') }}</p>
         </div>
         <div>
           <label class="input-label">{{ t('admin.accounts.billingRateMultiplier') }}</label>
-          <input v-model.number="form.rate_multiplier" data-testid="account-rate-multiplier" :disabled="upstreamBillingEligible && upstreamBillingFlags.sync" type="number" min="0" step="0.0001" class="input" />
+          <input
+            v-model.number="form.rate_multiplier"
+            data-testid="account-rate-multiplier"
+            :disabled="upstreamBillingEligible && upstreamBillingFlags.sync"
+            type="number"
+            inputmode="decimal"
+            min="0"
+            step="0.0001"
+            placeholder="1"
+            class="input"
+            @blur="form.rate_multiplier = normalizeNonNegativeNumberOnBlur(form.rate_multiplier)"
+          />
           <p class="input-hint">{{ t('admin.accounts.billingRateMultiplierHint') }}</p>
           <UpstreamBillingToggle
             v-if="upstreamBillingEligible"
@@ -2545,6 +2535,38 @@
       </div>
 
       <div
+        v-if="supportsAccountSchedulingThresholdOverride"
+        class="border-t border-gray-200 pt-4 dark:border-dark-600"
+        data-testid="account-scheduling-threshold-section"
+      >
+        <div class="mb-3 flex items-center justify-between">
+          <div>
+            <label class="input-label mb-0">{{ t('admin.accounts.accountSchedulingThresholdOverride') }}</label>
+            <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+              {{ t('admin.accounts.accountSchedulingThresholdOverrideHint') }}
+            </p>
+          </div>
+          <Toggle
+            v-model="accountSchedulingThresholdOverrideEnabled"
+            data-testid="account-scheduling-threshold-override-enabled"
+            :aria-label="t('admin.accounts.accountSchedulingThresholdOverride')"
+          />
+        </div>
+        <div v-if="accountSchedulingThresholdOverrideEnabled">
+          <label class="input-label">{{ t('admin.accounts.accountSchedulingThresholdOverrideValue') }}</label>
+          <input
+            v-model.number="accountSchedulingThresholdOverrideValue"
+            data-testid="account-scheduling-threshold-override-value"
+            type="number"
+            min="1"
+            max="100"
+            class="input"
+          />
+          <p class="input-hint">{{ t('admin.accounts.accountSchedulingThresholdOverrideDisabledHint') }}</p>
+        </div>
+      </div>
+
+      <div
         v-if="account?.platform === 'openai'"
         class="border-t border-gray-200 pt-4 dark:border-dark-600 space-y-4"
       >
@@ -3148,6 +3170,14 @@ import HelpTooltip from '@/components/common/HelpTooltip.vue'
 import UpstreamRequestIdHeaderField from '@/components/account/UpstreamRequestIdHeaderField.vue'
 import Toggle from '@/components/common/Toggle.vue'
 import { applyExplicitCacheUpstreamCredentials, normalizeExplicitCacheUpstreamMaxTTL, isOfficialGeminiBaseUrl } from '@/utils/geminiExplicitCache'
+import {
+  normalizeNonNegativeNumberOnBlur,
+  normalizePositiveIntOnBlur,
+  resolveNonNegativeNumberInput,
+  resolveOptionalPositiveIntInput,
+  resolvePositiveIntInput,
+  type NumericInputValue
+} from '@/utils/numberInput'
 import Icon from '@/components/icons/Icon.vue'
 import ProxySelector from '@/components/common/ProxySelector.vue'
 import GroupSelector from '@/components/common/GroupSelector.vue'
@@ -4042,10 +4072,10 @@ const form = reactive({
   name: '',
   notes: '',
   proxy_id: null as number | null,
-  concurrency: 1,
-  load_factor: null as number | null,
-  priority: 1,
-  rate_multiplier: 1,
+  concurrency: 1 as NumericInputValue,
+  load_factor: null as NumericInputValue,
+  priority: 1 as NumericInputValue,
+  rate_multiplier: 1 as NumericInputValue,
   status: 'active' as 'active' | 'inactive' | 'error',
   group_ids: [] as number[],
   expires_at: null as number | null
@@ -5304,6 +5334,12 @@ const handleSubmit = async () => {
   }
 
   const updatePayload: Record<string, unknown> = { ...form }
+  // 数值字段允许清空编辑（清空后展示淡色默认占位 1），提交时统一归一化
+  updatePayload.concurrency = resolvePositiveIntInput(form.concurrency, 1)
+  updatePayload.priority = resolvePositiveIntInput(form.priority, 1)
+  updatePayload.rate_multiplier = resolveNonNegativeNumberInput(form.rate_multiplier, 1)
+  // load_factor: 空值/NaN/0/负数 时发送 0（后端约定 <= 0 = 清除）
+  updatePayload.load_factor = resolveOptionalPositiveIntInput(form.load_factor) ?? 0
   if (upstreamBillingEligible.value) {
     if (form.name === props.account.name) delete updatePayload.name
     if (form.notes === (props.account.notes || '')) delete updatePayload.notes
@@ -5317,7 +5353,7 @@ const handleSubmit = async () => {
       updatePayload.upstream_billing_rate_sync_enabled = upstreamBillingFlags.value.sync
     }
     // 保存名称等字段不能把后台刚同步的新倍率覆盖为打开弹窗时的旧值。
-    if (upstreamBillingFlags.value.sync || form.rate_multiplier === (props.account.rate_multiplier ?? 1)) {
+    if (upstreamBillingFlags.value.sync || updatePayload.rate_multiplier === (props.account.rate_multiplier ?? 1)) {
       delete updatePayload.rate_multiplier
     }
   }
@@ -5328,11 +5364,6 @@ const handleSubmit = async () => {
     }
     if (form.expires_at === null) {
       updatePayload.expires_at = 0
-    }
-    // load_factor: 空值/NaN/0/负数 时发送 0（后端约定 <= 0 = 清除）
-    const lf = form.load_factor
-    if (lf == null || Number.isNaN(lf) || lf <= 0) {
-      updatePayload.load_factor = 0
     }
     updatePayload.auto_pause_on_expired = autoPauseOnExpired.value
 

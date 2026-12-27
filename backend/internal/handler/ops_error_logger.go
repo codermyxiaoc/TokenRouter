@@ -559,6 +559,7 @@ type opsCaptureWriterState struct {
 	sseCapturing   bool
 	terminalError  parsedOpsError
 	terminalFound  bool
+	errorEvent     sseErrorEvent
 	ctx            *gin.Context
 }
 
@@ -607,6 +608,7 @@ func acquireOpsCaptureWriterFromPool(pool opsCaptureWriterStatePool, rw gin.Resp
 	state.sseCapturing = false
 	state.terminalError = parsedOpsError{}
 	state.terminalFound = false
+	state.errorEvent = sseErrorEvent{}
 	state.ctx = nil
 	generation := state.generation
 	state.mu.Unlock()
@@ -876,6 +878,57 @@ func (w *opsCaptureWriter) SetReadDeadline(deadline time.Time) error {
 
 var _ gin.ResponseWriter = (*opsCaptureWriter)(nil)
 
+// 错误事件最多发送一次，即使已发送仍将错误数据交给监控。
+func writeErrorEvent(writer gin.ResponseWriter, data string) error {
+	w, ok := writer.(*opsCaptureWriter)
+	if !ok {
+		_, err := writer.WriteString("event: error\n" + data)
+		return err
+	}
+	state, rw := w.beginDelegatedCall()
+	if state == nil {
+		return nil
+	}
+	sent := state.errorEvent.sent
+	state.captureResponseChunk([]byte(data), rw.Status())
+	state.mu.Unlock()
+	defer finishDelegatedCall(state)
+	if sent {
+		return nil
+	}
+	_, err := rw.WriteString("event: error\n" + data)
+	return err
+}
+
+// 按 SSE 规范仅读取冒号后的一个可选空格，以空行判定事件是否已完整发送。
+type sseErrorEvent struct {
+	line  []byte
+	cr    bool
+	named bool
+	sent  bool
+}
+
+func (e *sseErrorEvent) follow(chunk []byte) {
+	for _, b := range chunk {
+		crlf := e.cr && b == '\n'
+		e.cr = b == '\r'
+		switch {
+		case crlf:
+		case b != '\n' && b != '\r':
+			if len(e.line) <= len("event: error") {
+				e.line = append(e.line, b)
+			}
+		case len(e.line) == 0:
+			e.sent = e.sent || e.named
+		default:
+			if name, ok := bytes.CutPrefix(e.line, []byte("event:")); ok {
+				e.named = string(bytes.TrimPrefix(name, []byte{' '})) == "error"
+			}
+			e.line = e.line[:0]
+		}
+	}
+}
+
 func isOpsTerminalSSEFrame(frame []byte) bool {
 	eventType, payload := parseOpsSSEFrameEnvelope(frame)
 	if bytes.Equal(eventType, []byte("response.failed")) || bytes.Equal(eventType, []byte("error")) {
@@ -957,6 +1010,7 @@ func (state *opsCaptureWriterState) captureResponseChunk(chunk []byte, status in
 		return
 	}
 	if state.sseCapturing {
+		state.errorEvent.follow(chunk)
 		state.appendTerminalProbe(chunk)
 		state.appendCapturedResponse(chunk)
 		return
@@ -968,6 +1022,7 @@ func (state *opsCaptureWriterState) captureResponseChunk(chunk []byte, status in
 		!mayContainOpsTerminalSSE(chunk) {
 		return
 	}
+	state.errorEvent.follow(chunk)
 	for i, b := range chunk {
 		if state.skipLF {
 			state.skipLF = false
@@ -2165,6 +2220,10 @@ func inferResponsesFailedOpsErrorType(code string) string {
 		return "service_unavailable_error"
 	case "authentication_failed":
 		return "authentication_error"
+	case service.OpenAIUpstreamStreamReadErrorCode,
+		service.OpenAIUpstreamHTTP2StreamErrorCode,
+		service.OpenAIUpstreamStreamTruncatedCode:
+		return "upstream_error"
 	default:
 		return ""
 	}
@@ -2285,6 +2344,10 @@ func normalizeOpsErrorType(errType string, code string, message ...string) strin
 		return "billing_error"
 	case opsCodeUsageLimitExceeded, opsCodeSubscriptionNotFound, opsCodeSubscriptionInvalid:
 		return "subscription_error"
+	case service.OpenAIUpstreamStreamReadErrorCode,
+		service.OpenAIUpstreamHTTP2StreamErrorCode,
+		service.OpenAIUpstreamStreamTruncatedCode:
+		return "upstream_error"
 	default:
 		return "api_error"
 	}

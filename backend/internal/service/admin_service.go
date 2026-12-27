@@ -1053,21 +1053,31 @@ func (s *adminServiceImpl) validateUnavailableFallbackGroup(ctx context.Context,
 	return nil
 }
 
-func configuredModelsListCandidateIDs(accounts []Account, platform string) []string {
+func configuredModelsListCandidateIDs(accounts []Account, platform string, creating bool) []string {
 	modelSet := make(map[string]struct{})
 	hasAnyConfiguredModels := false
 	for _, acc := range accounts {
-		if acc.Platform != platform {
+		if acc.Platform != platform || (creating && !acc.IsSchedulable()) {
 			continue
 		}
 		requestModels := acc.GetConfiguredRequestModels()
+		if creating && len(requestModels) == 0 {
+			// 仅有映射时，账号不限定可请求模型集合。创建页仍可建议明确声明的源名，
+			// 不把映射目标或平台自动补全的模型当作管理员配置，也不更改实际准入规则。
+			mapping, _ := acc.Credentials["model_mapping"].(map[string]any)
+			for source, rawTarget := range mapping {
+				if target, ok := rawTarget.(string); ok && strings.TrimSpace(target) != "" {
+					requestModels = append(requestModels, source)
+				}
+			}
+		}
 		if len(requestModels) == 0 {
 			continue
 		}
 		hasAnyConfiguredModels = true
 		for _, model := range requestModels {
 			model = strings.TrimSpace(model)
-			if model == "" {
+			if model == "" || (creating && (strings.Contains(model, "*") || !acc.IsModelSupported(model))) {
 				continue
 			}
 			modelSet[model] = struct{}{}

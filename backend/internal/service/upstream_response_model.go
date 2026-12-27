@@ -258,7 +258,8 @@ func observeOpenAIServiceTierInContext(c *gin.Context, payload []byte, eventType
 	}
 	observer.ObserveOpenAI(payload, eventType)
 	switch eventType {
-	case "response.failed", "error", "response.incomplete", "response.completed", "response.done":
+	// 原生 Chat 的非终态帧没有 Responses 事件类型，也可能携带 delta.refusal。
+	case "", "response.failed", "error", "response.incomplete", "response.completed", "response.done", "response.refusal.done", "response.output_item.done", "response.content_part.done":
 		observeOpenAISafety(c, http.StatusOK, payload)
 	}
 }

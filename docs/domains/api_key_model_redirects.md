@@ -74,7 +74,7 @@ Anthropic 分组的 Messages 与 count_tokens 将输入模型末尾的 `[1m]` �
 <a id="gateway_field_validation"></a>
 ## 请求与响应
 
-网关在基础鉴权后、复合 Key 或智能 Key 选组及模型改写前，先检查解压后的请求体。JSON 对象与 multipart 标量有重复声明时返回协议原生的 400，Responses WebSocket 的首帧及后续应用帧执行同一检查。工具参数及 JSON Schema 的自定义键保留大小写，多图字段允许重复。纯文本端点在首次读体时就使用各自的大小上限，超过上限返回 413。
+网关在基础鉴权后、复合 Key 或智能 Key 选组及模型改写前，先检查解压后的请求体。JSON 对象与 multipart 标量有重复声明时返回协议原生的 400，Responses WebSocket 的首帧及后续应用帧执行同一检查。工具参数、JSON Schema 及顶层 `metadata` 的自定义键保留大小写。普通请求的 `metadata.user_id` 参与粘性路由，仍拒绝大小写变体重复，批量图片保留原有自由映射。多图字段允许重复。multipart 的引号文件名允许含 `name*` 字样，真实扩展字段名按 MIME 空白规则检查。纯文本端点在首次读体时就使用各自的大小上限，超过上限返回 413。
 
 重定向发生在 API Key 鉴权和复合 Key 选组之后、渠道与账号映射之前。JSON、multipart、Gemini URL、Responses 工具模型、异步媒体、批量图片、WebSocket 每轮模型及 Live `session.model` 使用相同规则。
 

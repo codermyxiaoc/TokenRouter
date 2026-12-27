@@ -9,10 +9,12 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/TokenFlux/TokenRouter/internal/pkg/apicompat"
+	"github.com/TokenFlux/TokenRouter/internal/pkg/claude"
 	"github.com/TokenFlux/TokenRouter/internal/pkg/logger"
 	"github.com/TokenFlux/TokenRouter/internal/util/responseheaders"
 	"github.com/gin-gonic/gin"
@@ -53,9 +55,16 @@ func (s *GatewayService) ForwardAsChatCompletions(
 		return nil, err
 	}
 
-	// 2. Convert CC → Responses → Anthropic (chained conversion)
-	responsesReq, err := chatCompletionsToResponses(s.cfg, &ccReq)
+	// 上游 Claude 拒绝可见历史推理，保留带签名的 reasoning_details。
+	if rejectsVisibleHistoryReasoning(mappedModel) {
+		dropChatHistoryReasoning(ccReq.Messages)
+	}
+	responsesReq, err := apicompat.ChatCompletionsToResponsesWithOptions(&ccReq, apicompat.ChatCompletionsToResponsesOptions{
+		MinOutputTokens:         configuredMinOutputTokens(s.cfg),
+		ReplayAnthropicThinking: chatReplaysAnthropicThinking(mappedModel),
+	})
 	if err != nil {
+		writeChatInputAudioValidationError(c, err)
 		return nil, fmt.Errorf("convert chat completions to responses: %w", err)
 	}
 
@@ -125,7 +134,7 @@ func (s *GatewayService) ForwardAsChatCompletions(
 	var upstreamReq *http.Request
 	var wireBody []byte
 	var resp *http.Response
-	for retriedRotatedToken := false; ; {
+	for retriedRotatedToken, retriedSignature := false, false; ; {
 		upstreamCtx, releaseUpstreamCtx := detachStreamUpstreamContext(ctx, reqStream)
 		upstreamReq, wireBody, err = s.buildUpstreamRequest(upstreamCtx, c, account, anthropicBody, token, tokenType, mappedModel, reqStream, shouldMimicClaudeCode)
 		releaseUpstreamCtx()
@@ -147,6 +156,22 @@ func (s *GatewayService) ForwardAsChatCompletions(
 				token = rotatedToken
 				retriedRotatedToken = true
 				continue
+			}
+		}
+		if resp.StatusCode == http.StatusBadRequest && !retriedSignature && chatReplaysAnthropicThinking(mappedModel) && s.settingService != nil {
+			// 仅在上游明确拒绝回放签名时去除思考块并重试一次。
+			if deletions := thinkingBlockDeletions(anthropicBody); len(deletions) > 0 {
+				respBody, _ := s.readUpstreamErrorBody(resp)
+				_ = resp.Body.Close()
+				resp.Body = io.NopCloser(bytes.NewReader(respBody))
+				// 沿用本站按账号类型配置的签名整流开关和关键词。
+				if !parseClaudeUsageFromResponseBody(respBody).hasObservedTokens() && s.shouldRectifySignatureError(ctx, account, respBody, mappedModel) {
+					if retryBody, ok := applyJSONSpanEdits(anthropicBody, deletions); ok {
+						anthropicBody = retryBody
+						retriedSignature = true
+						continue
+					}
+				}
 			}
 		}
 		break
@@ -255,22 +280,60 @@ func (s *GatewayService) ForwardAsChatCompletions(
 // request body. It checks both nested (reasoning.effort) and flat (reasoning_effort)
 // formats used by OpenAI-compatible clients.
 func extractCCReasoningEffortFromBody(body []byte, modelCandidates ...string) *string {
-	raw := strings.TrimSpace(gjson.GetBytes(body, "reasoning.effort").String())
-	if raw == "" {
-		raw = strings.TrimSpace(gjson.GetBytes(body, "reasoning_effort").String())
-	}
-	if raw == "" {
-		return nil
-	}
+	fields := usageEffortFromBody(body, false)
 	model := firstNonEmpty(modelCandidates...)
 	if model == "" {
 		model = strings.TrimSpace(gjson.GetBytes(body, "model").String())
 	}
-	normalized := normalizeOpenAIReasoningEffortForModel(raw, model)
-	if normalized == "" {
-		return nil
+	if fields.persistent && isOpenAIGPT63Model(model) {
+		value := ReasoningEffortPersistent
+		return &value
 	}
-	return &normalized
+	return optionalTrimmedStringPtr(normalizeOpenAIReasoningEffortForModel(fields.raw, model))
+}
+
+// 以实际映射模型判断能否回传签名思考。
+func chatReplaysAnthropicThinking(mappedModel string) bool {
+	return claude.IsClaude55SignedThinkingModel(mappedModel) && ShouldPreFilterThinkingBlocks(mappedModel)
+}
+
+// 只删除思考及隐藏思考块，保留其余请求字段。
+func thinkingBlockDeletions(body []byte) []jsonSpanEdit {
+	view := openAIWSPayloadStringView(body)
+	var edits []jsonSpanEdit
+	deleteItems := func(items []gjson.Result, drop func(gjson.Result) bool) {
+		kept := false
+		for i, item := range items {
+			if !drop(item) {
+				kept = true
+				continue
+			}
+			start, end := item.Index, item.Index+len(item.Raw)
+			if kept {
+				start = items[i-1].Index + len(items[i-1].Raw)
+			} else if i+1 < len(items) {
+				end = items[i+1].Index
+			}
+			edits = append(edits, jsonSpanEdit{start: start, end: end, originalRaw: view[start:end]})
+		}
+	}
+	isThinking := func(block gjson.Result) bool {
+		t := block.Get("type").String()
+		return t == "thinking" || t == "redacted_thinking"
+	}
+	deleteItems(gjson.Get(view, "messages").Array(), func(msg gjson.Result) bool {
+		content := msg.Get("content")
+		if !content.IsArray() {
+			return false
+		}
+		blocks := content.Array()
+		if len(blocks) > 0 && !slices.ContainsFunc(blocks, func(b gjson.Result) bool { return !isThinking(b) }) {
+			return true
+		}
+		deleteItems(blocks, isThinking)
+		return false
+	})
+	return edits
 }
 
 // handleCCBufferedFromAnthropic reads Anthropic SSE events, assembles the full
@@ -344,6 +407,8 @@ func (s *GatewayService) handleCCBufferedFromAnthropic(
 					finalResp.Content[idx].Text += event.Delta.Text
 				case "thinking_delta":
 					finalResp.Content[idx].Thinking += event.Delta.Thinking
+				case "signature_delta":
+					finalResp.Content[idx].Signature += event.Delta.Signature
 				case "input_json_delta":
 					finalResp.Content[idx].Input = appendRawJSON(finalResp.Content[idx].Input, event.Delta.PartialJSON)
 				}
@@ -369,8 +434,13 @@ func (s *GatewayService) handleCCBufferedFromAnthropic(
 	normalizeAnthropicEventUsageForResponses(&apicompat.AnthropicStreamEvent{Message: finalResp}, usage)
 
 	// Chain: Anthropic → Responses → Chat Completions
+	if chatReplaysAnthropicThinking(mappedModel) {
+		finalResp.Model = mappedModel
+	}
 	responsesResp := apicompat.AnthropicToResponsesResponse(finalResp)
-	ccResp := apicompat.ResponsesToChatCompletions(responsesResp, originalModel)
+	ccResp := apicompat.ResponsesToChatCompletionsWithOptions(responsesResp, originalModel, apicompat.ResponsesToChatCompletionsOptions{
+		AnthropicReasoningDetails: chatReplaysAnthropicThinking(mappedModel),
+	})
 
 	if s.responseHeaderFilter != nil {
 		responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
@@ -430,8 +500,10 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 	// Use Anthropic→Responses state machine, then convert Responses→CC
 	anthState := apicompat.NewAnthropicEventToResponsesState()
 	anthState.Model = originalModel
+	anthState.PreserveThinkingSignatures = chatReplaysAnthropicThinking(mappedModel)
 	ccState := apicompat.NewResponsesEventToChatState()
 	ccState.Model = originalModel
+	ccState.AnthropicReasoningDetails = chatReplaysAnthropicThinking(mappedModel)
 
 	var usage ClaudeUsage
 	var firstTokenMs *int

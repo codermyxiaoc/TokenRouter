@@ -86,7 +86,8 @@ function roundRechargeDecimal(value: RechargeDecimal, digits = 2): number {
 
 export function roundRechargeAmount(value: number, digits = 2): number {
   if (!Number.isFinite(value)) return 0
-  return roundRechargeDecimal(rechargeDecimal(value), digits)
+  // 兼容调用方先用浮点乘法产生的半分尾差。报价主流程仍从原始十进制操作数逐步运算。
+  return roundRechargeDecimal(rechargeDecimal(Number(value.toPrecision(15))), digits)
 }
 
 function hasAtMostTwoDecimals(value: number): boolean {

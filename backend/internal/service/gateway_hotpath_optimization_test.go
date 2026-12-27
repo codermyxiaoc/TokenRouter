@@ -892,3 +892,23 @@ func TestSelectAccountWithLoadAwareness_StickyReadReuse(t *testing.T) {
 		require.Equal(t, int64(1), cache.getCalls.Load())
 	})
 }
+
+// 共享池查询按平台筛选，与调度器调用相同的方法。
+func (s *modelsListAccountRepoStub) ListSchedulableByPlatform(_ context.Context, platform string) ([]Account, error) {
+	return filterRequestableModelAccounts(s.all, platform), s.err
+}
+
+func TestOpenCodeSharedCatalogHonorsScopedCache(t *testing.T) {
+	ctx := context.Background()
+	id := int64(33)
+	makeAccount := func(model string) Account {
+		return Account{ID: 1, Platform: PlatformOpenCodeGo, Type: AccountTypeAPIKey, Credentials: map[string]any{"model_mapping": map[string]any{model: model}}}
+	}
+	repo := &modelsListAccountRepoStub{byGroup: map[int64][]Account{id: {makeAccount("local")}}, all: []Account{makeAccount("local"), makeAccount("shared")}}
+	s := &GatewayService{cfg: &config.Config{RunMode: config.RunModeSimple}, accountRepo: repo, modelsListCache: gocache.New(time.Minute, 0), modelsListCacheTTL: time.Minute}
+	require.ElementsMatch(t, []string{"local", "shared"}, s.GetAvailableModels(ctx, &id, PlatformOpenCodeGo))
+	require.Equal(t, []string{"local"}, s.GetAvailableModels(WithSmartRoutingScope(ctx), &id, PlatformOpenCodeGo))
+	require.ElementsMatch(t, []string{"local", "shared"}, s.GetAvailableModels(ctx, &id, PlatformOpenCodeGo))
+	s.cfg.SimpleMode.GroupIsolation = true
+	require.Equal(t, []string{"local"}, s.GetAvailableModels(ctx, &id, PlatformOpenCodeGo))
+}

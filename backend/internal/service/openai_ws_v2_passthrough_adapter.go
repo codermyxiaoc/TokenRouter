@@ -260,12 +260,12 @@ func (m *openAIWSPassthroughUsageMeta) initFromFirstFrame(policyOutput []byte, m
 }
 
 // captureRequestedReasoningEffort 在策略和模型改写前保存客户端档位。
-func (m *openAIWSPassthroughUsageMeta) captureRequestedReasoningEffort(originalBody []byte, modelCandidates ...string) {
+func (m *openAIWSPassthroughUsageMeta) captureRequestedReasoningEffort(originalBody []byte, target string, clientModels ...string) {
 	if m == nil {
 		return
 	}
-	candidates := append([]string{m.sessionRequestModel}, modelCandidates...)
-	m.requestedReasoningEffort.Store(CanonicalRequestedReasoningEffort(originalBody, candidates...))
+	client := firstNonEmpty(firstNonEmpty(clientModels...), m.sessionRequestModel)
+	m.requestedReasoningEffort.Store(ResolveRequestedReasoningEffort(originalBody, client, target))
 }
 
 func (m *openAIWSPassthroughUsageMeta) updateSessionRequestModel(payload []byte) {
@@ -820,7 +820,6 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	}
 	// usage 元数据必须在改写为 U 前捕获客户端模型 R。
 	usageMeta := newOpenAIWSPassthroughUsageMeta(initialRequestModel, firstClientMessage)
-	usageMeta.captureRequestedReasoningEffort(originalFirstClientMessage, initialRequestModel)
 	logOpenAIWSV2Passthrough(
 		"relay_start account_id=%d model=%s previous_response_id=%s first_message_type=%s first_message_bytes=%d",
 		account.ID,
@@ -934,6 +933,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	// filter 会把每轮值固化到 turn 队列；原子值仅保存最新会话状态，供缺失
 	// turn 快照的异常和最终汇总路径兜底使用。
 	usageMeta.initFromFirstFrame(firstClientMessage, firstUpstreamModel)
+	usageMeta.captureRequestedReasoningEffort(originalFirstClientMessage, firstUpstreamModel, initialRequestModel)
 	promptCacheKey := strings.TrimSpace(gjson.GetBytes(firstClientMessage, "prompt_cache_key").String())
 	turnPayloads := newOpenAIWSTurnPayloadQueue()
 	turnPayloads.Push(openAIWSTurnPayload{
@@ -1205,7 +1205,6 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				}
 			}
 			if isResponseCreate {
-				usageMeta.captureRequestedReasoningEffort(originalResponseCreate)
 			}
 			turnNo := int(completedTurns.Load()) + 1
 			if turnNo < 2 {
@@ -1290,6 +1289,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 						return payload, nil, err
 					}
 				}
+				usageMeta.captureRequestedReasoningEffort(originalResponseCreate, model, requestModelForThisFrame)
 				usageMeta.updateFromResponseCreate(out, model, requestModelForThisFrame)
 				turnPayloads.Push(openAIWSTurnPayload{
 					StartedAt:                responseCreateAt,
@@ -1380,6 +1380,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		}
 	}
 
+	imageTracker := newOpenAIWSPassthroughImageTracker()
 	relayResult, relayExit := openaiwsv2.RunEntry(openaiwsv2.EntryInput{
 		Ctx:                ctx,
 		ClientConn:         policyClientConn,
@@ -1411,6 +1412,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				)
 			},
 			OnUpstreamEvent: func(eventType string, payload []byte) {
+				imageTracker.Observe(coderws.MessageText, payload)
 				warning := buildOpenAIWSUpstreamWarning(eventType, payload)
 				if warning != nil && hooks != nil && hooks.OnUpstreamError != nil {
 					turnNo := int(completedTurns.Load()) + 1
@@ -1433,7 +1435,9 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				if turnOriginalModel == "" {
 					turnOriginalModel = turn.RequestModel
 				}
+				turnImageCount, turnImageSizes := imageTracker.CompleteTurn()
 				turnResult := &OpenAIForwardResult{
+					ImageCount: turnImageCount, ImageOutputSizes: turnImageSizes,
 					RequestID:                   turn.RequestID,
 					Usage:                       openAIUsageFromRelay(turn.Usage),
 					Model:                       turnOriginalModel,
@@ -1605,7 +1609,9 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		return NewOpenAIWSClientCloseError(status, reason, cause)
 	}
 
+	finalImageCount, finalImageSizes := imageTracker.Finish()
 	result := &OpenAIForwardResult{
+		ImageCount: finalImageCount, ImageOutputSizes: finalImageSizes,
 		RequestID:                   relayResult.RequestID,
 		Usage:                       openAIUsageFromRelay(relayResult.Usage),
 		Model:                       relayResult.RequestModel,
@@ -1910,4 +1916,60 @@ func logOpenAIWSV2Passthrough(format string, args ...any) {
 		"[OpenAI WS v2 passthrough] %s "+format,
 		append([]any{openaiWSV2PassthroughModeFields}, args...)...,
 	)
+}
+
+// 按轮记录已完成的生图结果，连接级回退保留累计张数和尺寸。
+type openAIWSPassthroughImageTracker struct {
+	mu         sync.Mutex
+	turn       *openAIImageOutputCounter
+	totalCount int
+	totalSizes []string
+}
+
+func newOpenAIWSPassthroughImageTracker() *openAIWSPassthroughImageTracker {
+	return &openAIWSPassthroughImageTracker{
+		turn: newOpenAIImageOutputCounter(),
+	}
+}
+
+func (t *openAIWSPassthroughImageTracker) Observe(msgType coderws.MessageType, payload []byte) {
+	if t == nil || msgType != coderws.MessageText || len(payload) == 0 {
+		return
+	}
+	t.mu.Lock()
+	t.turn.AddSSEData(payload)
+	t.mu.Unlock()
+}
+
+func (t *openAIWSPassthroughImageTracker) CompleteTurn() (int, []string) {
+	if t == nil {
+		return 0, nil
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	count := t.turn.Count()
+	sizes := t.turn.Sizes()
+	if count > 0 {
+		t.totalCount += count
+		t.totalSizes = append(t.totalSizes, sizes...)
+	}
+	t.turn = newOpenAIImageOutputCounter()
+	return count, sizes
+}
+
+func (t *openAIWSPassthroughImageTracker) Finish() (int, []string) {
+	if t == nil {
+		return 0, nil
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	finalCount := t.totalCount + t.turn.Count()
+	var finalSizes []string
+	if len(t.totalSizes) > 0 {
+		finalSizes = append(finalSizes, t.totalSizes...)
+	}
+	if rem := t.turn.Sizes(); len(rem) > 0 {
+		finalSizes = append(finalSizes, rem...)
+	}
+	return finalCount, finalSizes
 }

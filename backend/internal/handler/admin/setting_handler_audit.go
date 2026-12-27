@@ -117,6 +117,9 @@ func diffSettings(before *service.SystemSettings, after *service.SystemSettings,
 	if before.MarketplaceAvailabilityBucketMinutes != after.MarketplaceAvailabilityBucketMinutes {
 		changed = append(changed, "marketplace_availability_bucket_minutes")
 	}
+	if !equalStringSlice(before.FrontendURLAllowlist, after.FrontendURLAllowlist) {
+		changed = append(changed, "frontend_url_allowlist")
+	}
 	if before.TotpEnabled != after.TotpEnabled {
 		changed = append(changed, "totp_enabled")
 	}

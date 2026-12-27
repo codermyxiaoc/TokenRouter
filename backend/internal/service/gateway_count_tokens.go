@@ -132,15 +132,6 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
 		return err
 	}
 
-	// 构建上游请求
-	upstreamReq, wireBody, err := s.buildCountTokensRequest(ctx, c, account, body, token, tokenType, reqModel, shouldMimicClaudeCode)
-	if err != nil {
-		s.countTokensError(c, http.StatusInternalServerError, "api_error", "Failed to build request")
-		return err
-	}
-	// 先记录首发 wire body；如果后面进入 400 retry，retry 会基于未签名的逻辑 body 重新构建。
-	acceptedWireBody := wireBody
-
 	// 获取代理URL（自定义 base URL 模式下，proxy 通过 buildCustomRelayURL 作为查询参数传递）
 	proxyURL := ""
 	if account.ProxyID != nil && account.Proxy != nil {
@@ -149,18 +140,46 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
 		}
 	}
 
-	// 发送请求
-	resp, err := s.httpUpstream.DoWithTLS(upstreamReq, proxyURL, account.ID, account.Concurrency, s.tlsFPProfileService.ResolveTLSProfile(account))
-	if err != nil {
-		safeErr := sanitizeUpstreamErrorMessage(err.Error())
-		setOpsUpstreamError(c, 0, safeErr, "")
-		// 实际发送后的网络失败保留尝试证据，本地凭证与构建失败不登记为上游错误。
-		appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
-			Platform: account.Platform, AccountID: account.ID, AccountName: account.Name,
-			UpstreamURL: safeUpstreamURL(upstreamReq.URL.String()), Kind: "request_error", Message: safeErr,
-		})
-		s.countTokensError(c, http.StatusBadGateway, "upstream_error", "Request failed")
-		return fmt.Errorf("upstream request failed: %w", err)
+	tlsProfile := s.tlsFPProfileService.ResolveTLSProfile(account)
+	// 构建并发送上游请求（并发 token 轮换导致 401 时重试一次）
+	var acceptedWireBody []byte
+	var upstreamReq *http.Request
+	var resp *http.Response
+	for retriedRotatedToken := false; ; {
+		var wireBody []byte
+		upstreamReq, wireBody, err = s.buildCountTokensRequest(ctx, c, account, body, token, tokenType, reqModel, shouldMimicClaudeCode)
+		if err != nil {
+			s.countTokensError(c, http.StatusInternalServerError, "api_error", "Failed to build request")
+			return err
+		}
+		// 先记录首发 wire body；如果后面进入 400 retry，retry 会基于未签名的逻辑 body 重新构建。
+		acceptedWireBody = wireBody
+
+		resp, err = s.httpUpstream.DoWithTLS(upstreamReq, proxyURL, account.ID, account.Concurrency, tlsProfile)
+		if err != nil {
+			if resp != nil && resp.Body != nil {
+				_ = resp.Body.Close()
+			}
+			safeErr := sanitizeUpstreamErrorMessage(err.Error())
+			setOpsUpstreamError(c, 0, safeErr, "")
+			// 实际发送后的网络失败保留尝试证据，本地凭证与构建失败不登记为上游错误。
+			appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
+				Platform: account.Platform, AccountID: account.ID, AccountName: account.Name,
+				UpstreamURL: safeUpstreamURL(upstreamReq.URL.String()), Kind: "request_error", Message: safeErr,
+			})
+			s.countTokensError(c, http.StatusBadGateway, "upstream_error", "Request failed")
+			return fmt.Errorf("upstream request failed: %w", err)
+		}
+
+		if resp.StatusCode == http.StatusUnauthorized && !retriedRotatedToken {
+			if rotatedToken := s.rotatedClaudeAccessToken(ctx, account, token); rotatedToken != "" {
+				_ = resp.Body.Close()
+				token = rotatedToken
+				retriedRotatedToken = true
+				continue
+			}
+		}
+		break
 	}
 
 	// 读取响应体
@@ -187,7 +206,7 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
 		filteredBody := FilterThinkingBlocksForRetry(body, reqModel)
 		retryReq, retryWireBody, buildErr := s.buildCountTokensRequest(ctx, c, account, filteredBody, token, tokenType, reqModel, shouldMimicClaudeCode)
 		if buildErr == nil {
-			retryResp, retryErr := s.httpUpstream.DoWithTLS(retryReq, proxyURL, account.ID, account.Concurrency, s.tlsFPProfileService.ResolveTLSProfile(account))
+			retryResp, retryErr := s.httpUpstream.DoWithTLS(retryReq, proxyURL, account.ID, account.Concurrency, tlsProfile)
 			if retryErr == nil {
 				if retryResp.StatusCode < 400 {
 					// count_tokens thinking 签名重试成功后记录最终 wire body，错误响应仍保留原 body 便于后续处理。
@@ -206,6 +225,8 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
 					}
 					return err
 				}
+			} else if retryResp != nil && retryResp.Body != nil {
+				_ = retryResp.Body.Close()
 			}
 		}
 	}
@@ -266,7 +287,7 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
 		case 529:
 			errMsg = "Service overloaded"
 		}
-		s.countTokensError(c, resp.StatusCode, "upstream_error", errMsg)
+		s.countTokensUpstreamError(c, account, resp.StatusCode, respBody, decision.StopScheduling, errMsg)
 		if upstreamMsg == "" {
 			return fmt.Errorf("upstream error: %d", resp.StatusCode)
 		}
@@ -375,7 +396,7 @@ func (s *GatewayService) forwardCountTokensAnthropicAPIKeyPassthrough(ctx contex
 		case 529:
 			errMsg = "Service overloaded"
 		}
-		s.countTokensError(c, resp.StatusCode, "upstream_error", errMsg)
+		s.countTokensUpstreamError(c, account, resp.StatusCode, respBody, decision.StopScheduling, errMsg)
 		if upstreamMsg == "" {
 			return fmt.Errorf("upstream error: %d", resp.StatusCode)
 		}
@@ -657,6 +678,25 @@ func sanitizeCountTokensRequestBody(body []byte) []byte {
 		}
 	}
 	return out
+}
+
+func (s *GatewayService) countTokensUpstreamError(c *gin.Context, account *Account, status int, body []byte, shouldDisable bool, errMsg string) {
+	if status == http.StatusBadRequest {
+		if ruleStatus, errType, ruleMsg, matched := applyErrorPassthroughRule(c, account.Platform, status, body, status, "upstream_error", errMsg); matched {
+			s.countTokensError(c, ruleStatus, errType, sanitizeOpenAIPassthroughClientErrorText(account, ruleMsg))
+			return
+		}
+		if !shouldDisable && !s.shouldRetryUpstreamError(account, status) && gjson.GetBytes(body, "error.message").String() != "" {
+			// 仅返回校验类型及脱敏后的错误消息，避免暴露上游额外字段。
+			errorType := gjson.GetBytes(body, "error.type").String()
+			if errorType != "invalid_request_error" {
+				errorType = "upstream_error"
+			}
+			s.countTokensError(c, status, errorType, sanitizeOpenAIPassthroughClientErrorText(account, gjson.GetBytes(body, "error.message").String()))
+			return
+		}
+	}
+	s.countTokensError(c, status, "upstream_error", errMsg)
 }
 
 // countTokensError 返回 count_tokens 错误响应

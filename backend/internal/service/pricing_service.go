@@ -38,7 +38,7 @@ var (
 	openAIModelDatePattern = regexp.MustCompile(`-(?:\d{8}|\d{4}-\d{2}-\d{2})$`)
 	openAIModelBasePattern = regexp.MustCompile(`^(gpt-\d+(?:\.\d+)?)(?:-|$)`)
 	// 只移除已知档位，保留版本和产品名；Spark 的价格重定向仍由专用回退处理。
-	geminiThinkingTierPattern = regexp.MustCompile(`^(gemini-\d+(?:\.\d+)?-(?:pro|flash|argon|carbon))-(?:high|low|medium|tiered)$`)
+	geminiThinkingTierPattern = regexp.MustCompile(`^(gemini-\d+(?:\.\d+)?-(?:pro|flash|argon|carbon|hydrogen|neon|helium)|gemini-helium)-(?:minimal|high|low|medium|xhigh|max|tiered)$`)
 	openAIThinkingTierPattern = regexp.MustCompile(`^(gpt-\d+(?:\.\d+)?(?:-(?:mini|nano|pro|sol|terra|luna|astra|codex))?)-(none|minimal|low|medium|high|xhigh|max)$`)
 	// 次版本最多两位，避免把八位日期误认为版本号。
 	claudeVersionPatterns = []*regexp.Regexp{
@@ -247,6 +247,7 @@ var (
 // LiteLLMModelPricing LiteLLM价格数据结构
 // 只保留我们需要的字段，使用指针来处理可能缺失的值
 type LiteLLMModelPricing struct {
+	aliasTarget                         string  // 仅用于价格策略，不能改变实际请求模型。
 	InputCostPerToken                   float64 `json:"input_cost_per_token"`
 	InputCostPerTokenPriority           float64 `json:"input_cost_per_token_priority"`
 	OutputCostPerToken                  float64 `json:"output_cost_per_token"`
@@ -300,6 +301,7 @@ type PricingRemoteClient interface {
 
 // LiteLLMRawEntry 用于解析原始JSON数据
 type LiteLLMRawEntry struct {
+	AliasOf                             string   `json:"alias_of,omitempty"`
 	InputCostPerToken                   *float64 `json:"input_cost_per_token"`
 	InputCostPerTokenPriority           *float64 `json:"input_cost_per_token_priority"`
 	OutputCostPerToken                  *float64 `json:"output_cost_per_token"`
@@ -728,7 +730,7 @@ func (s *PricingService) parsePricingData(body []byte) (map[string]*LiteLLMModel
 	if err := json.Unmarshal(body, &rawData); err != nil {
 		return nil, fmt.Errorf("parse raw JSON: %w", err)
 	}
-	rawData, priceOverrides := s.applyPricingOverrides(rawData)
+	priceOverrides, targets := s.resolvePricingEntries(rawData)
 
 	result := make(map[string]*LiteLLMModelPricing)
 	skipped := 0
@@ -748,13 +750,18 @@ func (s *PricingService) parsePricingData(body []byte) (map[string]*LiteLLMModel
 		}
 
 		// 只保留有有效价格的条目
-		if entry.InputCostPerToken == nil && entry.OutputCostPerToken == nil && entry.OutputCostPerImage == nil && entry.OutputCostPerImageToken == nil && entry.InputCostPerImageToken == nil {
+		if !entry.hasPrice() {
 			continue
 		}
 
-		preserveCatalogPrices := openAIAstraOrSolModelID(modelName) != "" || isOpenAIGPT61SolModel(modelName) || isOpenAIGPT61TerraModel(modelName) || isOpenAIGPT6SolModel(modelName) || isOpenAIGPT6LunaModel(modelName)
+		policyModel := modelName
+		if targets[modelName] != "" {
+			policyModel = targets[modelName]
+		}
+		preserveCatalogPrices := openAIAstraOrSolModelID(policyModel) != "" || isOpenAIGPT61SolModel(policyModel) || isOpenAIGPT61TerraModel(policyModel) || isOpenAIGPT6SolModel(policyModel) || isOpenAIGPT6LunaModel(policyModel)
 		pricing := &LiteLLMModelPricing{
 			priceOverrides:                              priceOverrides[modelName],
+			aliasTarget:                                 targets[modelName],
 			LiteLLMProvider:                             entry.LiteLLMProvider,
 			Mode:                                        entry.Mode,
 			SupportsPromptCaching:                       entry.SupportsPromptCaching,
@@ -993,30 +1000,80 @@ func warnOrphanCacheTierFields(entries []string) {
 	logger.LegacyPrintf("service.pricing", "[Pricing] Warning: %d model(s) carry cache above-tier prices without a base cache price; that cache item bills at $0 until the catalog/override supplies the base: %s", total, strings.Join(entries, ", "))
 }
 
-// applyPricingOverrides 把 override 文件的条目逐字段修补进原始目录数据。目录与回退
+// resolvePricingEntries 解析目录内的 alias_of 引用并逐字段应用 override。目录与回退
 // 文件的解析都经过 parsePricingData，因此 override 是最高优先级的数据源。这里只修补
 // 已存在的条目：目录/回退里都没有的模型由 mergeOverrideOnlyModels 在两层数据合并后
 // 统一并入——若在此处抢先建条目，纯 override 条目会挡住回退文件中同名完整条目的合并。
-func (s *PricingService) applyPricingOverrides(rawData map[string]json.RawMessage) (map[string]json.RawMessage, map[string]tokenPriceOverrides) {
+func (s *PricingService) resolvePricingEntries(rawData map[string]json.RawMessage) (map[string]tokenPriceOverrides, map[string]string) {
 	overrides := s.loadPricingOverrideEntries()
-	if len(overrides) == 0 {
-		return rawData, nil
-	}
-	priceOverrides := make(map[string]tokenPriceOverrides, len(overrides))
-	for name, patch := range overrides {
-		base, ok := rawData[name]
-		if !ok {
+	flags := make(map[string]tokenPriceOverrides, len(overrides))
+	targets := make(map[string]string)
+
+	// 自带价格的条目优先，从目标到别名依次修补，保留分层价格和显式零值。
+	pending := make(map[string]string)
+	for name, raw := range rawData {
+		if !bytes.Contains(raw, []byte(`"alias_of"`)) {
 			continue
 		}
-		merged, valid := mergePricingOverrideEntry(base, patch)
+		var entry LiteLLMRawEntry
+		if json.Unmarshal(raw, &entry) == nil && entry.AliasOf != "" && !entry.hasPrice() {
+			pending[name] = entry.AliasOf
+		}
+	}
+	apply := func(name string) {
+		patch, ok := overrides[name]
+		if !ok {
+			return
+		}
+		merged, valid := mergePricingOverrideEntry(rawData[name], patch)
 		if !valid {
 			logger.LegacyPrintf("service.pricing", "[Pricing] Warning: override entry %q skipped: not a JSON object", name)
-			continue
+			return
 		}
 		rawData[name] = merged
-		priceOverrides[name] = tokenPriceOverridesFromPatch(patch)
+		inherited, explicit := flags[name], tokenPriceOverridesFromPatch(patch)
+		flags[name] = tokenPriceOverrides{
+			input:      inherited.input || explicit.input,
+			output:     inherited.output || explicit.output,
+			cacheRead:  inherited.cacheRead || explicit.cacheRead,
+			cacheWrite: inherited.cacheWrite || explicit.cacheWrite,
+		}
 	}
-	return rawData, priceOverrides
+	for name := range overrides {
+		if _, ok := rawData[name]; ok && pending[name] == "" {
+			apply(name)
+		}
+	}
+	// 迭代移除已访问的引用边，循环或断链且无价的条目由后续过滤器跳过。
+	for start := range pending {
+		var path []string
+		target := start
+		for pending[target] != "" {
+			path = append(path, target)
+			next := pending[target]
+			delete(pending, target)
+			target = next
+		}
+		for i := len(path) - 1; i >= 0; i-- {
+			name := path[i]
+			if base, ok := rawData[target]; ok && target != "sample_spec" {
+				rawData[name] = base
+				flags[name] = flags[target]
+				targets[name] = target
+				if canonical := targets[target]; canonical != "" {
+					targets[name] = canonical
+				}
+			}
+			apply(name)
+			target = name
+		}
+	}
+	return flags, targets
+}
+
+func (e *LiteLLMRawEntry) hasPrice() bool {
+	return e.InputCostPerToken != nil || e.OutputCostPerToken != nil ||
+		e.OutputCostPerImage != nil || e.OutputCostPerImageToken != nil || e.InputCostPerImageToken != nil
 }
 
 // tokenPriceOverrides 记录 override_file 中显式给出（含 0）的非负 token 单价。
@@ -1120,7 +1177,7 @@ func (s *PricingService) mergeOverrideOnlyModels(data map[string]*LiteLLMModelPr
 	if len(leftover) == 0 {
 		return data
 	}
-	// 复用主解析路径（含 above_XXXk 折算与有效性过滤）；applyPricingOverrides
+	// 复用主解析路径（含 above_XXXk 折算与有效性过滤）；resolvePricingEntries
 	// 对已存在条目做的自我修补是幂等的，不会二次改值。
 	if body, err := json.Marshal(leftover); err == nil {
 		if parsed, err := s.parsePricingData(body); err == nil {
@@ -1521,7 +1578,10 @@ func buildModelLookupCandidates(model string) []string {
 	// 别名目标再次走名称规范化；已访问集合同时阻止默认模型形成自引用或循环。
 	for i := 0; i < len(candidates); i++ {
 		model := normalizeModelNameForPricing(lastSegment(candidates[i]))
-		alias := normalizeGeminiThinkingTierAlias(model)
+		alias := geminiRoutePriceModel(model)
+		if alias == "" {
+			alias = normalizeGeminiThinkingTierAlias(model)
+		}
 		if alias == model {
 			alias = normalizeAntigravityClaudeTierAlias(model)
 		}
@@ -1612,7 +1672,25 @@ func normalizeModelNameForPricing(model string) string {
 	return model
 }
 
-// normalizeGeminiThinkingTierAlias 生成同版本 Pro/Flash 基名，不接受重复或未知后缀。
+// geminiRoutePriceModel 仅映射已知路由，精确价卡优先。
+func geminiRoutePriceModel(model string) string {
+	switch model {
+	case "gemini-4-helium", "gemini-4-helium-eap":
+		return "gemini-helium"
+	case "gemini-3-pro-high", "gemini-3-pro-low":
+		return "gemini-3-pro-preview"
+	case domain.AntigravityGemini31ProAgentModel:
+		return "gemini-3.1-pro-preview"
+	case "gemini-2.5-flash-thinking":
+		return "gemini-2.5-flash"
+	case "gemini-2.5-flash-image-preview":
+		return "gemini-2.5-flash-image"
+	default:
+		return ""
+	}
+}
+
+// normalizeGeminiThinkingTierAlias 生成同版本基名，不接受重复或未知后缀。
 func normalizeGeminiThinkingTierAlias(model string) string {
 	if parts := geminiThinkingTierPattern.FindStringSubmatch(model); len(parts) > 0 {
 		return parts[1]

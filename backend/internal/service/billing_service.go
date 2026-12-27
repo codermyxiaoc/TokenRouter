@@ -89,6 +89,7 @@ type BillingCache interface {
 
 // ModelPricing 模型价格配置（per-token价格，与LiteLLM格式一致）
 type ModelPricing struct {
+	aliasTarget                        string  // 目录别名的计费目标，渠道价不使用此字段。
 	UltrafastMultiplier                float64 // 模型专属 Ultrafast 倍率，不复用渠道普通 Fast 倍率。
 	InputPricePerToken                 float64 // 每token输入价格 (USD)
 	InputPricePerTokenPriority         float64 // priority service tier 下每token输入价格 (USD)
@@ -577,6 +578,23 @@ func (s *BillingService) initFallbackPricing() {
 	}
 
 	// Gemini 3.1 Pro
+	// 离线价与随包目录保持一致，优先档使用相同倍率。
+	s.fallbackPrices["gemini-helium"] = pricingWithPriorityMultiplier(&ModelPricing{
+		InputPricePerToken:     1.5e-6,
+		OutputPricePerToken:    7.5e-6,
+		CacheReadPricePerToken: 0.075e-6,
+	}, 1.8)
+	s.fallbackPrices["gemini-4-neon"] = pricingWithPriorityMultiplier(&ModelPricing{
+		InputPricePerToken:     3e-6,
+		OutputPricePerToken:    15e-6,
+		CacheReadPricePerToken: 0.15e-6,
+	}, 1.8)
+	s.fallbackPrices["gemini-3.5-flash-lite"] = pricingWithPriorityMultiplier(&ModelPricing{
+		InputPricePerToken:     0.3e-6,
+		OutputPricePerToken:    2.5e-6,
+		CacheReadPricePerToken: 0.03e-6,
+	}, 1.8)
+
 	s.fallbackPrices["gemini-3.1-pro"] = &ModelPricing{
 		InputPricePerToken:         2e-6,   // $2 per MTok
 		OutputPricePerToken:        12e-6,  // $12 per MTok
@@ -1194,6 +1212,17 @@ func (s *BillingService) getFallbackPricing(model string) *ModelPricing {
 	if strings.Contains(modelLower, "claude") {
 		return s.fallbackPrices["claude-sonnet-4"]
 	}
+	// Flash Lite 必须先于 Flash 通用回退，防止离线时按另一型号收费。
+	geminiModel := normalizeGeminiThinkingTierAlias(lastSegment(strings.TrimSpace(modelLower)))
+	if base := geminiRoutePriceModel(geminiModel); base != "" {
+		geminiModel = base
+	}
+	switch geminiModel {
+	case "gemini-4-carbon", "gemini-4-neon", "gemini-helium", "gemini-3.5-flash-lite":
+		return s.fallbackPrices[geminiModel]
+	case "gemini-3.1-pro-preview":
+		return s.fallbackPrices["gemini-3.1-pro"]
+	}
 	if strings.Contains(modelLower, "gemini-3.1-pro") || strings.Contains(modelLower, "gemini-3-1-pro") {
 		return s.fallbackPrices["gemini-3.1-pro"]
 	}
@@ -1486,6 +1515,9 @@ func (s *BillingService) GetModelPricing(model string) (*ModelPricing, error) {
 			litellmPricing = nil
 		}
 		if litellmPricing != nil {
+			if litellmPricing.aliasTarget != "" {
+				model = litellmPricing.aliasTarget
+			}
 			// 启用 5m/1h 分类计费的条件：
 			// 1. 存在 1h 价格
 			// 2. 1h 价格 > 5m 价格（防止 LiteLLM 数据错误导致少收费）
@@ -1496,6 +1528,7 @@ func (s *BillingService) GetModelPricing(model string) (*ModelPricing, error) {
 			preserveCatalogPrices := openAIAstraOrSolModelID(model) != "" || isOpenAIGPT61SolModel(model) || isOpenAIGPT61TerraModel(model) || isOpenAIGPT6SolModel(model) || isOpenAIGPT6LunaModel(model)
 			return s.applyModelSpecificPricingPolicy(model, &ModelPricing{
 				priceOverrides:                             litellmPricing.priceOverrides,
+				aliasTarget:                                litellmPricing.aliasTarget,
 				InputPricePerToken:                         litellmPricing.InputCostPerToken,
 				InputPricePerTokenPriority:                 litellmPricing.InputCostPerTokenPriority,
 				OutputPricePerToken:                        litellmPricing.OutputCostPerToken,
@@ -1729,9 +1762,13 @@ func (s *BillingService) calculateTokenCost(resolved *ResolvedPricing, input Cos
 	if pricingAt.IsZero() {
 		pricingAt = timezone.Now()
 	}
-	pricing = s.applyModelSpecificPricingPolicyAt(input.Model, pricing, resolved.Source == PricingSourceLiteLLM || resolved.Source == PricingSourceFallback, pricingAt)
+	policyModel := input.Model
+	if resolved.Source == PricingSourceLiteLLM && pricing.aliasTarget != "" {
+		policyModel = pricing.aliasTarget
+	}
+	pricing = s.applyModelSpecificPricingPolicyAt(policyModel, pricing, resolved.Source == PricingSourceLiteLLM || resolved.Source == PricingSourceFallback, pricingAt)
 	if resolved.Source == PricingSourceLiteLLM || resolved.Source == PricingSourceFallback {
-		pricing = applyDeepSeekPeakPricing(input.Model, pricing, pricingAt)
+		pricing = applyDeepSeekPeakPricing(policyModel, pricing, pricingAt)
 	}
 
 	// 长上下文定价仅在无区间定价且分组允许时应用（区间定价已包含上下文分层）。

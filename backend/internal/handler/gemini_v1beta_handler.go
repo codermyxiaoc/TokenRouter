@@ -551,6 +551,7 @@ func (h *GatewayHandler) forwardGeminiNative(c *gin.Context, interactions bool) 
 	// 判断是否真的绑定了粘性会话：有 sessionKey 且已经绑定到某个账号
 	hasBoundSession := sessionKey != "" && sessionBoundAccountID > 0
 	cleanedForUnknownBinding := false
+	sessionRequiresCleanForGemini := false
 
 	// 会话只允许原 Key 在原分组续接，禁止缓存未命中时换账号重放上游状态。
 	if previousInteractionID != "" && !hasBoundSession {
@@ -676,17 +677,17 @@ func (h *GatewayHandler) forwardGeminiNative(c *gin.Context, interactions bool) 
 			reqLog.Info("gemini.sticky_session_account_switched",
 				zap.Int64("from_account_id", sessionBoundAccountID),
 				zap.Int64("to_account_id", account.ID),
-				zap.Bool("clean_thought_signature", true),
+				zap.Bool("clean_thought_signature", service.GeminiNativeAllowsDummyThoughtSignature(account, modelName, body)),
 			)
-			body = service.CleanGeminiNativeThoughtSignatures(body)
+			sessionRequiresCleanForGemini = true
 			sessionBoundAccountID = account.ID
 		} else if sessionKey != "" && sessionBoundAccountID == 0 && !cleanedForUnknownBinding && bytes.Contains(body, []byte(`"thoughtSignature"`)) {
 			// 无缓存绑定但请求里已有 thoughtSignature：常见于缓存丢失/TTL 过期后，客户端继续携带旧签名。
 			// 为避免第一次转发就 400，这里做一次确定性清理，让新账号重新生成签名链路。
 			reqLog.Info("gemini.sticky_session_binding_missing",
-				zap.Bool("clean_thought_signature", true),
+				zap.Bool("clean_thought_signature", service.GeminiNativeAllowsDummyThoughtSignature(account, modelName, body)),
 			)
-			body = service.CleanGeminiNativeThoughtSignatures(body)
+			sessionRequiresCleanForGemini = true
 			cleanedForUnknownBinding = true
 			sessionBoundAccountID = account.ID
 		} else if sessionBoundAccountID == 0 {
@@ -774,6 +775,11 @@ func (h *GatewayHandler) forwardGeminiNative(c *gin.Context, interactions bool) 
 			return
 		}
 
+		attemptBody := body
+		if sessionRequiresCleanForGemini && service.GeminiNativeAllowsDummyThoughtSignature(account, modelName, body) {
+			attemptBody = service.CleanGeminiNativeThoughtSignatures(body)
+		}
+
 		// 5) forward (根据平台分流)
 		var result *service.ForwardResult
 		requestCtx := c.Request.Context()
@@ -792,12 +798,12 @@ func (h *GatewayHandler) forwardGeminiNative(c *gin.Context, interactions bool) 
 				modelName,
 				action,
 				stream,
-				body,
+				attemptBody,
 				hasBoundSession,
 				service.WithForwardGeminiSession(sessionGroupID, sessionKey),
 			)
 		} else {
-			result, err = h.geminiCompatService.ForwardNative(requestCtx, c, account, modelName, action, stream, body)
+			result, err = h.geminiCompatService.ForwardNative(requestCtx, c, account, modelName, action, stream, attemptBody)
 		}
 		if accountReleaseFunc != nil {
 			accountReleaseFunc()
@@ -878,7 +884,7 @@ func (h *GatewayHandler) forwardGeminiNative(c *gin.Context, interactions bool) 
 		}
 
 		// 使用量记录通过有界 worker 池提交，避免请求热路径创建无界 goroutine。
-		requestPayloadHash := service.HashUsageRequestPayload(body)
+		requestPayloadHash := service.HashUsageRequestPayload(attemptBody)
 		inboundEndpoint := GetInboundEndpoint(c)
 		upstreamEndpoint := GetUpstreamEndpoint(c, account.Platform)
 		// ForceCacheBilling 提前拍成标量，避免 worker 闭包保活 failover 状态里的响应体。
@@ -941,7 +947,7 @@ func smartRoutingGeminiFailureWithoutUsage(c *gin.Context, key *service.APIKey, 
 	return usage.InputTokens == 0 && usage.OutputTokens == 0 && usage.CacheCreationInputTokens == 0 &&
 		usage.CacheReadInputTokens == 0 && usage.CacheCreation5mTokens == 0 && usage.CacheCreation1hTokens == 0 &&
 		usage.ImageOutputTokens == 0 && result.ImageCount == 0 && len(result.ImageOutputSizes) == 0 &&
-		len(result.ImageSizeBreakdown) == 0 && result.SearchCount == 0 && result.AudioUsage == nil
+		len(result.ImageSizeBreakdown) == 0 && !result.HasSearchUsage() && result.AudioUsage == nil
 }
 
 func parseGeminiModelAction(rest string) (model string, action string, err error) {

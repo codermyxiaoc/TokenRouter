@@ -10,14 +10,15 @@ import (
 
 // UpstreamModelMetadata 保存目录声明的能力。Anthropic 可用常规窗口筛选账号，授权和计价分别使用既有规则。
 type UpstreamModelMetadata struct {
-	DisplayName              string   `json:"display_name,omitempty"`
-	Reasoning                *bool    `json:"reasoning,omitempty"`
-	SupportedReasoningLevels []string `json:"supported_reasoning_levels,omitempty"`
-	DefaultReasoningLevel    string   `json:"default_reasoning_level,omitempty"`
-	InputModalities          []string `json:"input_modalities,omitempty"`
-	ContextWindow            int64    `json:"context_window,omitempty"`
-	MaxContextWindow         int64    `json:"max_context_window,omitempty"`
-	MaxOutputTokens          int64    `json:"max_output_tokens,omitempty"`
+	ServiceTiers             []CodexServiceTier `json:"service_tiers,omitempty"`
+	DisplayName              string             `json:"display_name,omitempty"`
+	Reasoning                *bool              `json:"reasoning,omitempty"`
+	SupportedReasoningLevels []string           `json:"supported_reasoning_levels,omitempty"`
+	DefaultReasoningLevel    string             `json:"default_reasoning_level,omitempty"`
+	InputModalities          []string           `json:"input_modalities,omitempty"`
+	ContextWindow            int64              `json:"context_window,omitempty"`
+	MaxContextWindow         int64              `json:"max_context_window,omitempty"`
+	MaxOutputTokens          int64              `json:"max_output_tokens,omitempty"`
 }
 
 // UpstreamModelMetadataSnapshot 与账号其他extra键独立更新，禁止把原始上游正文落库。

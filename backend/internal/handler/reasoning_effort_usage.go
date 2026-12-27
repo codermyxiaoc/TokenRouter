@@ -12,11 +12,8 @@ func bindRequestedReasoningEffort(c *gin.Context, body []byte, model string) {
 	if c == nil || c.Request == nil {
 		return
 	}
-	effort := service.CanonicalRequestedReasoningEffort(body, strings.TrimSpace(model))
-	if effort == nil {
-		return
-	}
-	c.Request = c.Request.WithContext(service.WithRequestedReasoningEffort(c.Request.Context(), *effort))
+	ctx := service.WithRequestedReasoningEffortFromBody(c.Request.Context(), body, strings.TrimSpace(model))
+	c.Request = c.Request.WithContext(ctx)
 }
 
 // stampOpenAIRequestedReasoningEffort 将请求 context 中的档位写入转发结果。
@@ -24,7 +21,7 @@ func stampOpenAIRequestedReasoningEffort(result *service.OpenAIForwardResult, c 
 	if result == nil || result.RequestedReasoningEffort != nil || c == nil || c.Request == nil {
 		return
 	}
-	result.RequestedReasoningEffort = service.RequestedReasoningEffortFromContext(c.Request.Context())
+	result.RequestedReasoningEffort = service.RequestedReasoningEffortFromContextForModels(c.Request.Context(), result.UpstreamModel, result.Model)
 }
 
 // stampForwardRequestedReasoningEffort 将兼容桥的客户端档位写入转发结果。
@@ -32,5 +29,5 @@ func stampForwardRequestedReasoningEffort(result *service.ForwardResult, c *gin.
 	if result == nil || result.RequestedReasoningEffort != nil || c == nil || c.Request == nil {
 		return
 	}
-	result.RequestedReasoningEffort = service.RequestedReasoningEffortFromContext(c.Request.Context())
+	result.RequestedReasoningEffort = service.RequestedReasoningEffortFromContextForModels(c.Request.Context(), result.UpstreamModel, result.Model)
 }

@@ -36,7 +36,13 @@ func (s *GatewayService) ForwardAsResponses(
 ) (*ForwardResult, error) {
 	startTime := time.Now()
 
-	normalizedBody, normalized, err := normalizeOpenAIResponsesLegacyIngressWithConfig(s.cfg, body)
+	// 旧版 messages 也要按实际目标型号判断是否保留历史思考。
+	requestedModel := gjson.GetBytes(body, "model").String()
+	ingressModel := resolveAccountUpstreamModel(ctx, account, requestedModel)
+	if ingressModel == "" {
+		ingressModel = requestedModel
+	}
+	normalizedBody, normalized, err := normalizeOpenAIResponsesLegacyIngressForUpstream(s.cfg, body, ingressModel)
 	if err != nil {
 		return nil, err
 	}
@@ -58,10 +64,7 @@ func (s *GatewayService) ForwardAsResponses(
 	originalModel := responsesReq.Model
 	clientStream := responsesReq.Stream
 	// 在协议转换前解析账号映射，思考能力必须依据真正的上游型号。
-	mappedModel := resolveAccountUpstreamModel(ctx, account, originalModel)
-	if mappedModel == "" {
-		mappedModel = originalModel
-	}
+	mappedModel := ingressModel
 	// 新型号约束按最终上游模型校验，避免别名绕过请求校验。
 	if err := ValidateSonnet55Request(body, mappedModel); err != nil {
 		MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalPolicyDenied)
@@ -313,19 +316,16 @@ func liftResponsesAdditionalTools(requestBody map[string]any) (bool, error) {
 // ExtractResponsesReasoningEffortFromBody reads Responses API reasoning.effort
 // and normalizes it for usage logging.
 func ExtractResponsesReasoningEffortFromBody(body []byte, modelCandidates ...string) *string {
-	raw := strings.TrimSpace(gjson.GetBytes(body, "reasoning.effort").String())
-	if raw == "" {
-		return nil
-	}
+	fields := usageEffortFromBody(body, false)
 	model := firstNonEmpty(modelCandidates...)
 	if model == "" {
 		model = strings.TrimSpace(gjson.GetBytes(body, "model").String())
 	}
-	normalized := normalizeOpenAIReasoningEffortForModel(raw, model)
-	if normalized == "" {
-		return nil
+	if fields.persistent && isOpenAIGPT63Model(model) {
+		value := ReasoningEffortPersistent
+		return &value
 	}
-	return &normalized
+	return optionalTrimmedStringPtr(normalizeOpenAIReasoningEffortForModel(fields.raw, model))
 }
 
 func mergeAnthropicUsage(dst *ClaudeUsage, src apicompat.AnthropicUsage) {
@@ -694,7 +694,7 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 
 	// processEvent handles a single parsed Anthropic SSE event.
 	processEvent := func(event *apicompat.AnthropicStreamEvent) {
-		if firstChunk {
+		if firstChunk && event.Type != "ping" {
 			firstChunk = false
 			ms := int(time.Since(startTime).Milliseconds())
 			firstTokenMs = &ms

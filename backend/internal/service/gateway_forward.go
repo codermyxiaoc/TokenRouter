@@ -27,11 +27,11 @@ const (
 	// 指数退避：第 N 次失败后的等待 = retryBaseDelay * 2^(N-1)，并且上限为 retryMaxDelay。
 	retryBaseDelay = 300 * time.Millisecond
 	retryMaxDelay  = 3 * time.Second
-
-	// 最大重试耗时（包含请求本身耗时 + 退避等待时间）。
-	// 用于防止极端情况下 goroutine 长时间堆积导致资源耗尽。
-	maxRetryElapsed = 10 * time.Second
 )
+
+// 最大重试耗时（包含请求本身耗时 + 退避等待时间）。
+// 用于防止极端情况下 goroutine 长时间堆积导致资源耗尽。
+var maxRetryElapsed = 10 * time.Second
 
 func (s *GatewayService) shouldRetryUpstreamError(account *Account, statusCode int) bool {
 	// OAuth/Setup Token 账号：仅 403 重试
@@ -57,7 +57,7 @@ func (s *GatewayService) shouldFailoverUpstreamError(statusCode int) bool {
 // rotatedClaudeAccessToken 恢复请求进行中被并发轮换的 token。与实际发出的 token 比较（可能来自缓存而非账号快照）；
 // 这里绝不刷新或落库凭证：token 未变化时保持原有 401 处理策略。
 func (s *GatewayService) rotatedClaudeAccessToken(ctx context.Context, account *Account, rejectedToken string) string {
-	if account == nil || account.Platform != PlatformAnthropic || account.Type != AccountTypeOAuth ||
+	if account == nil || account.Platform != PlatformAnthropic || !account.IsOAuth() ||
 		s.accountRepo == nil || rejectedToken == "" || ctx.Err() != nil {
 		return ""
 	}
@@ -66,7 +66,7 @@ func (s *GatewayService) rotatedClaudeAccessToken(ctx context.Context, account *
 		slog.Warn("claude_oauth_401_reload_failed", "account_id", account.ID, "error", err)
 		return ""
 	}
-	if latest == nil || latest.Platform != PlatformAnthropic || latest.Type != AccountTypeOAuth ||
+	if latest == nil || latest.Platform != PlatformAnthropic || !latest.IsOAuth() ||
 		latest.Status != StatusActive || !latest.Schedulable {
 		return ""
 	}
@@ -129,7 +129,8 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		if err := prepareRoutedClaudeRequest(ctx, account, parsed); err != nil {
 			MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalPolicyDenied)
 			if c != nil {
-				c.JSON(http.StatusBadRequest, gin.H{"type": "error", "error": gin.H{"type": "invalid_request_error", "message": err.Error()}})
+				MarkResponseCommitted(c)
+				writeGatewayErrorResponse(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 			}
 			return nil, err
 		}
@@ -342,6 +343,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	lastWireBody := body
 	retryStart := time.Now()
 	retriedRotatedToken := false
+	checkedRotatedToken := false
 	for attempt := 1; attempt <= maxRetryAttempts; attempt++ {
 
 		upstreamCtx, releaseUpstreamCtx := detachStreamUpstreamContext(ctx, reqStream)
@@ -366,6 +368,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		// 请求进行中 OAuth token 被并发轮换时，库里已是新 token：换用新 token 重试一次，不触发 401 账号策略。
 		if resp.StatusCode == http.StatusUnauthorized && !retriedRotatedToken &&
 			attempt < maxRetryAttempts && time.Since(retryStart) < maxRetryElapsed {
+			checkedRotatedToken = true
 			if rotatedToken := s.rotatedClaudeAccessToken(ctx, account, token); rotatedToken != "" {
 				_ = resp.Body.Close()
 				token = rotatedToken
@@ -668,7 +671,11 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		logger.LegacyPrintf("service.gateway", "[Forward] Upstream error (failover): Account=%d(%s) Status=%d RequestID=%s Body=%s",
 			account.ID, account.Name, resp.StatusCode, resp.Header.Get("x-request-id"), truncateString(string(respBody), 1000))
 
-		decision := s.handleFailoverSideEffects(ctx, resp, account, reqModel)
+		// 轮换过的凭证即使超出重试时间也不能触发新凭证的停用。
+		decision := upstreamErrorDecisionWithoutPersistence(account, resp.StatusCode)
+		if resp.StatusCode != http.StatusUnauthorized || retriedRotatedToken || checkedRotatedToken || s.rotatedClaudeAccessToken(ctx, account, token) == "" {
+			decision = s.handleFailoverSideEffects(ctx, resp, account, reqModel)
+		}
 		if decision.ShouldReturnGenericError() {
 			return s.handleErrorResponse(ctx, resp, c, account, reqModel)
 		}

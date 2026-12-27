@@ -3,6 +3,7 @@
 package handler
 
 import (
+	"compress/gzip"
 	"encoding/json"
 	"github.com/TokenFlux/TokenRouter/internal/config"
 	"github.com/TokenFlux/TokenRouter/internal/pkg/tlsfingerprint"
@@ -20,12 +21,28 @@ import (
 
 // 替身只记录派发契约，不创建网络连接。
 type antigravityNativeDispatchUpstream struct {
-	bodies [][]byte
-	ids    []int64
+	bodies    [][]byte
+	encodings []string
+	ids       []int64
 }
 
 func (u *antigravityNativeDispatchUpstream) Do(r *http.Request, _ string, id int64, _ int) (*http.Response, error) {
-	b, _ := io.ReadAll(r.Body)
+	// Antigravity 流式请求在传输层压缩。先按真实请求头解码，再验证最终目标和消息内容。
+	encoding := r.Header.Get("Content-Encoding")
+	u.encodings = append(u.encodings, encoding)
+	var reader io.Reader = r.Body
+	if strings.EqualFold(encoding, "gzip") {
+		gz, err := gzip.NewReader(r.Body)
+		if err != nil {
+			return nil, err
+		}
+		defer gz.Close()
+		reader = gz
+	}
+	b, err := io.ReadAll(reader)
+	if err != nil {
+		return nil, err
+	}
 	u.bodies = append(u.bodies, b)
 	u.ids = append(u.ids, id)
 	return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(`data: {"response":{"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":2}}}` + "\n\n"))}, nil
@@ -81,6 +98,9 @@ func TestGeminiAntigravityCompositeNativeDispatch(t *testing.T) {
 			require.Equal(t, 200, w.Code, w.Body.String())
 			require.Contains(t, w.Body.String(), "ok")
 			require.Equal(t, []int64{7101}, upstream.ids)
+			require.Equal(t, []string{"gzip"}, upstream.encodings)
+			require.True(t, json.Valid(upstream.bodies[0]))
+			require.Equal(t, "hi", gjson.GetBytes(upstream.bodies[0], "request.contents.0.parts.0.text").String())
 			require.Equal(t, "gemini-4-argon-high", gjson.GetBytes(upstream.bodies[0], "model").String())
 			require.Len(t, usage.snapshot(), 1)
 		})

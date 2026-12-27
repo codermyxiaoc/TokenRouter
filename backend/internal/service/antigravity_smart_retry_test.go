@@ -47,9 +47,11 @@ func (m *mockSmartRetryUpstream) Do(req *http.Request, proxyURL string, accountI
 	m.calls = append(m.calls, req.URL.String())
 	m.userAgents = append(m.userAgents, req.Header.Get("User-Agent"))
 	if req != nil && req.Body != nil {
-		body, _ := io.ReadAll(req.Body)
+		body, err := readUpstreamRequestBody(req)
+		if err != nil {
+			return nil, err
+		}
 		m.requestBodies = append(m.requestBodies, body)
-		req.Body = io.NopCloser(bytes.NewReader(body))
 	} else {
 		m.requestBodies = append(m.requestBodies, nil)
 	}

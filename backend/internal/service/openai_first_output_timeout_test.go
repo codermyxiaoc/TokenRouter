@@ -164,6 +164,7 @@ func TestOpenAIFirstOutputTimeoutForReasoningEffort(t *testing.T) {
 	require.Equal(t, 300*time.Second, svc.openAIFirstOutputTimeout("high"))
 	require.Equal(t, 300*time.Second, svc.openAIFirstOutputTimeout("xhigh"))
 	require.Equal(t, 300*time.Second, svc.openAIFirstOutputTimeout("max"))
+	require.Equal(t, 300*time.Second, svc.openAIFirstOutputTimeout("persistent"))
 
 	// 显式 max 已实际透传第三方上游，首输出等待应与其它高推理档位一致。
 	effort := extractOpenAIReasoningEffortFromBody(

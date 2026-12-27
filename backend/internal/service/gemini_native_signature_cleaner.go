@@ -1,10 +1,33 @@
 package service
 
 import (
+	"context"
 	"encoding/json"
 
 	"github.com/TokenFlux/TokenRouter/internal/pkg/antigravity"
 )
+
+// GeminiNativeAllowsDummyThoughtSignature 判断当前账号最终映射的模型是否允许使用
+// Gemini 的 dummy thoughtSignature（Claude 模型不接受该值，需保留原始签名）。
+func GeminiNativeAllowsDummyThoughtSignature(account *Account, requestedModel string, body []byte) bool {
+	targetModel := resolveGeminiNativeTargetModel(account, requestedModel, body)
+	if targetModel == "" {
+		targetModel = requestedModel
+	}
+	return !isClaudeAnthropicModel(targetModel)
+}
+
+func resolveGeminiNativeTargetModel(account *Account, requestedModel string, body []byte) string {
+	if account == nil {
+		return requestedModel
+	}
+	// 与两条实际转发路径共用解析，尤其不能漏掉 OAuth 账号映射。
+	if account.Platform == PlatformAntigravity && account.Type != AccountTypeAPIKey {
+		ctx := withAntigravityThinkingLevel(context.Background(), geminiThinkingLevelFromBody(body))
+		return resolveFinalAntigravityModelKey(ctx, account, requestedModel)
+	}
+	return resolveAccountMappedModelForForward(account, requestedModel)
+}
 
 // CleanGeminiNativeThoughtSignatures 从 Gemini 原生 API 请求中替换 thoughtSignature 字段为 dummy 签名，
 // 以避免跨账号签名验证错误。
@@ -25,7 +48,7 @@ func CleanGeminiNativeThoughtSignatures(body []byte) []byte {
 
 	// 解析 JSON
 	var data any
-	if err := json.Unmarshal(body, &data); err != nil {
+	if err := decodeOpenAIJSONUseNumber(body, &data); err != nil {
 		// 如果解析失败，返回原始 body（可能不是 JSON 或格式不正确）
 		return body
 	}

@@ -716,6 +716,7 @@ func buildGeminiModelsURL(base string) string {
 }
 
 type upstreamModelEntry struct {
+	ServiceTiers     json.RawMessage `json:"service_tiers"`
 	ID               string          `json:"id"`
 	Slug             string          `json:"slug"`
 	Model            string          `json:"model"`
@@ -745,6 +746,15 @@ func (catalog *UpstreamModelCatalog) collectInputModalities(entry upstreamModelE
 			return id
 		}
 		input = nested.Input
+	}
+	// 上游也会按 MIME 类型列举输入能力，只提取支持的主类型。
+	for i, value := range input {
+		if kind, _, ok := strings.Cut(strings.ToLower(strings.TrimSpace(value)), "/"); ok {
+			switch kind {
+			case "image", "text", "audio":
+				input[i] = kind
+			}
+		}
 	}
 	if values := sanitizeModalities(input); len(values) > 0 {
 		if catalog.Metadata == nil {

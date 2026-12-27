@@ -182,7 +182,10 @@ func (s *AccountTestService) ProbeOpenAIAPIKeyResponsesSupport(ctx context.Conte
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+apiKey)
 	req.Header.Set("Accept", "application/json")
-	applyOpenAICodexProbeHeaders(req.Header)
+	// 官方额度促销密钥会拒绝合成的 Codex 身份，只有自建兼容站点的探测保留该身份。
+	if !isOfficialOpenAIModelsBaseURL(probeURL) {
+		applyOpenAICodexProbeHeaders(req.Header)
+	}
 
 	// 账号级请求头覆写：能力探测与真实转发保持一致的最终头
 	account.ApplyHeaderOverrides(withoutHeaderOverrideRequestScope(req.Context()), req.Header)

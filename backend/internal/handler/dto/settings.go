@@ -37,6 +37,7 @@ type SystemSettings struct {
 	PromoCodeEnabled                    bool                     `json:"promo_code_enabled"`
 	PasswordResetEnabled                bool                     `json:"password_reset_enabled"`
 	FrontendURL                         string                   `json:"frontend_url"`
+	FrontendURLAllowlist                []string                 `json:"frontend_url_allowlist"`
 	InvitationCodeEnabled               bool                     `json:"invitation_code_enabled"`
 	TotpEnabled                         bool                     `json:"totp_enabled"`                   // TOTP 双因素认证
 	TotpEncryptionKeyConfigured         bool                     `json:"totp_encryption_key_configured"` // TOTP 加密密钥是否已配置
@@ -441,11 +442,11 @@ type PublicSettings struct {
 	TeamSelfServiceEnabled              bool                     `json:"team_self_service_enabled"`
 	CreativeEnabled                     bool                     `json:"creative_enabled"`
 	// 画布素材保存期（小时），前端据此展示真实期限；旧后端缺失时前端按 168 小时（7 天）显示。
-	CreativeCanvasAssetRetentionHours   int                      `json:"creative_canvas_asset_retention_hours"`
-	IntelligenceEnabled                 bool                     `json:"intelligence_enabled"`
-	DailyActivityEnabled                bool                     `json:"daily_activity_enabled"`
-	TicketEnabled                       bool                     `json:"ticket_enabled"`
-	Version                             string                   `json:"version"`
+	CreativeCanvasAssetRetentionHours int    `json:"creative_canvas_asset_retention_hours"`
+	IntelligenceEnabled               bool   `json:"intelligence_enabled"`
+	DailyActivityEnabled              bool   `json:"daily_activity_enabled"`
+	TicketEnabled                     bool   `json:"ticket_enabled"`
+	Version                           string `json:"version"`
 	// 服务器全局时区与当前 UTC 偏移，供前端标注高峰计费窗口等服务端本地时间。
 	ServerTimezone              string  `json:"server_timezone"`
 	ServerUTCOffset             string  `json:"server_utc_offset"`

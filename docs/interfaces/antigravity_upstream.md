@@ -20,7 +20,7 @@ Antigravity 账号的 `platform` 为 `antigravity`。管理端通过 `/api/v1/ad
 
 原生兼容转发要求 `type=oauth` 的 Antigravity 账号。setup token、upstream 或 API-key 类型不能被当成原生 OAuth 兼容账号；服务应返回可操作错误而不是把不匹配凭据发送给上游。standard-tier 账号缺少必要 project ID 时也要显式拒绝。完整平台/账号分类和已知冲突见[上游账号能力矩阵](upstream_account_matrix.md)。
 
-默认上游 User-Agent 使用 `antigravity-hub/2.23.0` 形状，已有环境变量/系统配置覆盖仍生效。Google AI 付费 tier 同时识别既有计划和 `g1-ultra-*-tier`、`g1-pro-*-tier`、`g1-plus-tier` 及 `g1-plus-*-tier`；模型同步选择与生成相同的有效端点，不在目录失败时切换另一个端点伪造该账号能力。
+默认上游 User-Agent 使用 `antigravity/hub/2.42.0`，包含运行系统和架构，流式 `streamGenerateContent` 请求体按 gzip 压缩，已有环境变量/系统配置覆盖仍生效。Google AI 付费 tier 同时识别既有计划和 `g1-ultra-*-tier`、`g1-pro-*-tier`、`g1-plus-tier` 及 `g1-plus-*-tier`；模型同步选择与生成相同的有效端点，不在目录失败时切换另一个端点伪造该账号能力。
 
 账号导入、凭据刷新和批量导入后会检查/设置适用的隐私状态。凭据、refresh token、project ID 和上游响应中的内部标识不得出现在客户端错误或模型列表中。
 
@@ -46,6 +46,10 @@ Claude Code 可把 base URL 指向部署地址的 `/antigravity`，认证值仍�
 
 <a id="antigravity_protocol_dispatch"></a>
 ## 协议适配
+
+原生 Gemini 的函数调用及对应返回结果缺少 ID 时，按本次对话中工具调用的顺序补齐。分组的 Gemini 原生入口仅选择最终映射为 Gemini 的 Antigravity 账号，换号时同样生效。底层适配器在接到明确的 Claude 目标时保留原始思考签名，不写入 Gemini 的占位签名。只有最终映射为 Gemini 的 Chat 请求允许输入音频。
+
+Gemini 4 裸名显式请求 `XHIGH` 或兼容协议指定 `xhigh/max` 时，优先匹配账号已配置的 `-xhigh` 档位。没有该变体时回落至可用的 `-high`。已带档位后缀的型号仍按明确型号处理。流式分片的累计用量与末尾 `message_delta`、服务端结算共用同一份计量，避免重复累加或末帧缺项造成少计。
 
 Antigravity 分组支持 Messages、Responses、Chat 和 Gemini GenerateContent，新建时默认启用 Messages 与 Gemini GenerateContent；四项都可关闭，迁移前已有分组启用四项。通用入口和 `/antigravity/*` 别名都按最终分组执行对应协议门禁；Gemini 模型列表 GET 不受生成协议开关影响。
 

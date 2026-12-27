@@ -133,6 +133,18 @@ func (c *openAIImageOutputCounter) addOutputArray(output gjson.Result) {
 	})
 }
 
+// 仅按结构化状态排除预览，完整结果的提示词和 partial_images 配置不影响计数。
+func isPartialOpenAIImageOutputItem(item gjson.Result, itemType string) bool {
+	if strings.Contains(strings.ToLower(itemType), "partial_image") {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(item.Get("status").String())) {
+	case "partial_image", "in_progress", "generating":
+		return true
+	}
+	return item.Get("partial_image_b64").Exists() || item.Get("partial_image_index").Exists()
+}
+
 func (c *openAIImageOutputCounter) addImageOutputItem(item gjson.Result) {
 	if !item.Exists() || !item.IsObject() {
 		return
@@ -141,7 +153,7 @@ func (c *openAIImageOutputCounter) addImageOutputItem(item gjson.Result) {
 	if itemType != "" && itemType != "image_generation_call" && itemType != "image_generation.completed" && itemType != "image_edit.completed" {
 		return
 	}
-	if strings.Contains(strings.ToLower(item.Raw), "partial_image") {
+	if isPartialOpenAIImageOutputItem(item, itemType) {
 		return
 	}
 	result := strings.TrimSpace(item.Get("result").String())

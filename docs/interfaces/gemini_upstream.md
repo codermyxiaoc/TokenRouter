@@ -31,6 +31,10 @@ Code Assist/Google One 需要有效 project；AI Studio 的 project 可选并使
 <a id="gemini_protocol_dispatch"></a>
 ## 协议分派
 
+Chat 的 `input_audio` 在 Gemini 转换路径中校验非空 Base64 数据和格式，支持 wav、mp3、ogg、flac、aac、mp4、m4a。内部标记只在本次协议转换期间有效，普通文件不能通过请求字段伪造成该音频输入。不支持音频转换的目标返回参数错误，不扣减账号健康度。清理工具参数后，缺少有效 `items` 的数组补充字符串元素类型。
+
+账号切换或会话绑定丢失时，仅对允许占位思考签名的当前目标构建清理后的请求。每次尝试从原始请求开始。Antigravity 账号在 Gemini 原生入口仍受仅 Gemini 目标的分派限制。
+
 Claude Messages 转 Gemini 时，先移除系统提示开头符合格式的 Anthropic 计费元数据行，再按前一轮工具调用 ID 排列能一一匹配的并行结果，`is_error` 结果写入 `functionResponse.response.error`。Gemini 3 及以上型号可在对应的 `functionResponse.parts` 中接收图片。旧型号的图片和所有型号的 base64 PDF 等非图片文档都在函数响应之外作为独立 `inlineData` 发送，文本型文档并入工具结果文字。最后一轮中排在末个工具结果之后的文本和媒体另起一条用户消息，避免上游拒收。
 
 Vertex 账号的 Messages 响应复用 Antigravity 渲染器，流式和非流式均保留思考摘要、工具签名和缓存读取用量。思考块签名回给客户端时带 `vertex-thought-v1:` 前缀。Messages 回放只接受带该标记的历史思考签名并去掉前缀，普通文本附带的签名不额外生成思考块，工具调用本身的签名仍优先。安全拦截映射为 `refusal`，无可交付内容的畸形函数调用等异常按错误结束。非 Vertex 账号仍使用 Gemini 自身的 Messages 响应转换。
@@ -104,6 +108,8 @@ AI Studio 官方 API Key 与 Vertex Service Account JSON 账号按各自认证�
 缓存修改使用数据库租约串行化，未提交的有效期保持旧值；进程重启后的恢复只在确认上游状态后回滚未完成修改。账号暂时不支持缓存与账号已删除分别处理，不把临时不可用当作可删除记录。原缓存已确定过期时可作废修改意图。低概率上游状态不明或数据库结算故障的资金合同需要按账本核对，不能仅因租约到期自动退款。缓存绑定表和租约由迁移 303–305 创建，不修改旧图片/视频任务表。
 
 ## 配额与调度
+
+Google 搜索按分组显式设置的 `search_price_per_1k` 计费，未配置或为零时不收费。仅原生 Gemini 分组经 Gemini 账号调用 Gemini 3 及以上文本模型时，从响应中读取 `groundingMetadata.webSearchQueries`。同一请求的多个候选和分片统一去重后按千次单价折算，再按原分组倍率结算。模型信息冲突、图片输出、`countTokens`、协议转换路径和 Antigravity 均不收此项费用。不会与已有搜索计费字段叠加。
 
 Vertex `service_account`（包含 Service Account JSON 与 Vertex API Key 认证）支持账号总额、日额、周额上限，与 API Key/Bedrock 共用账号成本口径、超限停调和通知。它不因此加入仅针对 API Key/Bedrock 的池模式，也不改变 AI Studio 本地模拟配额或用户资金计费。
 

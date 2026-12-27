@@ -282,3 +282,9 @@ func TestExtractContentModerationInput_ResponsesCollectsAllSupportedToolOutputs(
 	}
 	require.Equal(t, ContentModerationSourceTool, input.Source)
 }
+
+// 本项目保留完整的当前轮，尾部配置与开发者指令均不应遮住用户输入。
+func TestExtractContentModerationInput_TrailingConfigurationUpdate(t *testing.T) {
+	body := []byte(`{"input":[{"role":"assistant","content":"history"},{"role":"user","content":"current"},{"type":"configuration_update"},{"role":"developer","content":"configuration"}]}`)
+	require.Equal(t, "current", ExtractContentModerationInput(ContentModerationProtocolOpenAIResponses, body).Text)
+}

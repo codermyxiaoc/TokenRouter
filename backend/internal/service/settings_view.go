@@ -21,6 +21,7 @@ type SystemSettings struct {
 	PromoCodeEnabled                    bool
 	PasswordResetEnabled                bool
 	FrontendURL                         string
+	FrontendURLAllowlist                []string
 	InvitationCodeEnabled               bool
 	TotpEnabled                         bool // TOTP 双因素认证
 	SessionBindingEnabled               bool // 会话 IP/UA 绑定（变更即失效）

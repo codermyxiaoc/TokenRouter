@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/TokenFlux/TokenRouter/internal/config"
+	"github.com/TokenFlux/TokenRouter/internal/pkg/apicompat"
 	"github.com/TokenFlux/TokenRouter/internal/pkg/ctxkey"
 	"golang.org/x/sync/singleflight"
 )
@@ -310,6 +311,9 @@ func (s *defaultOpenAIAccountScheduler) Select(
 		req.StickyEscapeConfig = normalizeAdvancedStickyEscapeConfig(effective.stickyEscape)
 	}
 	defer func() {
+		if selectionResult != nil && req.PreserveStickyBinding {
+			selectionResult.preserveStickyBinding = true
+		}
 		// 统一给所有成功选择路径附带请求开始时捕获的反馈配置，避免回写时重新读取运行时设置。
 		if selectionResult != nil && selectionResult.AdvancedSchedulerFeedback == nil && s != nil && s.service != nil {
 			feedback := normalizeAdvancedSchedulerFeedbackConfig(req.AdvancedSchedulerFeedbackConfig)
@@ -409,6 +413,17 @@ func (s *defaultOpenAIAccountScheduler) Select(
 		decision.SelectedAccountID = selection.Account.ID
 		decision.SelectedAccountType = selection.Account.Type
 		if req.StickyWeighted {
+			// 权重模式最终选中其他账号时复查原绑定，避免过期快照或排队路径覆盖它。
+			if req.StickyAccountID > 0 && selection.Account.ID != req.StickyAccountID && !req.PreserveStickyBinding {
+				if _, excluded := req.ExcludedIDs[req.StickyAccountID]; !excluded {
+					if sticky, err := s.service.getSchedulableAccount(ctx, req.StickyAccountID); err == nil {
+						req.PreserveStickyBinding = s.service.shouldPreserveStickyOnUnsupportedModel(ctx, sticky, req.GroupID, req.Platform, req.routingModel(), req.RequireCompact, req.RequiredCapability, req.RequiredImageCapability, req.RequiredTransport)
+					}
+				}
+			}
+			if selection.Acquired && req.SessionHash != "" && !req.PreserveStickyBinding {
+				_ = s.service.BindStickySession(ctx, req.GroupID, req.SessionHash, selection.Account.ID)
+			}
 			if req.StickyPreviousAccountID > 0 && selection.Account.ID == req.StickyPreviousAccountID {
 				decision.StickyPreviousHit = true
 			}
@@ -461,6 +476,9 @@ func (s *defaultOpenAIAccountScheduler) selectBySessionHash(
 		return nil, false, nil
 	}
 	if !s.isAccountRequestCompatible(ctx, account, req) {
+		if !openAIAccountSupportsRoutingModel(ctx, account, req.routingModel(), req.RequireCompact) && s.service.shouldPreserveStickyOnUnsupportedModel(ctx, account, req.GroupID, req.Platform, req.routingModel(), req.RequireCompact, req.RequiredCapability, req.RequiredImageCapability, req.RequiredTransport) {
+			return nil, true, nil
+		}
 		// 粘性账号的生图模型进入冷却时解除绑定，用户重试会重新调度到健康账号。
 		if imageCooldownAccountBlocked(ctx, s.service.cache, account, req.routingModel()) {
 			clearBinding()
@@ -471,7 +489,11 @@ func (s *defaultOpenAIAccountScheduler) selectBySessionHash(
 		clearBinding()
 		return nil, false, nil
 	}
+	original := account
 	account = s.service.recheckSelectedOpenAIAccountFromDB(ctx, account, req.GroupID, req.Platform, req.routingModel(), req.RequireCompact, req.RequiredCapability)
+	if account == nil && s.service.shouldPreserveStickyOnUnsupportedModel(ctx, original, req.GroupID, req.Platform, req.routingModel(), req.RequireCompact, req.RequiredCapability, req.RequiredImageCapability, req.RequiredTransport) {
+		return nil, true, nil
+	}
 	if account == nil || ((isSmartRoutingScoped(ctx) || s.service.cfg.SimpleModeGroupIsolationEnabled() || hasOpenAIAccountGroupMetadata(account)) && !s.service.openAIAccountMatchesSchedulingGroup(ctx, account, req.GroupID)) || !s.isAccountTransportCompatible(account, req.RequiredTransport) {
 		clearBinding()
 		return nil, false, nil
@@ -879,7 +901,7 @@ func (s *defaultOpenAIAccountScheduler) tryAcquireOpenAISelectionOrderWithBudget
 				continue
 			}
 		}
-		if req.SessionHash != "" && !req.PreserveStickyBinding {
+		if !req.StickyWeighted && req.SessionHash != "" && !req.PreserveStickyBinding {
 			_ = s.service.BindStickySession(ctx, req.GroupID, req.SessionHash, fresh.ID)
 		}
 		return &AccountSelectionResult{
@@ -2259,6 +2281,14 @@ func (s *OpenAIGatewayService) isOpenAIAccountTransportCompatible(account *Accou
 }
 
 func (s *OpenAIGatewayService) ReportOpenAIAccountScheduleResult(accountOrID any, model string, success bool, firstTokenMs *int, observedErr ...error) bool {
+	// 客户端输入不合法不降低上游账号健康度。
+	if !success && len(observedErr) > 0 {
+		var validationErr *apicompat.InputAudioValidationError
+		if errors.As(observedErr[0], &validationErr) {
+			return false
+		}
+	}
+
 	var account *Account
 	var accountID int64
 	switch value := accountOrID.(type) {

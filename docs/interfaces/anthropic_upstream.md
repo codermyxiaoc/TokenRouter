@@ -63,7 +63,11 @@ Responses 工具参数转换为 Anthropic `input_schema` 时，会把根节点�
 <a id="anthropic_model_policy"></a>
 ## 模型与请求策略
 
-Claude Opus 和 Sonnet 5.6 支持 `low/medium/high/xhigh/max` 五档推理，沿用各自 5.5 的基础价和缓存价。原生请求可省略思考模式或使用 `adaptive`，不能携带 `budget_tokens`、`temperature`、`top_p`、`top_k` 或强制工具选择。Responses 协议桥默认使用 `adaptive/medium`，保留合法历史思考签名。稳定版 computer/browser 工具集移除旧的流式 beta。Bedrock 的标准别名和显式推理 ID 按[来源区域及账号开关](#bedrock_region_routing)解析。
+Chat 和旧版 Responses 的 `messages` 在目标为 Claude 时移除历史消息中外显的推理内容。Chat 对支持签名思考的实际目标通过 `reasoning_details` 返回和回放 Claude 签名块，流式和非流式均适用。只接受本网关支持的封装，签名仍由上游验证。若签名整流总开关及对应账号子开关均启用，且签名被明确拒绝、没有已观测用量，可去掉回放思考块重试一次。改写工具引用及清理空块时保留大整数精度。
+
+Responses 与 Messages 互转时保留拒答说明，Anthropic 的 `refusal` 终止原因映射为 `incomplete/content_filter`。不同的推理摘要段落之间补换行。SSE 心跳不计作首包。
+
+Claude Opus 和 Sonnet 5.6 支持 `low/medium/high/xhigh/max` 五档推理，沿用各自 5.5 的基础价和缓存价。原生请求可省略思考模式或使用 `adaptive`，仅允许单独指定 `temperature=1` 或 `top_p=0.99`，不能同时指定两者，也不能携带 `budget_tokens`、`top_k` 或强制工具选择。Responses 协议桥默认使用 `adaptive/medium`，保留合法历史思考签名。稳定版 computer/browser 工具集移除旧的流式 beta。Bedrock 的标准别名和显式推理 ID 按[来源区域及账号开关](#bedrock_region_routing)解析。
 
 原生 Messages 和 count_tokens 在选出账号后比较客户端选择的模型与最终目标。Key、渠道或账号映射将模型切换到 Claude Opus、Sonnet 5.6 或 Opus、Sonnet、Haiku 5.5 时，旧式 `thinking.type=enabled` 转为 `adaptive` 并移除 `budget_tokens`，Sonnet 5.5 还将 `disabled` 转为 `between_tools`。多协议账号实际将 Messages 转发至原生 Anthropic 端点时，同样检查最终型号。其余字段继续执行目标模型校验。仅剥离复合 Key 分组前缀、选择智能路由分组或规范化同一模型名时，沿用客户端原参数。Bedrock 继续由其 CC 兼容开关控制转换。每次换账号均按本次目标重新判断。
 
@@ -138,6 +142,10 @@ Chat Completions 和 Responses 转发到 Anthropic OAuth 或 Setup Token 账号�
 API Key/Bedrock 可配置本地账号配额和亲和策略。可用的上游用量/配额状态、账号优先级与近期错误可以参与资格判断或调度，但不替代用户余额、订阅和用户平台额度。Anthropic API Key 可显式启用[上游声明倍率探测](upstream_billing_probe.md)和账号倍率同步，Bedrock 不适用；声明不参与排序或评分，账号 `rate_multiplier` 只作用于账号成本统计与账号额度。Antigravity 账号只有显式启用 mixed scheduling 后才能加入 Anthropic 候选，并继续遵守 Anthropic 分组语义。
 
 ## 错误与诊断
+
+OAuth 和 Setup Token 收到 401 时会比对本次实际凭证与数据库中的最新凭证。仅当账号仍启用且令牌已轮换，才在重试预算内用新令牌重发一次，覆盖 Messages、Chat、Responses 和 `count_tokens`。主动拉取的 OAuth 新鲜用量显示五小时及七日窗口均已恢复，且数据库中的限流时间与重置时间均未变更时，只清除该账号级限流，保留模型级限流。
+
+`count_tokens` 的参数错误优先执行既有错误策略。普通 400 返回脱敏后的参数校验消息，不回显完整上游响应。已触发故障转移或账号隔离的请求仍按对应策略处理。
 
 凭据临近过期优先刷新；刷新失败会更新账号错误状态并同步调度快照。401/403 需要区分 token 失效、权限或 beta/模型拒绝；429 需要区分账号、模型和共享容量；可重试 5xx/网络错误只在响应未开始时换账号。
 

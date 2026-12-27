@@ -617,7 +617,7 @@ func StripEmptyTextBlocks(body []byte) []byte {
 	}
 
 	var messages []any
-	if err := json.Unmarshal(sliceRawFromBody(body, msgsRes), &messages); err != nil {
+	if err := decodeOpenAIJSONUseNumber(sliceRawFromBody(body, msgsRes), &messages); err != nil {
 		return body
 	}
 
@@ -757,7 +757,7 @@ func FilterThinkingBlocksForRetry(body []byte, mappedModel ...string) []byte {
 	}
 
 	var messages []any
-	if err := json.Unmarshal(sliceRawFromBody(body, msgsRes), &messages); err != nil {
+	if err := decodeOpenAIJSONUseNumber(sliceRawFromBody(body, msgsRes), &messages); err != nil {
 		return body
 	}
 
@@ -1121,7 +1121,7 @@ func stripAnthropicMessageOutputConfigUnlessBeta(body []byte, anthropicBetaHeade
 	}
 
 	var messages []json.RawMessage
-	if err := json.Unmarshal([]byte(msgsRes.Raw), &messages); err != nil {
+	if err := decodeOpenAIJSONUseNumber([]byte(msgsRes.Raw), &messages); err != nil {
 		// gjson 的 IsArray 只做形态判断、不保证 JSON 完整合法；此分支保守返回原 body。
 		return body, false
 	}
@@ -1175,7 +1175,7 @@ func anthropicMessageContentHasBody(content gjson.Result) bool {
 		return content.String() != ""
 	case content.IsArray():
 		var blocks []any
-		if err := json.Unmarshal([]byte(content.Raw), &blocks); err != nil {
+		if err := decodeOpenAIJSONUseNumber([]byte(content.Raw), &blocks); err != nil {
 			return true // 无法解析时保守视为有正文
 		}
 		cleaned, _ := stripEmptyTextBlocksFromSlice(blocks)
@@ -1223,7 +1223,7 @@ func FilterSignatureSensitiveBlocksForRetry(body []byte, mappedModel ...string) 
 	}
 
 	var req map[string]any
-	if err := json.Unmarshal(body, &req); err != nil {
+	if err := decodeOpenAIJSONUseNumber(body, &req); err != nil {
 		return body
 	}
 
@@ -1402,7 +1402,7 @@ func filterThinkingBlocksInternal(body []byte, thinkingEnabledByDefault bool, st
 	}
 
 	var req map[string]any
-	if err := json.Unmarshal(body, &req); err != nil {
+	if err := decodeOpenAIJSONUseNumber(body, &req); err != nil {
 		return body
 	}
 

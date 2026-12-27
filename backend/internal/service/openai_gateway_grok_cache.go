@@ -69,7 +69,7 @@ func resolveGrokCacheIdentity(c *gin.Context, body []byte, explicitKey, upstream
 	}
 	// /responses/compact 不接受 tool_choice，且不代表正常会话轮次；该路径不得添加
 	// 缓存身份或免费层路由增强字段。
-	if isOpenAIResponsesCompactPath(c) {
+	if isGrokCompactRequest(c, body) {
 		return ""
 	}
 
@@ -256,7 +256,7 @@ func grokClientToolCacheAccountPolicy(account *Account) (enabled, explicit bool)
 // 转为 OpenAI Responses 请求时的严格线路指纹。必须同时满足所有独立信号，避免普通
 // Claude 兼容客户端或 Chat bridge 被静默加入原生/客户端混合工具路由。
 func isGrokClaudeDesktopResponsesCacheRequest(c *gin.Context) bool {
-	if c == nil || c.Request == nil || c.Request.URL == nil || isOpenAIResponsesCompactPath(c) {
+	if c == nil || c.Request == nil || c.Request.URL == nil || isOpenAIResponsesCompactPath(c) || isOpenAINativeCompactionV2(c) {
 		return false
 	}
 	path := strings.TrimRight(strings.TrimSpace(c.Request.URL.Path), "/")

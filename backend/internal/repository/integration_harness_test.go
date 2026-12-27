@@ -102,7 +102,7 @@ func TestMain(m *testing.M) {
 		loopbackPortBinding("6379/tcp"),
 		testcontainers.WithWaitStrategy(
 			wait.ForLog("Ready to accept connections").WithStartupTimeout(startupTimeout),
-			wait.ForListeningPort("6379/tcp").WithStartupTimeout(startupTimeout),
+			wait.ForListeningPort("6379/tcp").WithStartupTimeout(startupTimeout).SkipExternalCheck(),
 		),
 	)
 	if err != nil {

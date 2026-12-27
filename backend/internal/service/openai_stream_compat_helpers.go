@@ -123,10 +123,14 @@ func buildOpenAIResponseFailedSSE(responseID, model string, createdAt int64, sou
 		code = strings.TrimSpace(gjson.GetBytes(source, "response.error.code").String())
 	}
 	if code == "" {
+		code = strings.TrimSpace(gjson.GetBytes(source, "code").String())
+	}
+	if code == "" {
 		code = "upstream_error"
 	}
 	errorBody := map[string]any{"code": code, "message": message}
-	if errorType := strings.TrimSpace(gjson.GetBytes(source, "error.type").String()); errorType != "" {
+	errorType := firstNonEmpty(strings.TrimSpace(gjson.GetBytes(source, "error.type").String()), strings.TrimSpace(gjson.GetBytes(source, "response.error.type").String()))
+	if errorType != "" {
 		errorBody["type"] = errorType
 	}
 	if createdAt <= 0 {
@@ -142,7 +146,8 @@ func buildOpenAIResponseFailedSSE(responseID, model string, createdAt int64, sou
 		"error":      errorBody,
 	}
 	body, _ := json.Marshal(map[string]any{"type": "response.failed", "sequence_number": openAIResponsesFailedSequenceNumber(source), "response": response})
-	return "data: " + string(body) + "\n\n"
+	// 同时标注 SSE 事件名称和 JSON 类型，以便只订阅具名事件的客户端收到终态。
+	return "event: response.failed\ndata: " + string(body) + "\n\n"
 }
 
 // openAIStreamGenericFailedEventPayload 返回客户端可识别的通用失败事件。

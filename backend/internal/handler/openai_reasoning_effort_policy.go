@@ -59,12 +59,11 @@ func applyOpenAIReasoningEffortPolicyForRequestWithFields(c *gin.Context, apiKey
 	if fields == nil {
 		bindRequestedReasoningEffort(c, body, gjson.GetBytes(body, "model").String())
 	} else if c != nil && c.Request != nil {
-		effort := service.CanonicalRequestedReasoningEffortWithFields(
-			body, fields.ReasoningEffort, fields.ReasoningEffortTop, fields.OutputConfigEffort, strings.TrimSpace(fields.Model),
+		ctx := service.WithRequestedReasoningEffortFromFields(
+			c.Request.Context(), body, fields.ReasoningEffort, fields.ReasoningEffortTop, fields.OutputConfigEffort,
+			fields.HasExperimentalPersistent, strings.TrimSpace(fields.Model),
 		)
-		if effort != nil {
-			c.Request = c.Request.WithContext(service.WithRequestedReasoningEffort(c.Request.Context(), *effort))
-		}
+		c.Request = c.Request.WithContext(ctx)
 	}
 	maxEffort, mappings, overLimit, ok := openAIReasoningEffortPolicyForRequest(c, apiKey)
 	if !ok {

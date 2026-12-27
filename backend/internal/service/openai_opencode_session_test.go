@@ -450,3 +450,34 @@ func TestDefaultOpenCodeUpstreamUserAgentMatchesClientFormat(t *testing.T) {
 	require.Regexp(t, `^opencode/\d+\.\d+\.\d+$`, openCodeUpstreamUserAgent)
 	require.Regexp(t, `^\d+\.\d+\.\d+$`, defaultOpenCodeUserAgentVersion)
 }
+
+func TestCommandCodeSessionHeader(t *testing.T) {
+	const target = "https://api.commandcode.ai/provider/v1/chat/completions"
+	account := &Account{Type: AccountTypeAPIKey}
+	c := newOpenCodeSessionTestContext(t, "")
+	body := []byte(`{"prompt_cache_key":"conversation"}`)
+	headers := make(http.Header)
+	applyOpenCodeSessionHeader(c, account, target, headers, body)
+	require.Equal(t, "conversation", headers.Get(commandCodeSessionHeader))
+	require.Empty(t, headers.Get(openCodeSessionHeader))
+
+	c.Request.Header.Set(commandCodeSessionHeader, "explicit")
+	headers = make(http.Header)
+	applyOpenCodeSessionHeader(c, account, target, headers, body)
+	require.Equal(t, "explicit", headers.Get(commandCodeSessionHeader))
+
+	headers = http.Header{"commandcode-session-id": {"override"}}
+	applyOpenCodeSessionHeader(c, account, target, headers, body)
+	require.Equal(t, http.Header{"commandcode-session-id": {"override"}}, headers)
+
+	headers = make(http.Header)
+	applyOpenCodeSessionHeader(c, account, "https://api.commandcode.ai.example/v1/messages", headers, body)
+	require.Empty(t, headers)
+
+	for _, value := range []string{"", "会话", strings.Repeat("a", 257)} {
+		c.Request.Header.Set(commandCodeSessionHeader, value)
+		headers = make(http.Header)
+		applyOpenCodeSessionHeader(c, account, target, headers)
+		require.Len(t, headers.Get(commandCodeSessionHeader), 36)
+	}
+}

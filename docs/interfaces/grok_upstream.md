@@ -27,6 +27,8 @@ TokenRouter 支持 Grok OAuth 订阅账号和标准 xAI API Key 账号，并通�
 
 ## 客户端协议
 
+Grok 的 `/responses/compact` 和携带 `compaction_trigger` 的远程压缩请求都使用一次非流式 xAI 摘要请求。不向上游发送压缩命令，也不注入普通对话的提示缓存身份及免费层搜索工具。响应转换成 OpenAI `compaction` 条目，客户端请求流式返回时通过 SSE 交付。仅保活已提交后发生失败时返回 `response.failed`，不在 SSE 流中拼接裸 JSON。
+
 Grok 分组支持 Anthropic Messages、OpenAI Responses 和 Chat Completions，新建时默认启用 Responses 与 Chat；三项都可关闭，迁移前已有分组启用三项。文本协议禁用时会在账号选择、计费、重试和 fallback 前返回协议原生 `403`。
 
 Grok Responses 上游可能注入严格客户端不认识的 `event: ping` 帧。流式转发会把 data 未声明冲突事件类型的 ping 改写为 `: ping` SSE 注释，既保留连接活性，也避免中断 Grok CLI 或 Codex CLI；普通事件、未知字段帧和终止用量事件保持原样进入公共流处理链路。

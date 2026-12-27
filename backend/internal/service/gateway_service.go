@@ -202,6 +202,11 @@ func anthropicStreamEventIsTerminal(eventName, data string) bool {
 	return gjson.Get(trimmed, "type").String() == "message_stop"
 }
 
+// 心跳仅维持连接，不参与首包计时。
+func anthropicStreamDataIsPing(data string) bool {
+	return gjson.Get(data, "type").String() == "ping"
+}
+
 func cloneStringSlice(src []string) []string {
 	if len(src) == 0 {
 		return nil
@@ -609,7 +614,13 @@ type AccountWaitPlan struct {
 	MaxWaiting     int
 }
 
+// PreserveStickyBinding 为真时本次只是临时借用账号，排队准入后仍不可覆盖原绑定。
+func (r *AccountSelectionResult) PreserveStickyBinding() bool {
+	return r != nil && r.preserveStickyBinding
+}
+
 type AccountSelectionResult struct {
+	preserveStickyBinding bool
 	// 需要成功后回写的请求按实际调度组绑定，避免内部借池写回错误的分组。
 	commitSticky *successStickyBinding
 	// stickySessionHit 只记录已有会话绑定的命中，不把新建绑定记为命中。
@@ -689,6 +700,8 @@ type ForwardResult struct {
 	ImageSizeBreakdown        map[string]int
 	SearchCount               int
 	AudioUsage                *AudioUsage
+	// 本次原生 Gemini 响应中的去重搜索词数。
+	geminiGroundingQueryCount int
 	// CacheStorageTokenHours 显式上下文缓存的存储量（缓存 token 数 × 存储小时数），按计费模型的
 	// 存储单价折算为费用后叠加在 token 费用之上。
 	CacheStorageTokenHours float64
@@ -759,6 +772,11 @@ type UpstreamFailoverError struct {
 	ClientStatusCode            int
 	ClientMessage               string
 	StreamFailedFrame           *OpenAIStreamFailedFrame // 触发本次 failover 的流内 failed/error 帧；耗尽时用于错误透传规则匹配
+	// 出字前上游断流时保留稳定错误码，脱敏后的文案由 ClientMessage 保存。
+	StreamReadErrorCode string
+	// streamUsageLimitReached 标记流内 usage_limit_reached：账号未消耗同账号重试窗口
+	// 就直接切换，因此换号只受常规切换上限约束，不受 OAuth 429 的账号数上限约束。
+	streamUsageLimitReached bool
 }
 
 func (e *UpstreamFailoverError) Error() string {
@@ -1409,29 +1427,40 @@ func (s *GatewayService) DoGrokNativeResponsesJSON(ctx context.Context, account 
 	return respBytes, nil
 }
 
+// 复用现有失效键，缓存命中时还须确认调度范围相同。
+type modelsListCacheEntry struct {
+	models []string
+	shared bool
+}
+
+// 仅普通 OpenAI 兼容平台沿用简单模式的共享池。智能路由及指定分组目录不扩大范围。
+func (s *GatewayService) useSharedModelCatalog(ctx context.Context, platform string) bool {
+	return s.cfg.UsesSharedSimpleModePool() && !isSmartRoutingScoped(ctx) && NormalizeOpenAICompatiblePlatform(platform) == platform
+}
+
+func (s *GatewayService) modelCatalogAccounts(ctx context.Context, groupID *int64, platform string, shared bool) ([]Account, error) {
+	if shared {
+		return s.accountRepo.ListSchedulableByPlatform(ctx, platform)
+	}
+	return s.listRequestableModelAccounts(ctx, groupID)
+}
+
 // GetAvailableModels 返回分组下可见的模型列表。
 // 它会聚合每个账号显式配置的“可请求模型”（model_mapping 的 key 或独立 model_whitelist）。
 func (s *GatewayService) GetAvailableModels(ctx context.Context, groupID *int64, platform string) []string {
+	shared := s.useSharedModelCatalog(ctx, platform)
 	cacheKey := modelsListCacheKey(groupID, platform)
 	if s.modelsListCache != nil {
 		if cached, found := s.modelsListCache.Get(cacheKey); found {
-			if models, ok := cached.([]string); ok {
+			if entry, ok := cached.(modelsListCacheEntry); ok && entry.shared == shared {
 				modelsListCacheHitTotal.Add(1)
-				return cloneStringSlice(models)
+				return cloneStringSlice(entry.models)
 			}
 		}
 	}
 	modelsListCacheMissTotal.Add(1)
 
-	var accounts []Account
-	var err error
-
-	if groupID != nil {
-		accounts, err = s.accountRepo.ListSchedulableByGroupID(ctx, *groupID)
-	} else {
-		accounts, err = s.accountRepo.ListSchedulable(ctx)
-	}
-
+	accounts, err := s.modelCatalogAccounts(ctx, groupID, platform, shared)
 	if err != nil || len(accounts) == 0 {
 		return nil
 	}
@@ -1444,7 +1473,7 @@ func (s *GatewayService) GetAvailableModels(ctx context.Context, groupID *int64,
 				continue
 			}
 			if s.modelsListCache != nil {
-				s.modelsListCache.Set(cacheKey, []string(nil), s.modelsListCacheTTL)
+				s.modelsListCache.Set(cacheKey, modelsListCacheEntry{shared: shared}, s.modelsListCacheTTL)
 				modelsListCacheStoreTotal.Add(1)
 			}
 			return nil
@@ -1455,14 +1484,14 @@ func (s *GatewayService) GetAvailableModels(ctx context.Context, groupID *int64,
 	// 没有账号显式模型范围时返回 nil，由调用方使用平台默认模型。
 	if len(models) == 0 {
 		if s.modelsListCache != nil {
-			s.modelsListCache.Set(cacheKey, []string(nil), s.modelsListCacheTTL)
+			s.modelsListCache.Set(cacheKey, modelsListCacheEntry{shared: shared}, s.modelsListCacheTTL)
 			modelsListCacheStoreTotal.Add(1)
 		}
 		return nil
 	}
 
 	if s.modelsListCache != nil {
-		s.modelsListCache.Set(cacheKey, cloneStringSlice(models), s.modelsListCacheTTL)
+		s.modelsListCache.Set(cacheKey, modelsListCacheEntry{shared: shared, models: cloneStringSlice(models)}, s.modelsListCacheTTL)
 		modelsListCacheStoreTotal.Add(1)
 	}
 	return cloneStringSlice(models)

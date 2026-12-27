@@ -107,8 +107,8 @@ func observeAnthropicSafety(c *gin.Context, status int, payload []byte) {
 		return
 	}
 	if status == http.StatusOK {
-		for _, path := range []string{"stop_reason", "delta.stop_reason", "message.stop_reason"} {
-			if gjson.GetBytes(payload, path).String() == "refusal" {
+		for _, path := range []string{"stop_reason", "delta.stop_reason", "message.stop_reason", "stopReason"} {
+			if isClaudeRefusalStopReason(gjson.GetBytes(payload, path).String()) {
 				a.record(status, PlatformAnthropic, ContentModerationActionClaudeSafeguard, ContentModerationActionClaudeSafeguard+":refusal")
 				return
 			}
@@ -195,10 +195,8 @@ func DetectClaudeSafeguardError(statusCode int, payload []byte) (hit bool, categ
 
 	msg := strings.TrimSpace(extractUpstreamErrorMessage(payload))
 	lowerMsg := strings.ToLower(msg)
-	for _, excluded := range claudeSafeguardExclusionMarkers {
-		if lowerMsg != "" && strings.Contains(lowerMsg, excluded) {
-			return false, "", ""
-		}
+	if isNonContentPolicyUpstreamError(lowerMsg) {
+		return false, "", ""
 	}
 
 	if bedrockFilter {
@@ -215,7 +213,7 @@ func DetectClaudeSafeguardError(statusCode int, payload []byte) (hit bool, categ
 		return true, ContentModerationActionClaudeSafeguard + ":content_filter", msg
 	case lowerCode == "content_policy_violation" ||
 		lowerType == "content_policy_violation" ||
-		lowerType == "policy_error" ||
+		(lowerType == "policy_error" && isPolicyErrorContentSafetyMessage(lowerMsg)) ||
 		lowerCode == "safeguard" ||
 		lowerCode == "safeguards" ||
 		strings.Contains(lowerCode, "safeguard") ||
@@ -272,6 +270,8 @@ func DetectOpenAIUpstreamSafetyRefusal(statusCode int, payload []byte) (hit bool
 		return false, "", "", "", ""
 	}
 	if statusCode == http.StatusOK &&
+		!bytes.Contains(payload, []byte("refusal")) &&
+		!bytes.Contains(payload, []byte("finish_reason")) &&
 		!bytes.Contains(payload, openAIContentFilterMarkerBytes) &&
 		!bytes.Contains(payload, openAIIncompleteMarkerBytes) &&
 		!bytes.Contains(payload, openAIErrorMarkerBytes) &&
@@ -291,24 +291,13 @@ func DetectOpenAIUpstreamSafetyRefusal(statusCode int, payload []byte) (hit bool
 		return true, "response_incomplete", norm, ContentModerationActionOpenAISafety + ":" + norm, "Response incomplete due to " + norm
 	}
 
-	if bytes.Contains(payload, openAIContentFilterMarkerBytes) {
-		choices := gjson.GetBytes(payload, "choices")
-		if choices.IsArray() {
-			matchedFilter := false
-			choices.ForEach(func(_, ch gjson.Result) bool {
-				if strings.EqualFold(strings.TrimSpace(ch.Get("finish_reason").String()), "content_filter") {
-					matchedFilter = true
-					return false
-				}
-				return true
-			})
-			if matchedFilter {
-				return true, "content_filter", "content_filter", ContentModerationActionOpenAISafety + ":content_filter", "Response filtered by upstream content_filter"
-			}
+	eventType := strings.ToLower(strings.TrimSpace(gjson.GetBytes(payload, "type").String()))
+	if statusCode == http.StatusOK {
+		if reason := structuredUpstreamRefusal(eventType, payload); reason != "" {
+			return true, reason, reason, ContentModerationActionOpenAISafety + ":" + reason, ""
 		}
 	}
 
-	eventType := strings.ToLower(strings.TrimSpace(gjson.GetBytes(payload, "type").String()))
 	isErrorFrame := eventType == "response.failed" || eventType == "error" || gjson.GetBytes(payload, "error").Exists()
 	isEligibleStatus := statusCode == http.StatusBadRequest ||
 		statusCode == http.StatusForbidden ||
@@ -350,7 +339,12 @@ func DetectOpenAIUpstreamSafetyRefusal(statusCode int, payload []byte) (hit bool
 		return true, rawType, firstNonEmpty(rawCode, rawType), ContentModerationActionOpenAISafety + ":content_policy", msg
 	}
 
-	if rawParam != "" || msg == "" {
+	if rawParam == "" && !isNonContentPolicyUpstreamError(strings.ToLower(msg)) {
+		if lowerCode == "refusal" || lowerType == "refusal" || (lowerType == "policy_error" && isPolicyErrorContentSafetyMessage(strings.ToLower(msg))) {
+			return true, rawType, "refusal", ContentModerationActionOpenAISafety + ":refusal", msg
+		}
+	}
+	if rawParam != "" || msg == "" || isNonContentPolicyUpstreamError(strings.ToLower(msg)) {
 		return false, "", "", "", ""
 	}
 	if statusCode != http.StatusBadRequest && eventType != "response.failed" {
@@ -368,4 +362,144 @@ func DetectOpenAIUpstreamSafetyRefusal(statusCode int, payload []byte) (hit bool
 		}
 	}
 	return false, "", "", "", ""
+}
+
+// 仅把内容策略错误计入风控审计，排除组织、地区和网络策略错误。
+var nonContentPolicyUpstreamErrorMarkers = []string{
+	"ip address",
+	"access policy",
+	"network policy",
+	"country, region, or territory not supported",
+	"unsupported_country_region_territory",
+	"region not supported",
+	"not available in your country",
+	"not available in your region",
+	"data retention policy",
+	"account policy",
+	"organization policy",
+}
+var policyErrorContentSafetyMarkers = []string{
+	"usage policy",
+	"acceptable use",
+	"content policy",
+	"content filter",
+	"content management",
+	"safety",
+	"safeguard",
+	"moderation",
+	"guardrail",
+	"harmful",
+	"prohibited content",
+	"illegal content",
+	"aup",
+}
+
+func isNonContentPolicyUpstreamError(lowerMsg string) bool {
+	if lowerMsg == "" {
+		return false
+	}
+	for _, marker := range claudeSafeguardExclusionMarkers {
+		if strings.Contains(lowerMsg, marker) {
+			return true
+		}
+	}
+	for _, marker := range nonContentPolicyUpstreamErrorMarkers {
+		if strings.Contains(lowerMsg, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func isPolicyErrorContentSafetyMessage(lowerMsg string) bool {
+	if lowerMsg == "" {
+		return false
+	}
+	for _, marker := range openAISafetyRefusalMessageMarkers {
+		if strings.Contains(lowerMsg, marker) {
+			return true
+		}
+	}
+	for _, marker := range policyErrorContentSafetyMarkers {
+		if strings.Contains(lowerMsg, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func isCompatSafetyFinishReason(finishReason string) bool {
+	switch strings.ToUpper(strings.TrimSpace(finishReason)) {
+	case "CONTENT_FILTER", "SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII":
+		return true
+	default:
+		return false
+	}
+}
+
+func isImageSafetyFinishReason(finishReason string) bool {
+	switch strings.ToUpper(strings.TrimSpace(finishReason)) {
+	case "IMAGE_SAFETY", "IMAGE_PROHIBITED_CONTENT", "IMAGE_RECITATION":
+		return true
+	default:
+		return false
+	}
+}
+
+func isClaudeRefusalStopReason(stopReason string) bool {
+	switch strings.ToLower(strings.TrimSpace(stopReason)) {
+	case "refusal", "guardrail_intervened", "content_filtered":
+		return true
+	default:
+		return false
+	}
+}
+
+// 只看协议的拒答信号，不扫描回答正文，也不保存拒答内容。
+func structuredUpstreamRefusal(eventType string, payload []byte) string {
+	if bytes.Contains(payload, []byte("refusal")) {
+		switch eventType {
+		case "response.refusal.done":
+			return "refusal"
+		case "response.content_part.done":
+			if gjson.GetBytes(payload, "part.type").String() == "refusal" {
+				return "refusal"
+			}
+		case "response.output_item.done":
+			if responseItemRefused(gjson.GetBytes(payload, "item")) {
+				return "refusal"
+			}
+		}
+		for _, path := range []string{"output", "response.output"} {
+			for _, item := range gjson.GetBytes(payload, path).Array() {
+				if responseItemRefused(item) {
+					return "refusal"
+				}
+			}
+		}
+	}
+	for _, choice := range gjson.GetBytes(payload, "choices").Array() {
+		reason := strings.ToLower(strings.TrimSpace(choice.Get("finish_reason").String()))
+		if reason == "refusal" || isCompatSafetyFinishReason(reason) || isImageSafetyFinishReason(reason) {
+			return reason
+		}
+		for _, path := range []string{"message.refusal", "delta.refusal"} {
+			if field := choice.Get(path); field.Type == gjson.String && strings.TrimSpace(field.String()) != "" {
+				return "refusal"
+			}
+		}
+	}
+	return ""
+}
+
+func responseItemRefused(item gjson.Result) bool {
+	if typ := item.Get("type").String(); typ != "" && typ != "message" {
+		return false
+	}
+	for _, part := range item.Get("content").Array() {
+		if part.Get("type").String() == "refusal" {
+			return true
+		}
+	}
+	return false
 }

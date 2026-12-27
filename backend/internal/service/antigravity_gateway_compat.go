@@ -76,8 +76,14 @@ func (s *AntigravityGatewayService) ForwardAsChatCompletions(
 		return nil, s.writeAntigravityCompatError(c, http.StatusBadRequest, "invalid_request_error", "model is required")
 	}
 
-	responsesRequest, err := chatCompletionsToResponses(settingServiceConfig(s.settingService), &request)
+	responsesRequest, err := apicompat.ChatCompletionsToResponsesForGeminiWithMinOutputTokens(
+		&request,
+		configuredMinOutputTokens(settingServiceConfig(s.settingService)),
+	)
 	if err != nil {
+		if writeChatInputAudioValidationError(c, err) {
+			return nil, err
+		}
 		return nil, s.writeAntigravityCompatError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 	}
 	claudeRequest, err := convertAntigravityCompatResponsesToAnthropic(responsesRequest)
@@ -91,6 +97,17 @@ func (s *AntigravityGatewayService) ForwardAsChatCompletions(
 		return nil, fmt.Errorf("marshal anthropic request: %w", err)
 	}
 	claudeBody = prepareAntigravityCompatTools(c, claudeBody)
+	// 与实际发送共用目标模型解析，避免别名或思考档位改变后错放音频。
+	thinkingEnabled := claudeRequest.Thinking != nil &&
+		(claudeRequest.Thinking.Type == "enabled" || claudeRequest.Thinking.Type == "adaptive")
+	modelCtx := withAntigravityThinkingLevel(WithThinkingEnabled(ctx, thinkingEnabled, false), geminiThinkingLevelFromClaudeBody(claudeBody, (*antigravity.ThinkingConfig)(claudeRequest.Thinking)))
+	mappedModel := resolveFinalAntigravityModelKey(modelCtx, account, request.Model)
+	if !strings.HasPrefix(strings.ToLower(mappedModel), "gemini-") {
+		if err := responsesRequest.RejectChatInputAudio(); err != nil {
+			writeChatInputAudioValidationError(c, err)
+			return nil, err
+		}
+	}
 
 	return s.forwardAntigravityCompat(ctx, c, account, antigravityCompatRequest{
 		protocol:        antigravityCompatChatCompletions,
@@ -612,6 +629,11 @@ func (s *AntigravityGatewayService) writeAntigravityCompatError(
 	errType string,
 	message string,
 ) error {
+	// 组合池从 OpenAI 委派链换号而来时，心跳可能已提交 SSE 响应头。
+	if gatewaySSEStarted(c) {
+		writeGatewayCCError(c, status, errType, message)
+		return errors.New(message)
+	}
 	MarkResponseCommitted(c)
 	c.JSON(status, gin.H{
 		"error": gin.H{
@@ -643,6 +665,10 @@ func (s *AntigravityGatewayService) writeMappedAntigravityCompatError(
 		Kind:               "http_error",
 		Message:            message,
 	})
+	if gatewaySSEStarted(c) {
+		writeGatewayCCError(c, mapUpstreamStatusCode(upstreamStatus), "upstream_error", getPassthroughOrDefault(message, "Upstream request failed"))
+		return fmt.Errorf("upstream error: %d %s", upstreamStatus, message)
+	}
 	c.JSON(mapUpstreamStatusCode(upstreamStatus), gin.H{
 		"error": gin.H{
 			"message": getPassthroughOrDefault(message, "Upstream request failed"),

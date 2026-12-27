@@ -248,15 +248,14 @@ func (s *AntigravityGatewayService) streamUpstreamResponse(c *gin.Context, resp 
 
 			line := ev.line
 
-			// 记录首 token 时间
-			if firstTokenMs == nil && len(line) > 0 {
-				ms := int(time.Since(startTime).Milliseconds())
-				firstTokenMs = &ms
-			}
-
 			// 尝试从 message_delta 或 message_stop 事件提取 usage
 			if data, ok := extractAnthropicSSEDataLine(line); ok {
 				observeAnthropicResponseModel(c, []byte(data))
+				// SSE 注释和心跳不计入首包时间。
+				if firstTokenMs == nil && !anthropicStreamDataIsPing(data) {
+					ms := int(time.Since(startTime).Milliseconds())
+					firstTokenMs = &ms
+				}
 			}
 			s.extractSSEUsage(line, usage)
 

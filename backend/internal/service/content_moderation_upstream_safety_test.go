@@ -72,6 +72,8 @@ func TestUpstreamSafetyAuditClassifiesExplicitErrorsOnly(t *testing.T) {
 	}{
 		{400, `{"error":{"message":"Your prompt triggered cyber-related safeguards."}}`, true},
 		{403, `{"error":{"type":"policy_error","message":"Organization has been disabled"}}`, false},
+		{403, `{"error":{"type":"policy_error","message":"Network policy denies this IP address"}}`, false},
+		{403, `{"error":{"type":"policy_error","message":"Request restricted by content policy"}}`, true},
 		{400, `{"error":{"code":"safeguard","param":"tools"}}`, false},
 		{200, `{"type":"content_block_delta","delta":{"text":"triggered cyber-related safeguards"}}`, false},
 		{200, `{"type":"error","error":{"message":"violates Anthropic's usage policy"}}`, true},
@@ -85,6 +87,12 @@ func TestUpstreamSafetyAuditClassifiesExplicitErrorsOnly(t *testing.T) {
 		want   bool
 	}{
 		{400, `{"error":{"code":"cyber_policy"}}`, false},
+		{200, `{"type":"response.refusal.done","refusal":"declined"}`, true},
+		{200, `{"type":"response.completed","response":{"output":[{"type":"message","content":[{"type":"refusal"}]}]}}`, true},
+		{200, `{"choices":[{"delta":{"refusal":"declined"}}]}`, true},
+		{200, `{"choices":[{"message":{"refusal":null,"content":"refusal"}}]}`, false},
+		{200, `{"choices":[{"finish_reason":"image_safety"}]}`, true},
+		{400, `{"error":{"type":"policy_error","message":"account policy"}}`, false},
 		{400, `{"error":{"code":"invalid_prompt_cache_key"}}`, false},
 		{400, `{"error":{"code":"invalid_prompt"}}`, true},
 		{400, `{"error":{"code":"content_filter","param":"prompt"}}`, true},

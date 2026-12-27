@@ -514,7 +514,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				requestCtx = service.WithAccountSwitchCount(requestCtx, fs.SwitchCount, h.metadataBridgeEnabled())
 			}
 			// 记录 Forward 前已写入字节数，Forward 后若增加则说明 SSE 内容已发，禁止 failover
-			writerSizeBeforeForward := c.Writer.Size()
+			writerSizeBeforeForward := service.OpenAICompactKeepaliveAdjustedWrittenSize(c)
 			if account.Platform == service.PlatformAntigravity {
 				result, err = h.antigravityGatewayService.ForwardGemini(
 					requestCtx,
@@ -543,9 +543,12 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				var failoverErr *service.UpstreamFailoverError
 				if errors.As(err, &failoverErr) {
 					// 流式内容已写入客户端，无法撤销，禁止 failover 以防止流拼接腐化
-					if c.Writer.Size() != writerSizeBeforeForward {
+					if service.OpenAICompactKeepaliveAdjustedWrittenSize(c) != writerSizeBeforeForward {
 						h.handleFailoverExhausted(c, failoverErr, service.PlatformGemini, true)
 						return
+					}
+					if c.Writer.Written() {
+						streamStarted = true
 					}
 					action := fs.HandleFailoverError(c.Request.Context(), h.gatewayService, account.ID, account.Platform, account.GetPoolModeRetryCount(), failoverErr)
 					switch action {
@@ -940,7 +943,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				requestCtx = service.WithGatewaySchedulingModel(requestCtx, reqModel)
 			}
 			// 记录 Forward 前已写入字节数，Forward 后若增加则说明 SSE 内容已发，禁止 failover
-			writerSizeBeforeForward := c.Writer.Size()
+			writerSizeBeforeForward := service.OpenAICompactKeepaliveAdjustedWrittenSize(c)
 			if account.Platform == service.PlatformAntigravity && account.Type != service.AccountTypeAPIKey {
 				result, err = h.antigravityGatewayService.Forward(requestCtx, c, account, attemptBody, hasBoundSession)
 			} else {
@@ -1024,7 +1027,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				var betaBlockedErr *service.BetaBlockedError
 				if errors.As(err, &betaBlockedErr) {
 					service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalPolicyDenied)
-					h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", betaBlockedErr.Message)
+					h.handleStreamingAwareError(c, http.StatusBadRequest, "invalid_request_error", betaBlockedErr.Message, streamStarted)
 					return
 				}
 
@@ -1091,9 +1094,12 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				var failoverErr *service.UpstreamFailoverError
 				if errors.As(err, &failoverErr) {
 					// 流式内容已写入客户端，无法撤销，禁止 failover 以防止流拼接腐化
-					if c.Writer.Size() != writerSizeBeforeForward {
+					if service.OpenAICompactKeepaliveAdjustedWrittenSize(c) != writerSizeBeforeForward {
 						h.handleFailoverExhausted(c, failoverErr, account.Platform, true)
 						return
+					}
+					if c.Writer.Written() {
+						streamStarted = true
 					}
 					action := fs.HandleFailoverError(c.Request.Context(), h.gatewayService, account.ID, account.Platform, account.GetPoolModeRetryCount(), failoverErr)
 					switch action {
@@ -1263,7 +1269,8 @@ func (h *GatewayHandler) compositeModelCatalog(c *gin.Context, apiKey *service.A
 	if !ready {
 		return nil
 	}
-	ctx := c.Request.Context()
+	// 复合和智能 Key 按绑定分组逐一计算目录，不能命中普通 Key 的共享池缓存。
+	ctx := service.WithSmartRoutingScope(c.Request.Context())
 	models := make([]string, 0)
 	seen := make(map[string]struct{})
 	for _, binding := range apiKey.CompositeGroups {
@@ -1470,6 +1477,9 @@ func writeOpenAIModelsList(c *gin.Context, modelIDs []string) {
 // 展示字段实行白名单，绝不把原始清单、内部指令或账号信息返回调用方。
 // @project-doc docs/interfaces/model_catalog_and_marketplace.md#codex_catalog_metadata
 func applyCodexCatalogInfo(entry gin.H, info service.CodexModelInfo) {
+	if info.ServiceTiers != nil {
+		entry["service_tiers"] = info.ServiceTiers
+	}
 	if info.DisplayName != "" {
 		entry["display_name"] = info.DisplayName
 	}
@@ -2247,16 +2257,23 @@ func (h *GatewayHandler) handleStreamingAwareErrorWithCode(c *gin.Context, statu
 		// Stream already started, send error as SSE event then close
 		flusher, ok := c.Writer.(http.Flusher)
 		if ok {
-			// SSE 错误事件固定 schema，使用 Quote 直拼可避免额外 Marshal 分配。
-			errorEvent := `data: {"type":"error","error":{"type":` + strconv.Quote(errType) + `,"message":` + strconv.Quote(message) + `}}` + "\n\n"
-			if code != "" {
-				errorObject := gin.H{"type": errType, "code": code, "message": message}
-				payload, err := json.Marshal(gin.H{"type": "error", "error": errorObject})
-				if err == nil {
-					errorEvent = "data: " + string(payload) + "\n\n"
-				}
+			// 消息可能含控制字符，必须使用 JSON 编码，避免生成无法解析的 SSE 帧。
+			type streamErrorDetail struct {
+				Type    string `json:"type"`
+				Code    string `json:"code,omitempty"`
+				Message string `json:"message"`
 			}
-			if _, err := fmt.Fprint(c.Writer, errorEvent); err != nil {
+			payload := struct {
+				Type  string            `json:"type"`
+				Error streamErrorDetail `json:"error"`
+			}{"error", streamErrorDetail{errType, code, message}}
+			var data strings.Builder
+			data.WriteString("data: ")
+			encoder := json.NewEncoder(&data)
+			encoder.SetEscapeHTML(false)
+			_ = encoder.Encode(payload)
+			data.WriteByte('\n')
+			if err := writeErrorEvent(c.Writer, data.String()); err != nil {
 				_ = c.Error(err)
 			}
 			flusher.Flush()
@@ -2286,8 +2303,9 @@ func (h *GatewayHandler) ensureForwardErrorResponse(c *gin.Context, streamStarte
 	if c.Writer.Written() {
 		streamStarted = true
 	}
+	sizeBefore := c.Writer.Size()
 	h.handleStreamingAwareError(c, http.StatusBadGateway, "upstream_error", "Upstream request failed", streamStarted)
-	return true
+	return c.Writer.Size() != sizeBefore
 }
 
 // gatewayForwardErrorAlreadyCommunicated 判断 Forward 实现返回错误前是否已经
@@ -2300,7 +2318,7 @@ func gatewayForwardErrorAlreadyCommunicated(c *gin.Context, writerSizeBeforeForw
 	if err == nil || c == nil || c.Writer == nil {
 		return false
 	}
-	if c.Writer.Size() == writerSizeBeforeForward {
+	if service.OpenAICompactKeepaliveAdjustedWrittenSize(c) == writerSizeBeforeForward {
 		return false
 	}
 

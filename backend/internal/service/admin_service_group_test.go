@@ -694,8 +694,9 @@ func TestAdminService_ListGroups_PassesSessionIsolationSortParams(t *testing.T) 
 // groupModelsListAccountRepoStub 只实现候选模型测试需要的可调度账号查询。
 type groupModelsListAccountRepoStub struct {
 	*accountRepoStub
-	accounts      []Account
-	calledGroupID int64
+	accounts       []Account
+	calledGroupID  int64
+	calledPlatform string
 }
 
 func (s *groupModelsListAccountRepoStub) ListSchedulableByGroupID(_ context.Context, groupID int64) ([]Account, error) {
@@ -703,6 +704,44 @@ func (s *groupModelsListAccountRepoStub) ListSchedulableByGroupID(_ context.Cont
 	out := make([]Account, len(s.accounts))
 	copy(out, s.accounts)
 	return out, nil
+}
+
+func (s *groupModelsListAccountRepoStub) ListSchedulableByPlatform(_ context.Context, platform string) ([]Account, error) {
+	s.calledPlatform = platform
+	var out []Account
+	for _, account := range s.accounts {
+		if account.Platform == platform {
+			out = append(out, account)
+		}
+	}
+	return out, nil
+}
+
+// 创建页只返回同平台账号声明的公开请求模型，不暴露内部映射目标。
+func TestAdminService_GetGroupModelsListCandidates_Create(t *testing.T) {
+	repo := &groupModelsListAccountRepoStub{accounts: []Account{
+		{Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Status: StatusActive, Schedulable: true, Credentials: map[string]any{
+			"model_mapping": map[string]any{"gpt-custom-create": "gpt-5", "gpt-wildcard-*": "gpt-5"},
+		}},
+		{Platform: PlatformAnthropic, Status: StatusActive, Schedulable: true, Credentials: map[string]any{"model_whitelist": []any{"claude-test"}}},
+		{Platform: PlatformOpenAI, Status: StatusActive, Schedulable: false, Credentials: map[string]any{"model_whitelist": []any{"gpt-paused"}}},
+	}}
+	svc := &adminServiceImpl{accountRepo: repo}
+	models, err := svc.GetGroupModelsListCandidates(context.Background(), 0, PlatformOpenAI)
+	require.NoError(t, err)
+	require.Equal(t, PlatformOpenAI, repo.calledPlatform)
+	require.Equal(t, []string{"gpt-custom-create"}, models)
+
+	// 最终白名单生效时，未获准的映射来源不能出现在候选中。
+	repo.accounts[0].Credentials["model_whitelist"] = []any{"gpt-allowed"}
+	models, err = svc.GetGroupModelsListCandidates(context.Background(), 0, PlatformOpenAI)
+	require.NoError(t, err)
+	require.Equal(t, []string{"gpt-allowed"}, models)
+
+	// 仅映射的账号仍按原有规则处理现存分组，不将映射变成白名单。
+	delete(repo.accounts[0].Credentials, "model_whitelist")
+	require.Nil(t, repo.accounts[0].GetConfiguredRequestModels())
+	require.True(t, repo.accounts[0].IsModelSupported("gpt-unmapped"))
 }
 
 // TestAdminService_GetGroupModelsListCandidates_UsesConfiguredRequestModels 确保 OpenAI-compatible 分组不会混入 OpenAI 默认模型。

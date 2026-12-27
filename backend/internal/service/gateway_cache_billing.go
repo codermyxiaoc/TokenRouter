@@ -53,7 +53,7 @@ func isCacheStorageOnlyResult(result *ForwardResult) bool {
 		return false
 	}
 	u := result.Usage
-	return result.CacheStorageTokenHours > 0 && u.InputTokens == 0 && u.OutputTokens == 0 && u.CacheCreationInputTokens == 0 && u.CacheReadInputTokens == 0 && u.ImageOutputTokens == 0 && result.ImageCount == 0 && result.AudioUsage == nil && result.SearchCount == 0
+	return result.CacheStorageTokenHours > 0 && u.InputTokens == 0 && u.OutputTokens == 0 && u.CacheCreationInputTokens == 0 && u.CacheReadInputTokens == 0 && u.ImageOutputTokens == 0 && result.ImageCount == 0 && result.AudioUsage == nil && !result.HasSearchUsage()
 }
 func addCacheStorageToAccountStatsCost(log *UsageLog, storageCost float64) {
 	if log != nil && log.AccountStatsCost != nil {

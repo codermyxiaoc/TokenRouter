@@ -56,6 +56,7 @@ docker compose -f deploy/docker-compose.dev.yml up --build
 - 用户可见文案进入 `src/i18n/locales/`，中英文 key 保持同构。
 - API 类型和调用放在 `src/api/`，跨页面状态进入 store/composable，避免在 view 复制协议。
 - 修改依赖必须同步 `frontend/pnpm-lock.yaml`，发布安装使用 `--frozen-lockfile`。
+- 主站用量导出使用 [SheetJS 官方安装包](https://docs.sheetjs.com/docs/getting-started/installation/nodejs/)。锁文件记录下载地址和 SHA-512 校验值。首次构建须能访问 `cdn.sheetjs.com` 或已有对应的 pnpm 缓存。更新时同时核对校验值、压缩写出和工作簿读回结果。
 
 ## 生成代码与迁移
 

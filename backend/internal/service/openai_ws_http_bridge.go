@@ -460,7 +460,7 @@ func detectOpenAIWSHTTPBridgeRequestScopedError(account *Account, statusCode int
 	if hit, _, _ := detectOpenAICyberPolicy(body); hit {
 		return true
 	}
-	if IsOpenAICyberWarningPayload(body, message) ||
+	if IsOpenAICyberWarningPayload(body, message) || isOpenAIRequestPolicyRefusal(statusCode, body) ||
 		isOpenAIClientInvalidRequestError(statusCode, message, body) ||
 		isOpenAIContextWindowError(message, body) {
 		return true

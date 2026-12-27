@@ -729,6 +729,9 @@ func stripOpenAILegacyResponsesBeta(headers http.Header) {
 }
 
 func shouldFailoverOpenAIPassthroughResponse(account *Account, statusCode int, responseBody []byte) bool {
+	if isOpenAIRequestPolicyRefusal(statusCode, responseBody) {
+		return false
+	}
 	if hit, _, _ := detectOpenAICyberPolicy(responseBody); hit {
 		return false
 	}
@@ -1097,7 +1100,8 @@ func (s *OpenAIGatewayService) handleErrorResponsePassthrough(
 	setOpsUpstreamError(c, resp.StatusCode, upstreamMsg, upstreamDetail)
 	logOpenAIInstructionsRequiredDebug(ctx, c, account, resp.StatusCode, upstreamMsg, requestBody, body)
 	clientInvalidRequest := isOpenAIClientInvalidRequestError(resp.StatusCode, upstreamMsg, body)
-	if clientInvalidRequest || isOpenAIRequestBodyTooLargeError(resp.StatusCode, upstreamMsg, body) {
+	policyRefusal := isOpenAIRequestPolicyRefusal(resp.StatusCode, body)
+	if clientInvalidRequest || policyRefusal || isOpenAIRequestBodyTooLargeError(resp.StatusCode, upstreamMsg, body) {
 		// 组内已经确认的参数终态，也必须阻止智能路由外层跨组重放。
 		MarkOpsRequestScopedError(c, "invalid_request_error")
 	}
@@ -1105,7 +1109,7 @@ func (s *OpenAIGatewayService) handleErrorResponsePassthrough(
 		// 透传路径也保留明确风控终态，其它真实上游参数错误仍可换组恢复。
 		MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalPolicyDenied)
 	}
-	requestScopedError := cyberHit || clientInvalidRequest || isOpenAIContextWindowError(upstreamMsg, body) ||
+	requestScopedError := cyberHit || clientInvalidRequest || policyRefusal || isOpenAIContextWindowError(upstreamMsg, body) ||
 		isOpenAIRequestBodyTooLargeError(resp.StatusCode, upstreamMsg, body)
 	// 错误体虽不会原样透传，运行态账号状态仍需更新，避免粘性路由继续复用
 	// 刚被限流的账号。请求级错误例外：不冷却账号，也不触发池模式重试。
@@ -1185,7 +1189,7 @@ func (s *OpenAIGatewayService) handleErrorResponsePassthrough(
 	// （shouldFailoverOpenAIPassthroughResponse 已保证不切号），客户端需要其
 	// error.code/param/message 做明确处理（如丢弃失效加密思考块或触发自动压缩）；
 	// 在净化信封内仅保留标准字段并脱敏，不暴露上游额外字段与敏感头。
-	if isOpenAIInvalidEncryptedContentError(resp.StatusCode, upstreamMsg, body) || isOpenAIAccountBoundHistoryError(resp.StatusCode, body) {
+	if policyRefusal || isOpenAIInvalidEncryptedContentError(resp.StatusCode, upstreamMsg, body) || isOpenAIAccountBoundHistoryError(resp.StatusCode, body) {
 		writeOpenAIPassthroughStructuredErrorEnvelope(
 			c,
 			resp.StatusCode,
@@ -1889,7 +1893,7 @@ func ApplyOpenAIStreamFailedFrameRule(c *gin.Context, failoverErr *UpstreamFailo
 }
 
 func openAIStreamFailedEventShouldFailover(payload []byte, message string) bool {
-	if isOpenAIStreamDeterministicClientError(payload, message) {
+	if isOpenAIRequestPolicyRefusal(http.StatusOK, payload) || isOpenAIStreamDeterministicClientError(payload, message) {
 		return false
 	}
 	if hit, _, _ := detectOpenAICyberPolicy(payload); hit {
@@ -1949,7 +1953,7 @@ func openAIStreamFailedEventShouldFailover(payload []byte, message string) bool 
 // openAIStreamErrorEventShouldFailover 只处理尚未写出语义内容的裸 error 事件。
 // response.failed 仍由统一账号策略处理，避免重复记录或重复切号。
 func openAIStreamErrorEventShouldFailover(payload []byte, message string) bool {
-	if isOpenAIStreamDeterministicClientError(payload, message) {
+	if isOpenAIRequestPolicyRefusal(http.StatusOK, payload) || isOpenAIStreamDeterministicClientError(payload, message) {
 		return false
 	}
 	if hit, _, _ := detectOpenAICyberPolicy(payload); hit {
@@ -1987,6 +1991,10 @@ func (s *OpenAIGatewayService) handleOpenAIStreamTerminalAccountSideEffects(
 	canonicalModel ...string,
 ) (int, bool) {
 	statusCode := openAIStreamFailureStatus(payload, message)
+	if isOpenAIRequestPolicyRefusal(http.StatusOK, payload) {
+		MarkOpsRequestScopedError(c, "invalid_request_error")
+		return statusCode, false
+	}
 	if isOpenAIStreamDeterministicClientError(payload, message) {
 		return http.StatusBadRequest, false
 	}
@@ -2106,6 +2114,9 @@ func (s *OpenAIGatewayService) applyOpenAIStreamFailedAccountPolicy(
 		return http.StatusBadRequest, UpstreamErrorDecision{Policy: ErrorPolicyNone}
 	}
 	status := openAIStreamFailedEventSemanticStatus(payload, message)
+	if isOpenAIRequestPolicyRefusal(http.StatusOK, payload) {
+		return status, UpstreamErrorDecision{Policy: ErrorPolicyNone}
+	}
 	if status < http.StatusBadRequest {
 		status = http.StatusBadGateway
 	}
@@ -2135,7 +2146,8 @@ func (s *OpenAIGatewayService) recordOpenAIStreamUpstreamError(
 		message = "OpenAI upstream response failed"
 	}
 	statusCode := openAIStreamFailureStatus(payload, message)
-	if kind != "stream_error_recovered" && isOpenAIStreamDeterministicClientError(payload, message) {
+	// Chat 与 Messages 共用这条终态记录路径。拒答即使显式携带 403，也不能触发外层智能路由重放。
+	if kind != "stream_error_recovered" && (isOpenAIStreamDeterministicClientError(payload, message) || isOpenAIRequestPolicyRefusal(http.StatusOK, payload)) {
 		// 保留透传命中的审计事件，但按请求归因且不附带可能含敏感参数的原始载荷。
 		message = s.markDeterministicResponseError(c, account, payload, message)
 		statusCode, payload = http.StatusBadRequest, nil

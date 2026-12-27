@@ -183,7 +183,7 @@ func (s *OpenAIGatewayService) applyOpenAIAccountUpstreamErrorInternal(
 	canonicalModel ...string,
 ) UpstreamErrorDecision {
 	customStatusMatched := account != nil && account.IsCustomErrorCodesEnabled() && account.ShouldHandleErrorCode(statusCode)
-	if isOpenAIContentPolicyRejection(responseBody) || IsOpenAICyberWarningPayload(responseBody, extractUpstreamErrorMessage(responseBody)) {
+	if isOpenAIContentPolicyRejection(responseBody) || isOpenAIRequestPolicyRefusal(statusCode, responseBody) || IsOpenAICyberWarningPayload(responseBody, extractUpstreamErrorMessage(responseBody)) {
 		return UpstreamErrorDecision{Policy: ErrorPolicyNone}
 	}
 	if isOpenAIAccountPolicyRequestScopedError(account, statusCode, responseBody) && !customStatusMatched {

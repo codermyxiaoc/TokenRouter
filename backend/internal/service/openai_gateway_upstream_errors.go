@@ -350,6 +350,19 @@ func (s *OpenAIGatewayService) shouldFailoverUpstreamError(statusCode int) bool 
 	}
 }
 
+// 明确的内容拒绝由本次请求决定，与风控审计是否启用无关。普通鉴权和配额错误保留原策略。
+func isOpenAIRequestPolicyRefusal(status int, payload []byte) bool {
+	if status != http.StatusBadRequest && status != http.StatusForbidden && status != http.StatusOK {
+		return false
+	}
+	// request_filtered 由特定渠道明确返回，按请求终止，不当作用户违规，也不按文案猜测。
+	if status == http.StatusBadRequest && gjson.GetBytes(payload, "error.code").String() == "request_filtered" {
+		return true
+	}
+	hit, _, _, _, _ := DetectOpenAIUpstreamSafetyRefusal(status, payload)
+	return hit
+}
+
 func (s *OpenAIGatewayService) shouldFailoverOpenAIUpstreamResponse(statusCode int, upstreamMsg string, upstreamBody []byte) bool {
 	// 共享协议分类也用于媒体和实时连接，没有文本请求上下文时沿用原有切换条件。
 	return s.shouldFailoverTextHTTPResponse(nil, nil, statusCode, upstreamMsg, upstreamBody)
@@ -360,7 +373,7 @@ func (s *OpenAIGatewayService) shouldFailoverTextHTTPResponse(ctx context.Contex
 	// cyber_policy is request-scoped even when an intermediary wraps the
 	// provider response in a retryable 5xx status. Never punish or rotate the
 	// selected credential for it.
-	if IsOpenAICyberWarningPayload(upstreamBody, upstreamMsg) {
+	if IsOpenAICyberWarningPayload(upstreamBody, upstreamMsg) || isOpenAIRequestPolicyRefusal(statusCode, upstreamBody) {
 		return false
 	}
 	if isOpenAIContextWindowError(upstreamMsg, upstreamBody) {
@@ -618,6 +631,11 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 	body = s.redactAgentIdentitySensitiveBody(ctx, account, body)
 
 	observeOpenAISafety(c, resp.StatusCode, body)
+	policyRefusal := isOpenAIRequestPolicyRefusal(resp.StatusCode, body)
+	if policyRefusal {
+		// 智能路由外层也不得把被拒绝的请求交给下一个分组。
+		MarkOpsRequestScopedError(c, "invalid_request_error")
+	}
 	if hit, code, cyberMsg := detectOpenAICyberPolicy(body); hit {
 		MarkOpsCyberPolicy(c, CyberPolicyMark{
 			Code:           code,
@@ -869,7 +887,7 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 	// 只有既有分类明确判定不可故障转移的 400 才属于确定性请求错误。
 	// 池模式重试状态码、server_is_overloaded 和瞬时处理错误仍保留原有重试或 502 语义。
 	if account != nil && account.Platform == PlatformOpenAI &&
-		isOpenAIDeterministicClientError(resp.StatusCode, defaultFailover) {
+		(policyRefusal || isOpenAIDeterministicClientError(resp.StatusCode, defaultFailover)) {
 		MarkResponseCommitted(c)
 		writeOpenAIUpstreamClientError(c, resp.StatusCode, body, upstreamMsg)
 		if upstreamMsg == "" {
@@ -954,6 +972,11 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 	body = s.redactAgentIdentitySensitiveBody(context.Background(), account, body)
 
 	observeOpenAISafety(c, resp.StatusCode, body)
+	policyRefusal := isOpenAIRequestPolicyRefusal(resp.StatusCode, body)
+	if policyRefusal {
+		// 智能路由外层也不得把被拒绝的请求交给下一个分组。
+		MarkOpsRequestScopedError(c, "invalid_request_error")
+	}
 	if hit, code, cyberMsg := detectOpenAICyberPolicy(body); hit {
 		MarkOpsCyberPolicy(c, CyberPolicyMark{
 			Code:           code,

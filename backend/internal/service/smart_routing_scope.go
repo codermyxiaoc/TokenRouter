@@ -21,3 +21,21 @@ func IsSmartRoutingScope(ctx context.Context) bool {
 	enabled, _ := ctx.Value(smartRoutingScopeKey{}).(bool)
 	return enabled
 }
+
+type compositeAccountScopeKey struct{}
+
+// WithCompositeAccountScope 复合 Key 按前缀选组后，账号池始终以当前分组为准。
+// 不绑定固定 ID，允许现有的授权回退先选定新的目标分组。
+// @project-doc docs/domains/composite_api_keys.md#group_selection
+func WithCompositeAccountScope(ctx context.Context) context.Context {
+	return context.WithValue(ctx, compositeAccountScopeKey{}, true)
+}
+
+// IsAccountGroupScoped 只控制账号归属。是否允许传统分组回退仍由智能路由自己的标记决定。
+func IsAccountGroupScoped(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	composite, _ := ctx.Value(compositeAccountScopeKey{}).(bool)
+	return composite || IsSmartRoutingScope(ctx)
+}

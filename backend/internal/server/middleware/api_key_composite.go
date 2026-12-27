@@ -96,7 +96,7 @@ func SetCompositeModelContext(c *gin.Context, clientModel, actualModel string, g
 		}
 	}
 	if c.Request != nil {
-		ctx := context.WithValue(c.Request.Context(), ctxkey.ClientModel, clientModel)
+		ctx := context.WithValue(service.WithCompositeAccountScope(c.Request.Context()), ctxkey.ClientModel, clientModel)
 		c.Request = c.Request.WithContext(ctx)
 	}
 }

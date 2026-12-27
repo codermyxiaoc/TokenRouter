@@ -1602,7 +1602,7 @@ func (s *OpenAIGatewayService) listSchedulableAccounts(ctx context.Context, grou
 	}
 	var accounts []Account
 	var err error
-	if s.cfg.UsesSharedSimpleModePool() && !isSmartRoutingScoped(ctx) {
+	if s.cfg.UsesSharedSimpleModePool() && !IsAccountGroupScoped(ctx) {
 		accounts, err = s.accountRepo.ListSchedulableByPlatform(ctx, platform)
 	} else if groupID != nil {
 		accounts, err = s.accountRepo.ListSchedulableByGroupIDAndPlatform(ctx, *groupID, platform)
@@ -1729,11 +1729,11 @@ func (s *OpenAIGatewayService) recheckSelectedOpenAIAccountFromDB(ctx context.Co
 }
 
 func (s *OpenAIGatewayService) openAIAccountMatchesSchedulingGroup(ctx context.Context, account *Account, groupID *int64) bool {
-	// 智能路由已固定计费分组，simple 模式也不能用其他分组的粘性账号。
-	if isSmartRoutingScoped(ctx) && (groupID == nil || *groupID <= 0) {
+	// 复合和智能 Key 已选定分组，简易模式也不能使用其他组的粘性账号。
+	if IsAccountGroupScoped(ctx) && (groupID == nil || *groupID <= 0) {
 		return false
 	}
-	if s != nil && s.cfg.UsesSharedSimpleModePool() && !isSmartRoutingScoped(ctx) {
+	if s != nil && s.cfg.UsesSharedSimpleModePool() && !IsAccountGroupScoped(ctx) {
 		return account != nil
 	}
 	return openAIStickyAccountMatchesGroup(account, groupID)
@@ -1802,7 +1802,7 @@ func (s *OpenAIGatewayService) isOpenAIAccountBlockedBySchedulingThreshold(ctx c
 
 func (s *OpenAIGatewayService) hydrateSelectedAccount(ctx context.Context, groupID *int64, account *Account) (*Account, error) {
 	// 复查最终账号所属分组，避免粘性会话或旧快照越过分组边界。
-	if account != nil && s.schedulerSnapshot == nil && s.cfg.SimpleModeGroupIsolationEnabled() && !openAIStickyAccountMatchesGroup(account, groupID) {
+	if account != nil && s.schedulerSnapshot == nil && (s.cfg.SimpleModeGroupIsolationEnabled() || IsAccountGroupScoped(ctx)) && !openAIStickyAccountMatchesGroup(account, groupID) {
 		return nil, ErrNoAvailableAccounts
 	}
 	if account == nil || s.schedulerSnapshot == nil {
@@ -1815,7 +1815,7 @@ func (s *OpenAIGatewayService) hydrateSelectedAccount(ctx context.Context, group
 	if hydrated == nil {
 		return nil, fmt.Errorf("selected openai account %d not found during hydration", account.ID)
 	}
-	if s.cfg.SimpleModeGroupIsolationEnabled() && !openAIStickyAccountMatchesGroup(hydrated, groupID) {
+	if (s.cfg.SimpleModeGroupIsolationEnabled() || IsAccountGroupScoped(ctx)) && !openAIStickyAccountMatchesGroup(hydrated, groupID) {
 		return nil, ErrNoAvailableAccounts
 	}
 	return hydrated, nil

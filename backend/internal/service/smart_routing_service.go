@@ -536,20 +536,3 @@ func smartRoutingAccountEndpointEligible(ctx context.Context, account *Account, 
 	}
 	return isOpenAICompatibleAccountEligibleForRequest(ctx, account, account.Platform, model, strings.HasSuffix(endpoint, "/responses/compact"), capability)
 }
-
-// filterSmartRoutingAccounts 在共享调度快照的读取边界固定最终分组，不修改缓存中的完整账号集合。
-func filterSmartRoutingAccounts(ctx context.Context, accounts []Account, groupID *int64) []Account {
-	if !isSmartRoutingScoped(ctx) {
-		return accounts
-	}
-	filtered := make([]Account, 0, len(accounts))
-	if groupID == nil || *groupID <= 0 {
-		return filtered
-	}
-	for i := range accounts {
-		if openAIStickyAccountMatchesGroup(&accounts[i], groupID) {
-			filtered = append(filtered, accounts[i])
-		}
-	}
-	return filtered
-}

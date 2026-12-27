@@ -1435,7 +1435,7 @@ type modelsListCacheEntry struct {
 
 // 仅普通 OpenAI 兼容平台沿用简单模式的共享池。智能路由及指定分组目录不扩大范围。
 func (s *GatewayService) useSharedModelCatalog(ctx context.Context, platform string) bool {
-	return s.cfg.UsesSharedSimpleModePool() && !isSmartRoutingScoped(ctx) && NormalizeOpenAICompatiblePlatform(platform) == platform
+	return s.cfg.UsesSharedSimpleModePool() && !IsAccountGroupScoped(ctx) && NormalizeOpenAICompatiblePlatform(platform) == platform
 }
 
 func (s *GatewayService) modelCatalogAccounts(ctx context.Context, groupID *int64, platform string, shared bool) ([]Account, error) {

@@ -71,10 +71,10 @@ func (s *GatewayService) DiagnoseModelAvailabilityForPlatform(
 	includeGrouped := false
 	if useMixed {
 		// 保持通用调度器的池范围：混排时显式分组优先；无分组的 simple 模式扫描全部账号。
-		if groupID == nil && s.cfg.UsesSharedSimpleModePool() && !isSmartRoutingScoped(ctx) {
+		if groupID == nil && s.cfg.UsesSharedSimpleModePool() && !IsAccountGroupScoped(ctx) {
 			includeGrouped = true
 		}
-	} else if s.cfg.UsesSharedSimpleModePool() && !isSmartRoutingScoped(ctx) {
+	} else if s.cfg.UsesSharedSimpleModePool() && !IsAccountGroupScoped(ctx) {
 		queryGroupID = nil
 		includeGrouped = true
 	}

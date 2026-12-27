@@ -122,7 +122,7 @@ Gemini tier、上游配额和按模型 reset 信息作为账号资格与容量�
 
 显式开启 mixed scheduling 的 Antigravity 账号可以加入 Gemini 分组候选，但仍需满足目标分组、模型、endpoint、额度、并发和凭据约束。普通 Gemini 请求保持 Gemini 协议和计费归属；专用 Antigravity 路由不混入 Gemini 账号。
 
-简易模式开启 `simple_mode.group_isolation` 后，Gemini 强制平台路由在目标分组为空时不会转查未分组账号，也不会复用其它分组的旧粘性绑定。智能路由选定分组后始终应用相同限制，即使简易模式仍使用共享池。
+简易模式开启 `simple_mode.group_isolation` 后，Gemini 强制平台路由在目标分组为空时不会转查未分组账号，也不会复用其它分组的旧粘性绑定。复合 Key 和智能路由 Key 选定分组后始终应用相同限制，即使简易模式仍使用共享池。
 
 ## 错误与诊断
 

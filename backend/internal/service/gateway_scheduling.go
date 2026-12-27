@@ -1278,7 +1278,7 @@ func (s *GatewayService) listSchedulableAccounts(ctx context.Context, groupID *i
 
 	var accounts []Account
 	var err error
-	if s.cfg.UsesSharedSimpleModePool() && !isSmartRoutingScoped(ctx) {
+	if s.cfg.UsesSharedSimpleModePool() && !IsAccountGroupScoped(ctx) {
 		accounts, err = s.accountRepo.ListSchedulableByPlatform(ctx, platform)
 	} else if groupID != nil {
 		accounts, err = s.accountRepo.ListSchedulableByGroupIDAndPlatform(ctx, *groupID, platform)
@@ -1841,7 +1841,7 @@ func (s *GatewayService) isAccountBlockedBySchedulingThreshold(ctx context.Conte
 
 func (s *GatewayService) hydrateSelectedAccount(ctx context.Context, groupID *int64, account *Account) (*Account, error) {
 	// 复查最终账号所属分组，避免粘性会话或旧快照越过分组边界。
-	if account != nil && s.schedulerSnapshot == nil && s.cfg.SimpleModeGroupIsolationEnabled() && !openAIStickyAccountMatchesGroup(account, groupID) {
+	if account != nil && s.schedulerSnapshot == nil && (s.cfg.SimpleModeGroupIsolationEnabled() || IsAccountGroupScoped(ctx)) && !openAIStickyAccountMatchesGroup(account, groupID) {
 		return nil, ErrNoAvailableAccounts
 	}
 	if account == nil || s.schedulerSnapshot == nil {
@@ -1854,7 +1854,7 @@ func (s *GatewayService) hydrateSelectedAccount(ctx context.Context, groupID *in
 	if hydrated == nil {
 		return nil, fmt.Errorf("selected gateway account %d not found during hydration", account.ID)
 	}
-	if s.cfg.SimpleModeGroupIsolationEnabled() && !openAIStickyAccountMatchesGroup(hydrated, groupID) {
+	if (s.cfg.SimpleModeGroupIsolationEnabled() || IsAccountGroupScoped(ctx)) && !openAIStickyAccountMatchesGroup(hydrated, groupID) {
 		return nil, ErrNoAvailableAccounts
 	}
 	return hydrated, nil

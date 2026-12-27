@@ -222,7 +222,7 @@ func (s *SchedulerSnapshotService) ListSchedulableAccounts(ctx context.Context, 
 			}
 			logger.LegacyPrintf("service.scheduler_snapshot", "[Scheduler] cache read failed: bucket=%s err=%v", bucket.String(), err)
 		} else if hit {
-			// simple 模式保留共享 bucket；智能路由只读取其中属于最终分组的成员。
+			// simple 模式保留共享 bucket；智能与复合 Key 只读取最终分组成员。
 			return s.filterScheduleScope(ctx, derefSchedulableAccounts(cached), groupID), useMixed, nil
 		}
 		token, err := s.cache.CaptureBucketWriteToken(ctx, bucket)
@@ -270,10 +270,14 @@ func (s *SchedulerSnapshotService) ListSchedulableAccounts(ctx context.Context, 
 	return s.filterScheduleScope(ctx, eligible, groupID), useMixed, nil
 }
 
-// 兼容切换前的共享快照，读取时再次限制到实际分组。智能路由仍执行其自己的强制组校验。
+// 普通隔离模式允许未分组账号，复合和智能 Key 则必须已有明确的目标分组。
 func (s *SchedulerSnapshotService) filterScheduleScope(ctx context.Context, accounts []Account, groupID *int64) []Account {
-	if !s.cfg.SimpleModeGroupIsolationEnabled() || isSmartRoutingScoped(ctx) {
-		return filterSmartRoutingAccounts(ctx, accounts, groupID)
+	if IsAccountGroupScoped(ctx) {
+		if groupID == nil || *groupID <= 0 {
+			return []Account{}
+		}
+	} else if !s.cfg.SimpleModeGroupIsolationEnabled() {
+		return accounts
 	}
 	filtered := make([]Account, 0, len(accounts))
 	for i := range accounts {

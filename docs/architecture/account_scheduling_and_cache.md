@@ -25,7 +25,7 @@
 - `mixed`：Anthropic 或 Gemini 分组允许纳入显式开启 mixed scheduling 的 Antigravity 账号。
 - `forced`：专用 Antigravity 路由等强制平台场景，不混入其它平台。
 
-智能路由 Key 选组后携带固定请求范围，包括 `simple` 模式在内的数据库候选、快照返回和最终账号归属检查都必须限制在该分组；简易模式仍可复用原平台缓存桶，但不能把桶内其它分组账号直接交给智能请求。
+[复合 Key](../domains/composite_api_keys.md#group_selection) 和智能路由 Key 选组后，数据库候选、缓存快照、粘性会话和最终账号校验都按当前分组筛选。简易模式可以复用平台缓存桶，读取时按组过滤，不能修改原有共享快照。复合 Key 允许经过原有授权检查的显式回退，智能路由 Key 继续按候选顺序选组，不走传统分组回退。
 
 同一账号可能属于多个分组；每个 bucket 的资格和模型范围独立计算，但账号全局优先级在所有分组中一致。分组查询按 `accounts.priority`、`account_id` 稳定排序。
 

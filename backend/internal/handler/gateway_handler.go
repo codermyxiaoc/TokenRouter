@@ -1270,7 +1270,12 @@ func (h *GatewayHandler) compositeModelCatalog(c *gin.Context, apiKey *service.A
 		return nil
 	}
 	// 复合和智能 Key 按绑定分组逐一计算目录，不能命中普通 Key 的共享池缓存。
-	ctx := service.WithSmartRoutingScope(c.Request.Context())
+	ctx := c.Request.Context()
+	if apiKey.SmartRouting {
+		ctx = service.WithSmartRoutingScope(ctx)
+	} else {
+		ctx = service.WithCompositeAccountScope(ctx)
+	}
 	models := make([]string, 0)
 	seen := make(map[string]struct{})
 	for _, binding := range apiKey.CompositeGroups {

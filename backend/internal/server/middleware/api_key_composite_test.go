@@ -47,6 +47,9 @@ func TestResolveCompositeAPIKeyRequestJSON(t *testing.T) {
 	apiKeyService := service.NewAPIKeyService(nil, nil, nil, nil, nil, nil, nil)
 	selected, err := resolveCompositeAPIKeyRequest(c, apiKeyService, compositeMiddlewareTestKey())
 	require.NoError(t, err)
+	// 所有支持的请求形态都限制账号归属，但不禁用已授权的分组回退。
+	require.True(t, service.IsAccountGroupScoped(c.Request.Context()))
+	require.False(t, service.IsSmartRoutingScope(c.Request.Context()))
 	require.NotNil(t, selected.GroupID)
 	require.Equal(t, int64(7), *selected.GroupID)
 	// 后续路由门禁必须读取复合 Key 最终选中分组的协议策略。
@@ -78,6 +81,9 @@ func TestResolveCompositeAPIKeyRequestMultipart(t *testing.T) {
 	apiKeyService := service.NewAPIKeyService(nil, nil, nil, nil, nil, nil, nil)
 	_, err = resolveCompositeAPIKeyRequest(c, apiKeyService, compositeMiddlewareTestKey())
 	require.NoError(t, err)
+	// 所有支持的请求形态都限制账号归属，但不禁用已授权的分组回退。
+	require.True(t, service.IsAccountGroupScoped(c.Request.Context()))
+	require.False(t, service.IsSmartRoutingScope(c.Request.Context()))
 	require.NoError(t, c.Request.ParseMultipartForm(1024))
 	require.Equal(t, "gpt-image-1", c.Request.FormValue("model"))
 	fileHeader := c.Request.MultipartForm.File["image"][0]
@@ -99,6 +105,9 @@ func TestResolveCompositeAPIKeyRequestGeminiURL(t *testing.T) {
 	apiKeyService := service.NewAPIKeyService(nil, nil, nil, nil, nil, nil, nil)
 	selected, err := resolveCompositeAPIKeyRequest(c, apiKeyService, compositeMiddlewareTestKey())
 	require.NoError(t, err)
+	// 所有支持的请求形态都限制账号归属，但不禁用已授权的分组回退。
+	require.True(t, service.IsAccountGroupScoped(c.Request.Context()))
+	require.False(t, service.IsSmartRoutingScope(c.Request.Context()))
 	require.Equal(t, int64(7), *selected.GroupID)
 	require.Equal(t, "/vendor/model:generateContent", c.Param("modelAction"))
 }

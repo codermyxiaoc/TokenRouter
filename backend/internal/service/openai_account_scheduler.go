@@ -347,7 +347,7 @@ func (s *defaultOpenAIAccountScheduler) Select(
 		}
 		if selection != nil && selection.Account != nil {
 			compatible, _ := s.isAccountRequestCompatibleReason(ctx, selection.Account, req)
-			groupCompatible := (!isSmartRoutingScoped(ctx) && !s.service.cfg.SimpleModeGroupIsolationEnabled() && !hasOpenAIAccountGroupMetadata(selection.Account)) || s.service.openAIAccountMatchesSchedulingGroup(ctx, selection.Account, req.GroupID)
+			groupCompatible := (!IsAccountGroupScoped(ctx) && !s.service.cfg.SimpleModeGroupIsolationEnabled() && !hasOpenAIAccountGroupMetadata(selection.Account)) || s.service.openAIAccountMatchesSchedulingGroup(ctx, selection.Account, req.GroupID)
 			if !groupCompatible || !compatible || !s.isAccountTransportCompatible(selection.Account, req.RequiredTransport) {
 				if selection.ReleaseFunc != nil {
 					selection.ReleaseFunc()
@@ -494,7 +494,7 @@ func (s *defaultOpenAIAccountScheduler) selectBySessionHash(
 	if account == nil && s.service.shouldPreserveStickyOnUnsupportedModel(ctx, original, req.GroupID, req.Platform, req.routingModel(), req.RequireCompact, req.RequiredCapability, req.RequiredImageCapability, req.RequiredTransport) {
 		return nil, true, nil
 	}
-	if account == nil || ((isSmartRoutingScoped(ctx) || s.service.cfg.SimpleModeGroupIsolationEnabled() || hasOpenAIAccountGroupMetadata(account)) && !s.service.openAIAccountMatchesSchedulingGroup(ctx, account, req.GroupID)) || !s.isAccountTransportCompatible(account, req.RequiredTransport) {
+	if account == nil || ((IsAccountGroupScoped(ctx) || s.service.cfg.SimpleModeGroupIsolationEnabled() || hasOpenAIAccountGroupMetadata(account)) && !s.service.openAIAccountMatchesSchedulingGroup(ctx, account, req.GroupID)) || !s.isAccountTransportCompatible(account, req.RequiredTransport) {
 		clearBinding()
 		return nil, false, nil
 	}
@@ -2056,7 +2056,7 @@ func (s *OpenAIGatewayService) selectLegacyAccountByPreviousResponse(ctx context
 	}
 	scheduler := &defaultOpenAIAccountScheduler{service: s, stats: newOpenAIAccountRuntimeStats()}
 	compatible, _ := scheduler.isAccountRequestCompatibleReason(ctx, selection.Account, req)
-	groupCompatible := (!isSmartRoutingScoped(ctx) && !s.cfg.SimpleModeGroupIsolationEnabled() && !hasOpenAIAccountGroupMetadata(selection.Account)) || s.openAIAccountMatchesSchedulingGroup(ctx, selection.Account, req.GroupID)
+	groupCompatible := (!IsAccountGroupScoped(ctx) && !s.cfg.SimpleModeGroupIsolationEnabled() && !hasOpenAIAccountGroupMetadata(selection.Account)) || s.openAIAccountMatchesSchedulingGroup(ctx, selection.Account, req.GroupID)
 	if !groupCompatible || !compatible || !scheduler.isAccountTransportCompatible(selection.Account, req.RequiredTransport) {
 		if selection.ReleaseFunc != nil {
 			selection.ReleaseFunc()

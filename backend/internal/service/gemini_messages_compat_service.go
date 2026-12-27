@@ -152,7 +152,7 @@ func (s *GeminiMessagesCompatService) SelectAccountForModelWithExclusions(ctx co
 	if err != nil {
 		return nil, fmt.Errorf("query accounts failed: %w", err)
 	}
-	if len(accounts) == 0 && groupID != nil && hasForcePlatform && !s.cfg.SimpleModeGroupIsolationEnabled() && !isSmartRoutingScoped(ctx) {
+	if len(accounts) == 0 && groupID != nil && hasForcePlatform && !s.cfg.SimpleModeGroupIsolationEnabled() && !IsAccountGroupScoped(ctx) {
 		accounts, err = s.listSchedulableAccountsOnce(ctx, nil, platform, hasForcePlatform)
 		if err != nil {
 			return nil, fmt.Errorf("query accounts failed: %w", err)
@@ -254,7 +254,7 @@ func (s *GeminiMessagesCompatService) tryStickySessionHit(
 		return nil
 	}
 	// 智能路由不能复用历史 simple 共享池留下的跨组粘性绑定。
-	if isSmartRoutingScoped(ctx) && groupID == nil || (isSmartRoutingScoped(ctx) || s.cfg.SimpleModeGroupIsolationEnabled()) && !openAIStickyAccountMatchesGroup(account, groupID) {
+	if IsAccountGroupScoped(ctx) && groupID == nil || (IsAccountGroupScoped(ctx) || s.cfg.SimpleModeGroupIsolationEnabled()) && !openAIStickyAccountMatchesGroup(account, groupID) {
 		return nil
 	}
 
@@ -582,7 +582,7 @@ func (s *GeminiMessagesCompatService) getSchedulableAccount(ctx context.Context,
 
 func (s *GeminiMessagesCompatService) hydrateSelectedAccount(ctx context.Context, groupID *int64, account *Account) (*Account, error) {
 	// 复查最终账号所属分组，避免粘性会话或旧快照越过分组边界。
-	if account != nil && s.schedulerSnapshot == nil && s.cfg.SimpleModeGroupIsolationEnabled() && !openAIStickyAccountMatchesGroup(account, groupID) {
+	if account != nil && s.schedulerSnapshot == nil && (s.cfg.SimpleModeGroupIsolationEnabled() || IsAccountGroupScoped(ctx)) && !openAIStickyAccountMatchesGroup(account, groupID) {
 		return nil, ErrNoAvailableAccounts
 	}
 	if account == nil || s.schedulerSnapshot == nil {
@@ -595,7 +595,7 @@ func (s *GeminiMessagesCompatService) hydrateSelectedAccount(ctx context.Context
 	if hydrated == nil {
 		return nil, fmt.Errorf("selected gemini account %d not found during hydration", account.ID)
 	}
-	if s.cfg.SimpleModeGroupIsolationEnabled() && !openAIStickyAccountMatchesGroup(hydrated, groupID) {
+	if (s.cfg.SimpleModeGroupIsolationEnabled() || IsAccountGroupScoped(ctx)) && !openAIStickyAccountMatchesGroup(hydrated, groupID) {
 		return nil, ErrNoAvailableAccounts
 	}
 	return hydrated, nil
@@ -616,7 +616,7 @@ func (s *GeminiMessagesCompatService) listSchedulableAccountsOnce(ctx context.Co
 	if groupID != nil {
 		return s.accountRepo.ListSchedulableByGroupIDAndPlatforms(ctx, *groupID, queryPlatforms)
 	}
-	if s.cfg.UsesSharedSimpleModePool() && !isSmartRoutingScoped(ctx) {
+	if s.cfg.UsesSharedSimpleModePool() && !IsAccountGroupScoped(ctx) {
 		return s.accountRepo.ListSchedulableByPlatforms(ctx, queryPlatforms)
 	}
 	return s.accountRepo.ListSchedulableUngroupedByPlatforms(ctx, queryPlatforms)

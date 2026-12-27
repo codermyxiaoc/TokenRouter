@@ -51,7 +51,7 @@ func (s *OpenAIGatewayService) DiagnoseRoutingModelAvailabilityForPlatform(
 	platform = NormalizeOpenAICompatiblePlatform(platform)
 	queryGroupID := groupID
 	includeGrouped := false
-	if s.cfg.UsesSharedSimpleModePool() && !isSmartRoutingScoped(ctx) {
+	if s.cfg.UsesSharedSimpleModePool() && !IsAccountGroupScoped(ctx) {
 		queryGroupID = nil
 		includeGrouped = true
 	}
